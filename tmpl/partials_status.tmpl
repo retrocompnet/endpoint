@@ -1,0 +1,80 @@
+{{define "status_panel"}}
+<div class="row g-3">
+  <div class="col-sm-6 col-lg-3">
+    <div class="rcn-stat-tile">
+      <div class="rcn-stat-label">Coordination Stream</div>
+      <div>
+        {{- if .CoordConnected}}
+        <span class="badge bg-success"><i class="fa fa-check-circle me-1" aria-hidden="true"></i>Connected</span>
+        {{- else}}
+        <span class="badge bg-secondary"><i class="fa fa-plug me-1" aria-hidden="true"></i>Disconnected</span>
+        {{- end}}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-sm-6 col-lg-3">
+    <div class="rcn-stat-tile">
+      <div class="rcn-stat-label">Sync Epoch</div>
+      <div class="fs-5 fw-semibold"><code>{{.SyncEpoch}}</code></div>
+    </div>
+  </div>
+
+  <div class="col-sm-6 col-lg-3">
+    <div class="rcn-stat-tile">
+      <div class="rcn-stat-label">Lease Expiry</div>
+      <div>
+        {{- if .LeaseExpired}}
+        <span class="badge bg-danger"><i class="fa fa-exclamation-triangle me-1" aria-hidden="true"></i>Lease Expired — Peers Purged</span>
+        {{- else}}
+        <span class="badge bg-success"><i class="fa fa-check me-1" aria-hidden="true"></i>Valid</span>
+        {{- if .LeaseExpiresAt}}
+        <div class="small text-muted mt-1">{{.LeaseExpiresAt}}</div>
+        {{- end}}
+        {{- end}}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-sm-6 col-lg-3">
+    <div class="rcn-stat-tile">
+      <div class="rcn-stat-label">Active Mesh Peers</div>
+      <div class="fs-5 fw-semibold">
+        {{.PeerCount}}
+        <span class="badge bg-info text-dark ms-1 small" title="Peers with active ML-KEM-1024 WireGuard PSK">
+          <i class="fa fa-shield me-1" aria-hidden="true"></i>PQ-PSK: {{.PQPSKPeers}}
+        </span>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-sm-6 col-lg-6">
+    <div class="rcn-stat-tile">
+      <div class="rcn-stat-label">STUN Underlay</div>
+      <div>
+        {{- if .STUNUnderlay}}
+        <code>{{.STUNUnderlay}}</code>
+        {{- else}}
+        <span class="text-muted">Not discovered</span>
+        {{- end}}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-sm-6 col-lg-6">
+    <div class="rcn-stat-tile">
+      <div class="rcn-stat-label">Blind Relay</div>
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        {{- if .RelayConnected}}
+        <span class="badge bg-success">Connected</span>
+        {{- else}}
+        <span class="badge bg-secondary">Standby</span>
+        {{- end}}
+        <span class="small text-muted">
+          Sent: <code>{{.RelayedPacketsSent}}</code> &middot; Recv: <code>{{.RelayedPacketsRecv}}</code>
+        </span>
+      </div>
+    </div>
+  </div>
+</div>
+{{end}}

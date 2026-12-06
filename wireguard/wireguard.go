@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -58,8 +59,18 @@ const (
 	// base64-encoded SHA-256 fingerprint of the ML-KEM-1024 encapsulation key.
 	MLKEMFingerprintSettingKey = "pq.mlkem1024_sha256"
 
+	// DefaultListenPort is the default fixed UDP listen port for the local
+	// WireGuard interface (wg0).
+	DefaultListenPort uint16 = 51820
+
 	defaultPersistentKeepaliveSeconds = 25
 )
+
+var overlayRouteSubnets = []string{
+	"10.253.0.0/16",
+	"10.128.0.0/10",
+	"10.254.0.0/16",
+}
 
 // PeerConfig holds the reconciled WireGuard configuration for a single remote peer.
 type PeerConfig struct {
@@ -92,6 +103,9 @@ type Backend interface {
 	// EnsureKeyPair loads or generates the local X25519 keypair and returns its
 	// 32-byte static public key.
 	EnsureKeyPair() ([32]byte, error)
+	// EnsureInterface idempotently creates the WireGuard interface, assigns
+	// mgmtIP/32 (when valid), brings the link up, and installs overlay routes.
+	EnsureInterface(mgmtIP uint32) error
 }
 
 // NATBackend applies or purges overlay-to-LAN 1:1 NAT mappings.
@@ -150,6 +164,25 @@ func Reconcile(kt *rcnpb.KeyTable, selfPubKey [32]byte) ([]PeerConfig, error) {
 	return peers, nil
 }
 
+// ReconcileSelfMgmtIP extracts the local endpoint's management IPv4 address
+// (10.253.0.0/16) from kt by matching selfPubKey.
+func ReconcileSelfMgmtIP(kt *rcnpb.KeyTable, selfPubKey [32]byte) (uint32, bool) {
+	if kt == nil || selfPubKey == ([32]byte{}) {
+		return 0, false
+	}
+	for _, p := range kt.Peers {
+		if p == nil || len(p.WgPublicKey) != keytable.WGKeySize || p.MgmtIp == nil {
+			continue
+		}
+		var pub [32]byte
+		copy(pub[:], p.WgPublicKey)
+		if pub == selfPubKey && keytable.IsMgmtIP(p.MgmtIp.Address) {
+			return p.MgmtIp.Address, true
+		}
+	}
+	return 0, false
+}
+
 // ClonePeerConfigs returns a deep copy of peers so callers cannot alias
 // backing AllowedIPs or Endpoints slices.
 func ClonePeerConfigs(peers []PeerConfig) []PeerConfig {
@@ -179,13 +212,15 @@ var _ Backend = (*MemoryBackend)(nil)
 // MemoryBackend is a concurrency-safe in-memory Backend implementation backed
 // by real crypto/ecdh X25519 key generation. The zero value is ready for use.
 type MemoryBackend struct {
-	mu         sync.RWMutex
-	hasKey     bool
-	privKey    *ecdh.PrivateKey
-	pubKey     [32]byte
-	peers      []PeerConfig
-	applyCount int
-	purgeCount int
+	mu                   sync.RWMutex
+	hasKey               bool
+	privKey              *ecdh.PrivateKey
+	pubKey               [32]byte
+	peers                []PeerConfig
+	mgmtIP               uint32
+	applyCount           int
+	purgeCount           int
+	ensureInterfaceCount int
 }
 
 // NewMemoryBackend returns an initialized MemoryBackend.
@@ -235,6 +270,32 @@ func (b *MemoryBackend) PurgeAllPeers() error {
 	return nil
 }
 
+// EnsureInterface records mgmtIP and increments the interface-ensure counter.
+func (b *MemoryBackend) EnsureInterface(mgmtIP uint32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.mgmtIP = mgmtIP
+	b.ensureInterfaceCount++
+	return nil
+}
+
+// InterfaceMgmtIP returns the most recent management IP passed to EnsureInterface.
+func (b *MemoryBackend) InterfaceMgmtIP() uint32 {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	return b.mgmtIP
+}
+
+// EnsureInterfaceCount returns the number of EnsureInterface calls completed so far.
+func (b *MemoryBackend) EnsureInterfaceCount() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	return b.ensureInterfaceCount
+}
+
 // Peers returns a deep copy of the currently applied peers.
 func (b *MemoryBackend) Peers() []PeerConfig {
 	b.mu.RLock()
@@ -275,19 +336,23 @@ func (b *MemoryBackend) PurgeCount() int {
 var _ Backend = (*WGCommandBackend)(nil)
 
 // WGCommandBackend is the production WireGuard backend for Alpine rcn-os
-// endpoints. It persists the local X25519 keypair in SQLite and synchronizes
-// kernel peer state via `wg syncconf <iface> /dev/stdin`.
+// endpoints. It persists the local X25519 keypair in SQLite, provisions the
+// kernel interface via `ip`, and synchronizes peer state via `wg syncconf`
+// using a mode-0600 temporary configuration file.
 type WGCommandBackend struct {
 	iface       string
 	db          *db.Database
 	wgBinary    string
+	ipBinary    string
 	runSyncConf func(iface, config string) error
+	runIP       func(args ...string) error
 
-	mu sync.Mutex
+	mu         sync.Mutex
+	listenPort uint16
 }
 
 // NewWGCommandBackend constructs a WGCommandBackend managing iface and storing
-// keys in database.
+// keys in database. The WireGuard UDP listen port defaults to DefaultListenPort.
 func NewWGCommandBackend(iface string, database *db.Database) (*WGCommandBackend, error) {
 	if iface == "" {
 		return nil, errors.New("wireguard: interface name is required")
@@ -296,12 +361,68 @@ func NewWGCommandBackend(iface string, database *db.Database) (*WGCommandBackend
 		return nil, errors.New("wireguard: database is required")
 	}
 	b := &WGCommandBackend{
-		iface:    iface,
-		db:       database,
-		wgBinary: "wg",
+		iface:      iface,
+		db:         database,
+		wgBinary:   "wg",
+		ipBinary:   "ip",
+		listenPort: DefaultListenPort,
 	}
 	b.runSyncConf = b.execSyncConf
+	b.runIP = b.execIP
 	return b, nil
+}
+
+// SetListenPort configures the UDP ListenPort emitted in `[Interface]` during
+// ApplyPeers. A zero port omits ListenPort from the rendered configuration.
+func (b *WGCommandBackend) SetListenPort(port uint16) {
+	b.mu.Lock()
+	b.listenPort = port
+	b.mu.Unlock()
+}
+
+// EnsureInterface idempotently creates the kernel WireGuard interface, assigns
+// mgmtIP/32 (when mgmtIP lies in 10.253.0.0/16), brings the link up, and
+// installs routes for all three RCN overlay subnets.
+func (b *WGCommandBackend) EnsureInterface(mgmtIP uint32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if err := b.runIP("link", "add", b.iface, "type", "wireguard"); err != nil {
+		if !isFileExistsError(err) {
+			return fmt.Errorf("create wireguard interface %s: %w", b.iface, err)
+		}
+	}
+	if keytable.IsMgmtIP(mgmtIP) {
+		cidr := keytable.FormatIPv4(mgmtIP) + "/32"
+		if err := b.runIP("addr", "replace", cidr, "dev", b.iface); err != nil {
+			return fmt.Errorf("assign management IP %s on %s: %w", cidr, b.iface, err)
+		}
+	}
+	if err := b.runIP("link", "set", "up", "dev", b.iface); err != nil {
+		return fmt.Errorf("bring up interface %s: %w", b.iface, err)
+	}
+	for _, subnet := range overlayRouteSubnets {
+		if err := b.runIP("route", "replace", subnet, "dev", b.iface); err != nil {
+			return fmt.Errorf("install route %s on %s: %w", subnet, b.iface, err)
+		}
+	}
+	return nil
+}
+
+func isFileExistsError(err error) bool {
+	if errors.Is(err, os.ErrExist) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "file exists")
+}
+
+func (b *WGCommandBackend) execIP(args ...string) error {
+	cmd := exec.Command(b.ipBinary, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ip %s: %w (output: %s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // EnsureKeyPair loads the base64-encoded X25519 private key from SQLite or
@@ -364,7 +485,7 @@ func (b *WGCommandBackend) ApplyPeers(peers []PeerConfig) error {
 	if err != nil {
 		return err
 	}
-	cfg := RenderWGConfig(privB64, peers)
+	cfg := RenderWGConfig(privB64, b.listenPort, peers)
 	return b.runSyncConf(b.iface, cfg)
 }
 
@@ -375,8 +496,35 @@ func (b *WGCommandBackend) PurgeAllPeers() error {
 }
 
 func (b *WGCommandBackend) execSyncConf(iface, config string) error {
-	cmd := exec.Command(b.wgBinary, "syncconf", iface, "/dev/stdin")
-	cmd.Stdin = strings.NewReader(config)
+	tmpFile, err := os.CreateTemp("", "rcn-wg-*.conf")
+	if err != nil {
+		return fmt.Errorf("create temp wg config: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	defer func() {
+		// Overwrite key material with zeros before unlinking the temp file.
+		if f, openErr := os.OpenFile(tmpName, os.O_WRONLY, 0); openErr == nil {
+			if len(config) > 0 {
+				_, _ = f.Write(make([]byte, len(config))) // Best-effort zeroing before unlink.
+			}
+			_ = f.Close() // Best-effort close before unlink.
+		}
+		_ = os.Remove(tmpName) // Best-effort cleanup of temp file.
+	}()
+
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		_ = tmpFile.Close() // Best-effort close on chmod failure.
+		return fmt.Errorf("chmod temp wg config: %w", err)
+	}
+	if _, err := tmpFile.WriteString(config); err != nil {
+		_ = tmpFile.Close() // Best-effort close on write failure.
+		return fmt.Errorf("write temp wg config: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp wg config: %w", err)
+	}
+
+	cmd := exec.Command(b.wgBinary, "syncconf", iface, tmpName)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("wg syncconf %s: %w (output: %s)", iface, err, strings.TrimSpace(string(out)))
@@ -385,9 +533,10 @@ func (b *WGCommandBackend) execSyncConf(iface, config string) error {
 }
 
 // RenderWGConfig renders a standard WireGuard `wg syncconf` INI configuration
-// containing the local PrivateKey and one [Peer] section per peer, with every
-// AllowedIP formatted as an explicit /32 CIDR.
-func RenderWGConfig(privKeyB64 string, peers []PeerConfig) string {
+// containing the local PrivateKey, optional ListenPort (emitted whenever
+// listenPort > 0), and one [Peer] section per peer, with every AllowedIP
+// formatted as an explicit /32 CIDR.
+func RenderWGConfig(privKeyB64 string, listenPort uint16, peers []PeerConfig) string {
 	sorted := ClonePeerConfigs(peers)
 	slices.SortFunc(sorted, func(a, b PeerConfig) int {
 		return cmp.Compare(a.NodeID, b.NodeID)
@@ -398,6 +547,11 @@ func RenderWGConfig(privKeyB64 string, peers []PeerConfig) string {
 	sb.WriteString("PrivateKey = ")
 	sb.WriteString(privKeyB64)
 	sb.WriteByte('\n')
+	if listenPort > 0 {
+		sb.WriteString("ListenPort = ")
+		sb.WriteString(strconv.FormatUint(uint64(listenPort), 10))
+		sb.WriteByte('\n')
+	}
 
 	for _, p := range sorted {
 		sb.WriteString("\n[Peer]\n")

@@ -2,56 +2,63 @@
 {{template "header" .}}
 
 <div class="shadow card mb-4">
+  <div class="card-header bg-light">
+    <h5 class="mb-0"><i class="fa fa-exchange me-2 text-primary" aria-hidden="true"></i>1:1 Overlay NAT Mappings</h5>
+  </div>
   <div class="card-body">
-    <h5 class="card-title">1:1 Overlay NAT Mappings</h5>
-    <p class="card-text">
+    <p class="card-text text-muted small">
       Bidirectional 1:1 NAT between allocated RCN client IPs (<code>10.128.0.0/10</code>) and local retro LAN hosts.
     </p>
-    {{- if .NATMappings}}
-    <table class="table table-sm table-striped">
-      <thead>
-        <tr>
-          <th>Overlay Client IP</th>
-          <th>Local LAN IP</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{- range .NATMappings}}
-        <tr>
-          <td><code>{{.OverlayClientIP}}</code></td>
-          <td><code>{{.LocalLANIP}}</code></td>
-        </tr>
-        {{- end}}
-      </tbody>
-    </table>
-    {{- else}}
-    <p class="text-muted mb-0">No 1:1 NAT mappings configured yet.</p>
-    {{- end}}
+    <div id="nat-panel">
+      {{template "nat_panel" .NAT}}
+    </div>
   </div>
 </div>
 
 <div class="shadow card">
+  <div class="card-header d-flex justify-content-between align-items-center bg-light">
+    <h5 class="mb-0"><i class="fa fa-sitemap me-2 text-primary" aria-hidden="true"></i>RCN Client IP Allocation</h5>
+  </div>
   <div class="card-body">
-    <h5 class="card-title">Peer Client IP Allocations</h5>
+    {{- if .IPAllocAvailable}}
+    <div class="mb-3">
+      <form hx-post="/ui/ip/request" hx-target="#alloc-feedback" hx-swap="innerHTML" class="d-inline">
+        <button type="submit" class="btn btn-success btn-sm">
+          <i class="fa fa-plus-circle me-1" aria-hidden="true"></i>Request New Client IP
+        </button>
+      </form>
+      <span class="small text-muted ms-2">Allocates the next available static <code>10.128.x.x</code> address from coordination.</span>
+    </div>
+    <div id="alloc-feedback"></div>
+    {{- else}}
+    <p class="text-muted small mb-3">
+      <i class="fa fa-info-circle me-1" aria-hidden="true"></i>
+      Client IP allocation is unavailable while disconnected from the coordination server.
+    </p>
+    {{- end}}
+
+    <h6 class="fw-semibold mt-3 mb-2">Mesh Peer Client IP Allocations</h6>
     {{- if .PeerClientIPs}}
-    <table class="table table-sm table-striped">
-      <thead>
-        <tr>
-          <th>Node ID</th>
-          <th>Overlay IP</th>
-          <th>Relay Region</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{- range .PeerClientIPs}}
-        <tr>
-          <td>{{.NodeID}}</td>
-          <td><code>{{.IP}}</code></td>
-          <td>{{.RelayRegion}}</td>
-        </tr>
-        {{- end}}
-      </tbody>
-    </table>
+    <div class="table-responsive">
+      <table class="table table-sm table-striped table-hover align-middle mb-0">
+        <thead>
+          <tr>
+            <th>Node ID</th>
+            <th>Overlay IP</th>
+            <th>Relay Region</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .PeerClientIPs}}
+          <tr>
+            <td><code>{{.NodeID}}</code></td>
+            <td><code>{{.IP}}</code></td>
+            <td>{{- if .RelayRegion}}{{.RelayRegion}}{{else}}<span class="text-muted">&mdash;</span>{{end}}</td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
     {{- else}}
     <p class="text-muted mb-0">No active peer client IP allocations reported by coordination sync.</p>
     {{- end}}

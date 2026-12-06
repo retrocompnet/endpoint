@@ -1,18 +1,98 @@
 {{define "dashboard"}}
 {{template "header" .}}
 
-<div class="shadow card">
+<div class="shadow card mb-4">
+  <div class="card-header d-flex justify-content-between align-items-center bg-light">
+    <h5 class="mb-0">
+      <i class="fa fa-key me-2 text-primary" aria-hidden="true"></i>
+      {{- if or .FirstRun (eq .MgmtIP "")}}Welcome to RCN!{{else}}Endpoint Identity{{end}}
+    </h5>
+    {{- if .MgmtIP}}
+    <span class="badge bg-primary">Mgmt IP: {{.MgmtIP}}</span>
+    {{- else}}
+    <span class="badge bg-warning text-dark">Activation Required</span>
+    {{- end}}
+  </div>
   <div class="card-body">
-    <h5>Welcome to RCN!</h5>
-    <p class="card-text">
-       Looks like this is the first time you've started up the device!
-    </p>
-    {{- if .PublicKey}}
-    <p class="card-text">Public Key: <code>{{.PublicKey}}</code></p>
+    {{- if eq .MgmtIP ""}}
+    <div class="alert alert-info mb-3" role="alert">
+      <div class="fw-semibold mb-1">
+        <i class="fa fa-info-circle me-1" aria-hidden="true"></i>First-Run Welcome-Letter Activation
+      </div>
+      <p class="mb-2 small">
+        Looks like this is the first time you've started up the device! Share your WireGuard Public Key and ML-KEM-1024 Fingerprint with your RCN coordinator, then enter your assigned management IP (<code>10.253.x.x</code>) below.
+      </p>
+      <form hx-post="/ui/settings" hx-target="#quick-activate-feedback" hx-swap="innerHTML" class="row g-2 align-items-end">
+        <div class="col-sm-6 col-md-5">
+          <label for="quick-mgmt-ip" class="form-label small fw-semibold mb-1">Welcome-Letter Management IP</label>
+          <input id="quick-mgmt-ip" name="mgmt_ip" type="text" class="form-control form-control-sm" placeholder="10.253.0.10" required />
+        </div>
+        <div class="col-auto">
+          <button type="submit" class="btn btn-primary btn-sm">
+            <i class="fa fa-check me-1" aria-hidden="true"></i>Activate
+          </button>
+        </div>
+      </form>
+      <div id="quick-activate-feedback" class="mt-2"></div>
+    </div>
     {{- end}}
-    {{- if .MLKEMFingerprint}}
-    <p class="card-text">ML-KEM-1024 Fingerprint: <code>{{.MLKEMFingerprint}}</code></p>
-    {{- end}}
+
+    <div class="row g-3">
+      <div class="col-md-6">
+        <div class="small text-muted text-uppercase fw-semibold mb-1">WireGuard Public Key</div>
+        {{- if .PublicKey}}
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+          <code id="dash-wg-pubkey" class="rcn-key-code">{{.PublicKey}}</code>
+          <button type="button" class="btn btn-outline-secondary btn-sm" onclick="rcnCopy('dash-wg-pubkey', this)">
+            <i class="fa fa-copy me-1" aria-hidden="true"></i>Copy
+          </button>
+        </div>
+        {{- else}}
+        <span class="text-muted">Uninitialized</span>
+        {{- end}}
+      </div>
+      <div class="col-md-6">
+        <div class="small text-muted text-uppercase fw-semibold mb-1">ML-KEM-1024 Fingerprint</div>
+        {{- if .MLKEMFingerprint}}
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+          <code id="dash-mlkem-fp" class="rcn-key-code">{{.MLKEMFingerprint}}</code>
+          <button type="button" class="btn btn-outline-secondary btn-sm" onclick="rcnCopy('dash-mlkem-fp', this)">
+            <i class="fa fa-copy me-1" aria-hidden="true"></i>Copy
+          </button>
+        </div>
+        {{- else}}
+        <span class="text-muted">Uninitialized</span>
+        {{- end}}
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="shadow card mb-4">
+  <div class="card-header d-flex justify-content-between align-items-center bg-light">
+    <h5 class="mb-0"><i class="fa fa-server me-2 text-primary" aria-hidden="true"></i>Live Endpoint Status</h5>
+    <span id="status-spinner" class="htmx-indicator small text-muted">
+      <i class="fa fa-spinner fa-spin me-1" aria-hidden="true"></i>Updating
+    </span>
+  </div>
+  <div class="card-body">
+    <div id="status-panel" hx-get="/ui/partials/status" hx-trigger="load, every 5s" hx-swap="innerHTML" hx-indicator="#status-spinner">
+      {{template "status_panel" .Status}}
+    </div>
+  </div>
+</div>
+
+<div class="shadow card">
+  <div class="card-header d-flex justify-content-between align-items-center bg-light">
+    <h5 class="mb-0"><i class="fa fa-users me-2 text-primary" aria-hidden="true"></i>Connected Mesh Peers</h5>
+    <span id="peers-spinner" class="htmx-indicator small text-muted">
+      <i class="fa fa-spinner fa-spin me-1" aria-hidden="true"></i>Updating
+    </span>
+  </div>
+  <div class="card-body">
+    <div id="peers-panel" hx-get="/ui/partials/peers" hx-trigger="load, every 10s" hx-swap="innerHTML" hx-indicator="#peers-spinner">
+      {{template "peers_panel" .Peers}}
+    </div>
   </div>
 </div>
 

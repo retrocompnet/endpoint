@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "traversal",
-    srcs = ["traversal.go"],
+    srcs = [
+        "traversal.go",
+        "wgbridge.go",
+    ],
     importpath = "retrocomp.network/endpoint/traversal",
     visibility = ["//visibility:public"],
     deps = [
@@ -14,7 +17,10 @@ go_library(
 
 go_test(
     name = "traversal_test",
-    srcs = ["traversal_test.go"],
+    srcs = [
+        "traversal_test.go",
+        "wgbridge_test.go",
+    ],
     deps = [
         ":traversal",
         "//coord/server",

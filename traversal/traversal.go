@@ -101,11 +101,12 @@ type Status struct {
 
 // STUNConfig configures a STUNRefresher instance.
 type STUNConfig struct {
-	STUNAddr    string
-	CoordClient rcnpb.CoordinationClient
-	Interval    time.Duration
-	Timeout     time.Duration
-	DiscoverFn  func(ctx context.Context, addr string) (netip.AddrPort, error)
+	STUNAddr       string
+	CoordClient    rcnpb.CoordinationClient
+	Interval       time.Duration
+	Timeout        time.Duration
+	AdvertisedPort uint16
+	DiscoverFn     func(ctx context.Context, addr string) (netip.AddrPort, error)
 }
 
 // STUNRefresher periodically probes an RFC 5389 STUN server to discover this
@@ -113,11 +114,12 @@ type STUNConfig struct {
 // coordination service via UpdateUnderlay. All exported methods are safe for
 // concurrent use.
 type STUNRefresher struct {
-	stunAddr    string
-	coordClient rcnpb.CoordinationClient
-	interval    time.Duration
-	timeout     time.Duration
-	discoverFn  func(ctx context.Context, addr string) (netip.AddrPort, error)
+	stunAddr       string
+	coordClient    rcnpb.CoordinationClient
+	interval       time.Duration
+	timeout        time.Duration
+	advertisedPort uint16
+	discoverFn     func(ctx context.Context, addr string) (netip.AddrPort, error)
 
 	refreshMu sync.Mutex
 
@@ -157,11 +159,12 @@ func NewSTUNRefresher(cfg STUNConfig) (*STUNRefresher, error) {
 	}
 
 	return &STUNRefresher{
-		stunAddr:    cfg.STUNAddr,
-		coordClient: cfg.CoordClient,
-		interval:    interval,
-		timeout:     timeout,
-		discoverFn:  discoverFn,
+		stunAddr:       cfg.STUNAddr,
+		coordClient:    cfg.CoordClient,
+		interval:       interval,
+		timeout:        timeout,
+		advertisedPort: cfg.AdvertisedPort,
+		discoverFn:     discoverFn,
 	}, nil
 }
 
@@ -191,45 +194,49 @@ func (r *STUNRefresher) RefreshOnce(ctx context.Context) (netip.AddrPort, bool, 
 		return netip.AddrPort{}, false, ErrInvalidSTUNAddr
 	}
 	discovered = netip.AddrPortFrom(discovered.Addr().Unmap(), discovered.Port())
+	published := discovered
+	if r.advertisedPort > 0 {
+		published = netip.AddrPortFrom(discovered.Addr(), r.advertisedPort)
+	}
 
 	r.mu.Lock()
 	r.stunDiscoveries++
-	r.lastUnderlay = discovered.String()
-	changed := !r.hasReported || r.lastReported != discovered
+	r.lastUnderlay = published.String()
+	changed := !r.hasReported || r.lastReported != published
 	r.mu.Unlock()
 
 	if !changed {
 		r.setLastError("")
-		return discovered, false, nil
+		return published, false, nil
 	}
 
 	if r.coordClient == nil {
 		r.mu.Lock()
-		r.lastReported = discovered
+		r.lastReported = published
 		r.hasReported = true
 		r.lastError = ""
 		r.mu.Unlock()
-		return discovered, false, nil
+		return published, false, nil
 	}
 
 	req := &rcnpb.UpdateUnderlayRequest{
 		UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{
-			Host: discovered.Addr().String(),
-			Port: uint32(discovered.Port()),
+			Host: published.Addr().String(),
+			Port: uint32(published.Port()),
 		}},
 	}
 	if _, err := r.coordClient.UpdateUnderlay(probeCtx, req); err != nil {
 		r.setLastError(err.Error())
-		return discovered, false, fmt.Errorf("update underlay: %w", err)
+		return published, false, fmt.Errorf("update underlay: %w", err)
 	}
 
 	r.mu.Lock()
-	r.lastReported = discovered
+	r.lastReported = published
 	r.hasReported = true
 	r.underlayUpdates++
 	r.lastError = ""
 	r.mu.Unlock()
-	return discovered, true, nil
+	return published, true, nil
 }
 
 // Run performs an immediate STUN discovery probe and then repeats probes every

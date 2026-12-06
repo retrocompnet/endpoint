@@ -84,6 +84,7 @@ type Config struct {
 	WatchdogInterval  time.Duration
 	OnKeyTableApplied func(kt *rcnpb.KeyTable)
 	OnLeaseExpired    func()
+	EndpointOverride  func(peer wireguard.PeerConfig) []string
 }
 
 // Syncer maintains fail-closed KeyTable synchronization between a Coordination
@@ -99,10 +100,13 @@ type Syncer struct {
 	watchdogInterval  time.Duration
 	onKeyTableApplied func(kt *rcnpb.KeyTable)
 	onLeaseExpired    func()
+	endpointOverride  func(peer wireguard.PeerConfig) []string
 
-	// applyMu serializes table verification/application, PSK updates, persistence,
-	// and lease expiry purges so backend and database updates are strictly ordered.
-	applyMu sync.Mutex
+	// applyMu serializes table verification/application, interface setup, PSK
+	// updates, persistence, and lease expiry purges so backend and database
+	// updates are strictly ordered.
+	applyMu       sync.Mutex
+	ensuredMgmtIP uint32
 
 	// mu protects the in-memory status snapshot fields, peerPSKs, and epochNotify channel.
 	mu            sync.RWMutex
@@ -112,6 +116,7 @@ type Syncer struct {
 	leaseExpired  bool
 	connected     bool
 	lastErr       string
+	basePeers     []wireguard.PeerConfig
 	peers         []wireguard.PeerConfig
 	peerPSKs      map[[32]byte][32]byte
 	epochNotify   chan struct{}
@@ -158,6 +163,7 @@ func New(cfg Config) (*Syncer, error) {
 		watchdogInterval:  watchdog,
 		onKeyTableApplied: cfg.OnKeyTableApplied,
 		onLeaseExpired:    cfg.OnLeaseExpired,
+		endpointOverride:  cfg.EndpointOverride,
 		lastSeenEpoch:     initialEpoch,
 		notifiedEpoch:     initialEpoch,
 		peerPSKs:          make(map[[32]byte][32]byte),
@@ -187,6 +193,15 @@ func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 		return fmt.Errorf("reconcile key table: %w", err)
 	}
 
+	if mgmtIP, ok := wireguard.ReconcileSelfMgmtIP(kt, s.selfPubKey); ok && mgmtIP != s.ensuredMgmtIP {
+		if err := s.backend.EnsureInterface(mgmtIP); err != nil {
+			s.setLastError(err)
+			s.applyMu.Unlock()
+			return fmt.Errorf("ensure wireguard interface: %w", err)
+		}
+		s.ensuredMgmtIP = mgmtIP
+	}
+
 	s.mu.RLock()
 	for i := range peers {
 		if psk, ok := s.peerPSKs[peers[i].PublicKey]; ok {
@@ -195,7 +210,9 @@ func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 	}
 	s.mu.RUnlock()
 
-	if err := s.backend.ApplyPeers(peers); err != nil {
+	effectivePeers := s.applyEndpointOverrides(peers)
+
+	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
 		s.applyMu.Unlock()
 		return fmt.Errorf("apply wireguard peers: %w", err)
@@ -225,7 +242,8 @@ func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 	s.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
 	s.leaseExpired = false
 	s.lastErr = ""
-	s.peers = wireguard.ClonePeerConfigs(peers)
+	s.basePeers = wireguard.ClonePeerConfigs(peers)
+	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
 
 	s.applyMu.Unlock()
@@ -255,7 +273,7 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	s.mu.RLock()
 	leaseExpired := s.leaseExpired
 	expiresAt := s.expiresAt
-	peersCopy := wireguard.ClonePeerConfigs(s.peers)
+	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
 	s.mu.RUnlock()
 
 	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
@@ -263,9 +281,9 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	}
 
 	found := false
-	for i := range peersCopy {
-		if peersCopy[i].PublicKey == peerWGPub {
-			peersCopy[i].PresharedKey = psk
+	for i := range basePeers {
+		if basePeers[i].PublicKey == peerWGPub {
+			basePeers[i].PresharedKey = psk
 			found = true
 			break
 		}
@@ -274,7 +292,9 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 		return ErrPeerNotActive
 	}
 
-	if err := s.backend.ApplyPeers(peersCopy); err != nil {
+	effectivePeers := s.applyEndpointOverrides(basePeers)
+
+	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
 		return fmt.Errorf("apply wireguard peer PSK: %w", err)
 	}
@@ -286,9 +306,56 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	} else {
 		s.peerPSKs[peerWGPub] = psk
 	}
-	s.peers = wireguard.ClonePeerConfigs(peersCopy)
+	s.basePeers = wireguard.ClonePeerConfigs(basePeers)
+	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
 	return nil
+}
+
+// ReapplyPeers re-evaluates EndpointOverride for the currently active peer set
+// and applies the resulting endpoints to the backend. It fails closed with
+// keytable.ErrLeaseExpired when the active KeyTable lease has expired.
+func (s *Syncer) ReapplyPeers() error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	s.mu.RLock()
+	leaseExpired := s.leaseExpired
+	expiresAt := s.expiresAt
+	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
+	s.mu.RUnlock()
+
+	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+		return keytable.ErrLeaseExpired
+	}
+	if len(basePeers) == 0 {
+		return nil
+	}
+
+	effectivePeers := s.applyEndpointOverrides(basePeers)
+	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
+		s.setLastError(err)
+		return fmt.Errorf("reapply wireguard peers: %w", err)
+	}
+
+	s.mu.Lock()
+	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Syncer) applyEndpointOverrides(basePeers []wireguard.PeerConfig) []wireguard.PeerConfig {
+	effective := wireguard.ClonePeerConfigs(basePeers)
+	if s.endpointOverride == nil {
+		return effective
+	}
+	for i := range effective {
+		peerCopy := wireguard.ClonePeerConfigs(effective[i : i+1])[0]
+		if override := s.endpointOverride(peerCopy); len(override) > 0 {
+			effective[i].Endpoints = append([]string(nil), override...)
+		}
+	}
+	return effective
 }
 
 // CheckLease checks whether the active verified KeyTable lease has expired.
@@ -328,6 +395,7 @@ func (s *Syncer) CheckLease() (bool, error) {
 		s.peerPSKs[pub] = [32]byte{}
 		delete(s.peerPSKs, pub)
 	}
+	s.basePeers = nil
 	s.peers = nil
 	s.leaseExpired = true
 	s.lastErr = keytable.ErrLeaseExpired.Error()

@@ -1,0 +1,51 @@
+{{define "nat_panel"}}
+{{template "alert_feedback" .Feedback}}
+
+<form hx-post="/ui/nat/add" hx-target="#nat-panel" hx-swap="innerHTML" class="row g-2 align-items-end mb-3">
+  <div class="col-md-5">
+    <label for="nat-overlay-ip" class="form-label small fw-semibold mb-1">Overlay Client IP (<code>10.128.0.0/10</code>)</label>
+    <input id="nat-overlay-ip" name="overlay_client_ip" type="text" class="form-control form-control-sm" placeholder="10.128.0.10" value="{{.FormOverlayIP}}" required />
+  </div>
+  <div class="col-md-5">
+    <label for="nat-local-ip" class="form-label small fw-semibold mb-1">Local Retro LAN IP</label>
+    <input id="nat-local-ip" name="local_lan_ip" type="text" class="form-control form-control-sm" placeholder="192.168.1.35" value="{{.FormLocalLANIP}}" required />
+  </div>
+  <div class="col-md-2 d-grid">
+    <button type="submit" class="btn btn-primary btn-sm">
+      <i class="fa fa-plus me-1" aria-hidden="true"></i>Add Mapping
+    </button>
+  </div>
+</form>
+
+{{- if .NATMappings}}
+<div class="table-responsive">
+  <table class="table table-sm table-striped table-hover align-middle mb-0">
+    <thead>
+      <tr>
+        <th>Overlay Client IP</th>
+        <th>Local LAN IP</th>
+        <th class="text-end">Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{- range .NATMappings}}
+      <tr>
+        <td><code>{{.OverlayClientIP}}</code></td>
+        <td><code>{{.LocalLANIP}}</code></td>
+        <td class="text-end">
+          <form hx-post="/ui/nat/delete" hx-target="#nat-panel" hx-swap="innerHTML" class="d-inline">
+            <input type="hidden" name="overlay_client_ip" value="{{.OverlayClientIP}}" />
+            <button type="submit" class="btn btn-outline-danger btn-sm">
+              <i class="fa fa-trash me-1" aria-hidden="true"></i>Delete
+            </button>
+          </form>
+        </td>
+      </tr>
+      {{- end}}
+    </tbody>
+  </table>
+</div>
+{{- else}}
+<p class="text-muted mb-0">No 1:1 NAT mappings configured yet.</p>
+{{- end}}
+{{end}}

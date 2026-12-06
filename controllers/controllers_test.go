@@ -20,11 +20,14 @@
 package controllers
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +36,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"google.golang.org/grpc"
 
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
@@ -41,6 +45,8 @@ import (
 	"retrocomp.network/endpoint/wireguard"
 	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
+
+	rcnpb "retrocomp.network/librcn-api"
 )
 
 func openControllerTestDB(t *testing.T) *db.Database {
@@ -449,6 +455,7 @@ func TestApiHandler_Settings(t *testing.T) {
 	}{
 		{name: "unknown_key", body: `{"mgmt_ip":"10.253.0.99","wg0.private_key":"evil"}`},
 		{name: "invalid_mgmt_ip", body: `{"mgmt_ip":"not-an-ip"}`},
+		{name: "non_mgmt_subnet_ip", body: `{"mgmt_ip":"192.168.1.5"}`},
 		{name: "invalid_lan_mode", body: `{"lan_mode":"nat; rm -rf /"}`},
 		{name: "invalid_dns_zone", body: `{"dns_zone":"..bad zone"}`},
 		{name: "malformed_json", body: `{`},
@@ -739,5 +746,561 @@ func TestApiHandler_DNS(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("DELETE /api/v1/dns status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+type stubIPAllocationClient struct {
+	resp *rcnpb.AllocationResponse
+	err  error
+}
+
+func (s stubIPAllocationClient) Request(_ context.Context, _ *rcnpb.Nothing, _ ...grpc.CallOption) (*rcnpb.AllocationResponse, error) {
+	return s.resp, s.err
+}
+
+func (s stubIPAllocationClient) Release(_ context.Context, _ *rcnpb.ReleaseRequest, _ ...grpc.CallOption) (*rcnpb.Nothing, error) {
+	return &rcnpb.Nothing{}, nil
+}
+
+func (s stubIPAllocationClient) GetAll(_ context.Context, _ *rcnpb.Nothing, _ ...grpc.CallOption) (grpc.ServerStreamingClient[rcnpb.AllocationResponse], error) {
+	return nil, errors.New("not implemented")
+}
+
+func postFormRequest(router *mux.Router, path string, values url.Values) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(values.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestDashboardHandler_FullPagesHTMXAndBS5(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	if err := database.PutKey("wg0.public_key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="); err != nil {
+		t.Fatalf("PutKey(wg0.public_key) error: %v", err)
+	}
+	if err := database.PutKey(wireguard.MLKEMFingerprintSettingKey, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="); err != nil {
+		t.Fatalf("PutKey(mlkem_fp) error: %v", err)
+	}
+
+	dh := NewDashboardHandler(database, os.DirFS(".."))
+	dh.SetIPAllocationClient(stubIPAllocationClient{
+		resp: &rcnpb.AllocationResponse{
+			Allocation:     &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 128, 0, 42)},
+			TimeToLiveDays: 30,
+		},
+	})
+	router := mux.NewRouter()
+	dh.RegisterPages(router)
+
+	tests := []struct {
+		name           string
+		path           string
+		wantSubstrings []string
+	}{
+		{
+			name: "dashboard_first_run",
+			path: "/",
+			wantSubstrings: []string{
+				`/static/js/htmx.min.js`,
+				`/static/js/bootstrap.bundle.min.js`,
+				`/static/css/font-awesome.min.css`,
+				`/static/images/favicon.ico`,
+				`data-bs-toggle="collapse"`,
+				`data-bs-target="#navbarSupportedContent"`,
+				`me-auto`,
+				`hx-post="/ui/settings"`,
+				`hx-target="#quick-activate-feedback"`,
+				`hx-get="/ui/partials/status"`,
+				`hx-get="/ui/partials/peers"`,
+				`rcnCopy(`,
+			},
+		},
+		{
+			name: "ip_page",
+			path: "/ip",
+			wantSubstrings: []string{
+				`/static/js/htmx.min.js`,
+				`hx-post="/ui/nat/add"`,
+				`hx-target="#nat-panel"`,
+				`hx-post="/ui/ip/request"`,
+				`hx-target="#alloc-feedback"`,
+				`Request New Client IP`,
+			},
+		},
+		{
+			name: "dns_page",
+			path: "/dns",
+			wantSubstrings: []string{
+				`/static/js/htmx.min.js`,
+				`hx-post="/ui/dns/add"`,
+				`hx-target="#dns-panel"`,
+				`ndots:2`,
+				`10.254.254.253`,
+				`10.254.254.254`,
+			},
+		},
+		{
+			name: "settings_page",
+			path: "/settings",
+			wantSubstrings: []string{
+				`/static/js/htmx.min.js`,
+				`hx-post="/ui/settings"`,
+				`hx-target="#settings-feedback"`,
+				`name="mgmt_ip"`,
+				`name="lan_mode"`,
+				`name="dns_zone"`,
+				`Schema Version`,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want %d", tt.path, rec.Code, http.StatusOK)
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "popper.min.js") {
+				t.Errorf("GET %s should not load redundant popper.min.js", tt.path)
+			}
+			for _, want := range tt.wantSubstrings {
+				if !strings.Contains(body, want) {
+					t.Errorf("GET %s missing %q", tt.path, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardHandler_HTMXPartials(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	if err := database.PutKey(NATMappingsSettingKey, `[{"overlay_client_ip":"10.128.0.10","local_lan_ip":"192.168.1.35"}]`); err != nil {
+		t.Fatalf("PutKey(nat) error: %v", err)
+	}
+	if err := database.PutKey(DNSRecordsSettingKey, `[{"host":"crystaldragon","address":"10.128.0.10"}]`); err != nil {
+		t.Fatalf("PutKey(dns) error: %v", err)
+	}
+	if err := database.PutKey("dns_zone", "alice.user.i.retrocomp.network."); err != nil {
+		t.Fatalf("PutKey(dns_zone) error: %v", err)
+	}
+
+	var peerKey, psk [32]byte
+	peerKey[0] = 0x55
+	peerKey[31] = 0xAA
+	psk[0] = 0x77
+	peerKeyB64 := base64.StdEncoding.EncodeToString(peerKey[:])
+
+	dh := NewDashboardHandler(database, os.DirFS(".."))
+	dh.SetSyncStatusProvider(stubSyncStatusProvider{
+		status: syncer.SyncStatus{
+			Epoch:        14,
+			PeerCount:    1,
+			PSKPeerCount: 1,
+			ExpiresAt:    time.Unix(1_700_003_600, 0).UTC(),
+			LeaseExpired: false,
+			Connected:    true,
+			Peers: []wireguard.PeerConfig{{
+				NodeID:       9,
+				PublicKey:    peerKey,
+				PresharedKey: psk,
+				AllowedIPs:   []uint32{keytable.IPv4(10, 253, 0, 9), keytable.IPv4(10, 128, 0, 99)},
+				Endpoints:    []string{"203.0.113.9:51820"},
+				RelayRegion:  "us-west",
+			}},
+		},
+	})
+	dh.SetTraversalStatusProvider(stubTraversalStatusProvider{
+		status: traversal.Status{
+			LastUnderlay:       "198.51.100.7:51820",
+			RelayConnected:     true,
+			RelayedPacketsSent: 12,
+			RelayedPacketsRecv: 8,
+		},
+	})
+
+	router := mux.NewRouter()
+	dh.RegisterPages(router)
+
+	tests := []struct {
+		name           string
+		path           string
+		wantSubstrings []string
+	}{
+		{
+			name: "status_partial_valid",
+			path: "/ui/partials/status",
+			wantSubstrings: []string{
+				"Connected",
+				"<code>14</code>",
+				"Valid",
+				"PQ-PSK: 1",
+				"198.51.100.7:51820",
+				"<code>12</code>",
+				"<code>8</code>",
+			},
+		},
+		{
+			name: "peers_partial",
+			path: "/ui/partials/peers",
+			wantSubstrings: []string{
+				"<code>9</code>",
+				`title="` + peerKeyB64 + `"`,
+				truncatePublicKey(peerKeyB64),
+				"10.253.0.9",
+				"10.128.0.99",
+				"203.0.113.9:51820",
+				"Active",
+				"us-west",
+			},
+		},
+		{
+			name: "nat_partial",
+			path: "/ui/partials/nat",
+			wantSubstrings: []string{
+				"10.128.0.10",
+				"192.168.1.35",
+				`hx-post="/ui/nat/add"`,
+				`hx-post="/ui/nat/delete"`,
+			},
+		},
+		{
+			name: "dns_partial",
+			path: "/ui/partials/dns",
+			wantSubstrings: []string{
+				"crystaldragon",
+				"crystaldragon.alice.user.i.retrocomp.network.",
+				"10.128.0.10",
+				`hx-post="/ui/dns/add"`,
+				`hx-post="/ui/dns/delete"`,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want %d", tt.path, rec.Code, http.StatusOK)
+			}
+			body := rec.Body.String()
+			for _, want := range tt.wantSubstrings {
+				if !strings.Contains(body, want) {
+					t.Errorf("GET %s missing %q; body=%q", tt.path, want, body)
+				}
+			}
+		})
+	}
+
+	// Verify expired lease renders red warning badge in status and peers partials.
+	dh.SetSyncStatusProvider(stubSyncStatusProvider{
+		status: syncer.SyncStatus{
+			Epoch:        14,
+			PeerCount:    0,
+			LeaseExpired: true,
+			Connected:    false,
+		},
+	})
+	for _, path := range []string{"/ui/partials/status", "/ui/partials/peers"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s (expired) status = %d, want %d", path, rec.Code, http.StatusOK)
+		}
+		if !strings.Contains(rec.Body.String(), "Lease Expired — Peers Purged") {
+			t.Errorf("GET %s (expired) missing lease expired warning", path)
+		}
+	}
+}
+
+func TestDashboardHandler_HTMXNATMutations(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	natBackend := nat.NewMemoryBackend()
+	dh := NewDashboardHandler(database, os.DirFS(".."))
+	dh.SetNATBackend(natBackend)
+
+	router := mux.NewRouter()
+	dh.RegisterPages(router)
+
+	// Valid add applies to NATBackend and persists to SQLite.
+	rec := postFormRequest(router, "/ui/nat/add", url.Values{
+		"overlay_client_ip": {"10.128.0.15"},
+		"local_lan_ip":      {"192.168.1.35"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /ui/nat/add status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"alert-success", "10.128.0.15", "192.168.1.35"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("POST /ui/nat/add missing %q; body=%q", want, body)
+		}
+	}
+	if natBackend.ApplyCount() != 1 || len(natBackend.Mappings()) != 1 {
+		t.Fatalf("natBackend = (apply=%d, len=%d), want (1, 1)", natBackend.ApplyCount(), len(natBackend.Mappings()))
+	}
+
+	// Invalid NAT submissions return alert-danger and HTML-escape XSS payloads.
+	badCases := []struct {
+		name    string
+		overlay string
+		local   string
+	}{
+		{name: "non_client_subnet", overlay: "10.253.0.1", local: "192.168.1.36"},
+		{name: "duplicate_overlay", overlay: "10.128.0.15", local: "192.168.1.37"},
+		{name: "xss_payload", overlay: `<script>alert(1)</script>`, local: "192.168.1.38"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postFormRequest(router, "/ui/nat/add", url.Values{
+				"overlay_client_ip": {tc.overlay},
+				"local_lan_ip":      {tc.local},
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /ui/nat/add (%s) status = %d, want %d", tc.name, rec.Code, http.StatusOK)
+			}
+			got := rec.Body.String()
+			if !strings.Contains(got, "alert-danger") {
+				t.Errorf("POST /ui/nat/add (%s) missing alert-danger; body=%q", tc.name, got)
+			}
+			if strings.Contains(got, "<script>alert(1)</script>") {
+				t.Errorf("POST /ui/nat/add (%s) rendered unescaped script tag", tc.name)
+			}
+		})
+	}
+	if natBackend.ApplyCount() != 1 {
+		t.Errorf("natBackend.ApplyCount() after invalid adds = %d, want 1", natBackend.ApplyCount())
+	}
+
+	// Deleting nonexistent entry returns alert-danger.
+	rec = postFormRequest(router, "/ui/nat/delete", url.Values{"overlay_client_ip": {"10.128.9.9"}})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-danger") {
+		t.Errorf("POST /ui/nat/delete (missing) = (%d, %q), want alert-danger", rec.Code, rec.Body.String())
+	}
+
+	// Valid delete purges NATBackend and persists empty list.
+	rec = postFormRequest(router, "/ui/nat/delete", url.Values{"overlay_client_ip": {"10.128.0.15"}})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-success") {
+		t.Fatalf("POST /ui/nat/delete = (%d, %q), want alert-success", rec.Code, rec.Body.String())
+	}
+	if natBackend.PurgeCount() != 1 || len(natBackend.Mappings()) != 0 {
+		t.Errorf("natBackend after delete = (purge=%d, len=%d), want (1, 0)", natBackend.PurgeCount(), len(natBackend.Mappings()))
+	}
+
+	// GET on POST-only routes returns 405.
+	for _, path := range []string{"/ui/nat/add", "/ui/nat/delete"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET %s status = %d, want %d", path, rec.Code, http.StatusMethodNotAllowed)
+		}
+	}
+}
+
+func TestDashboardHandler_HTMXDNSMutations(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	zone := rcndns.NewZoneStore()
+	dh := NewDashboardHandler(database, os.DirFS(".."))
+	dh.SetDNSZone(zone, "bob.user.i.retrocomp.network.")
+
+	router := mux.NewRouter()
+	dh.RegisterPages(router)
+
+	// Valid add persists to SQLite and updates live ZoneStore.
+	rec := postFormRequest(router, "/ui/dns/add", url.Values{
+		"host":    {"crystaldragon"},
+		"address": {"10.128.0.22"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /ui/dns/add status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"alert-success", "crystaldragon", "10.128.0.22"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("POST /ui/dns/add missing %q; body=%q", want, body)
+		}
+	}
+	recs, found := zone.Lookup("crystaldragon.bob.user.i.retrocomp.network.", rcndns.TypeA)
+	if !found || len(recs) != 1 || binary.BigEndian.Uint32(recs[0].RData) != keytable.IPv4(10, 128, 0, 22) {
+		t.Fatalf("zone.Lookup(crystaldragon) = (%+v, %v), want 10.128.0.22", recs, found)
+	}
+
+	// Invalid host, non-client IP, duplicate, and XSS payload all return alert-danger with escaping.
+	badCases := []struct {
+		name    string
+		host    string
+		address string
+	}{
+		{name: "invalid_host", host: "-bad", address: "10.128.0.23"},
+		{name: "non_client_ip", host: "apple2", address: "10.253.0.2"},
+		{name: "duplicate", host: "crystaldragon", address: "10.128.0.22"},
+		{name: "xss_host", host: `<script>alert(1)</script>`, address: "10.128.0.24"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postFormRequest(router, "/ui/dns/add", url.Values{
+				"host":    {tc.host},
+				"address": {tc.address},
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /ui/dns/add (%s) status = %d, want %d", tc.name, rec.Code, http.StatusOK)
+			}
+			got := rec.Body.String()
+			if !strings.Contains(got, "alert-danger") {
+				t.Errorf("POST /ui/dns/add (%s) missing alert-danger; body=%q", tc.name, got)
+			}
+			if strings.Contains(got, "<script>alert(1)</script>") {
+				t.Errorf("POST /ui/dns/add (%s) rendered unescaped script tag", tc.name)
+			}
+		})
+	}
+
+	// Delete nonexistent record returns alert-danger.
+	rec = postFormRequest(router, "/ui/dns/delete", url.Values{"host": {"nonexistent"}})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-danger") {
+		t.Errorf("POST /ui/dns/delete (missing) = (%d, %q), want alert-danger", rec.Code, rec.Body.String())
+	}
+
+	// Valid delete removes from SQLite and live ZoneStore.
+	rec = postFormRequest(router, "/ui/dns/delete", url.Values{"host": {"crystaldragon"}})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-success") {
+		t.Fatalf("POST /ui/dns/delete = (%d, %q), want alert-success", rec.Code, rec.Body.String())
+	}
+	if _, found := zone.Lookup("crystaldragon.bob.user.i.retrocomp.network.", rcndns.TypeA); found {
+		t.Error("crystaldragon still present in live ZoneStore after /ui/dns/delete")
+	}
+
+	// GET on POST-only routes returns 405.
+	for _, path := range []string{"/ui/dns/add", "/ui/dns/delete"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET %s status = %d, want %d", path, rec.Code, http.StatusMethodNotAllowed)
+		}
+	}
+}
+
+func TestDashboardHandler_HTMXSettingsAndIPRequest(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	dh := NewDashboardHandler(database, os.DirFS(".."))
+	router := mux.NewRouter()
+	dh.RegisterPages(router)
+
+	// Valid full settings POST persists all fields.
+	rec := postFormRequest(router, "/ui/settings", url.Values{
+		"mgmt_ip":  {"10.253.0.77"},
+		"lan_mode": {"static"},
+		"dns_zone": {"alice.user.i.retrocomp.network."},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-success") {
+		t.Fatalf("POST /ui/settings = (%d, %q), want alert-success", rec.Code, rec.Body.String())
+	}
+	if got := database.GetKeyString("mgmt_ip"); got != "10.253.0.77" {
+		t.Errorf("mgmt_ip = %q, want 10.253.0.77", got)
+	}
+	if got := database.GetKeyString("lan_mode"); got != "static" {
+		t.Errorf("lan_mode = %q, want static", got)
+	}
+	if got := database.GetKeyString("dns_zone"); got != "alice.user.i.retrocomp.network." {
+		t.Errorf("dns_zone = %q, want alice.user.i.retrocomp.network.", got)
+	}
+
+	// Quick activation form submitting only mgmt_ip preserves existing lan_mode and dns_zone.
+	rec = postFormRequest(router, "/ui/settings", url.Values{
+		"mgmt_ip": {"10.253.1.5"},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-success") {
+		t.Fatalf("POST /ui/settings (quick activate) = (%d, %q), want alert-success", rec.Code, rec.Body.String())
+	}
+	if got := database.GetKeyString("lan_mode"); got != "static" {
+		t.Errorf("lan_mode overwritten by partial form: got %q, want static", got)
+	}
+
+	// Reject non-10.253.0.0/16 mgmt_ip, invalid dns_zone, XSS payload, and empty submission.
+	badSettings := []struct {
+		name   string
+		values url.Values
+	}{
+		{name: "non_mgmt_subnet", values: url.Values{"mgmt_ip": {"10.128.0.5"}}},
+		{name: "invalid_mgmt_ip", values: url.Values{"mgmt_ip": {"not-an-ip"}}},
+		{name: "xss_dns_zone", values: url.Values{"dns_zone": {`<script>alert(1)</script>`}}},
+		{name: "invalid_lan_mode", values: url.Values{"lan_mode": {"dhcp; evil"}}},
+		{name: "no_fields", values: url.Values{}},
+	}
+	for _, tc := range badSettings {
+		t.Run("settings_"+tc.name, func(t *testing.T) {
+			rec := postFormRequest(router, "/ui/settings", tc.values)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST /ui/settings (%s) status = %d, want %d", tc.name, rec.Code, http.StatusOK)
+			}
+			got := rec.Body.String()
+			if !strings.Contains(got, "alert-danger") {
+				t.Errorf("POST /ui/settings (%s) missing alert-danger; body=%q", tc.name, got)
+			}
+			if strings.Contains(got, "<script>alert(1)</script>") {
+				t.Errorf("POST /ui/settings (%s) rendered unescaped script tag", tc.name)
+			}
+		})
+	}
+
+	// /ui/ip/request while disconnected returns alert-danger.
+	rec = postFormRequest(router, "/ui/ip/request", url.Values{})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-danger") {
+		t.Errorf("POST /ui/ip/request (disconnected) = (%d, %q), want alert-danger", rec.Code, rec.Body.String())
+	}
+
+	// /ui/ip/request when RPC fails returns alert-danger.
+	dh.SetIPAllocationClient(stubIPAllocationClient{err: errors.New("quota exceeded")})
+	rec = postFormRequest(router, "/ui/ip/request", url.Values{})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-danger") || !strings.Contains(rec.Body.String(), "quota exceeded") {
+		t.Errorf("POST /ui/ip/request (error) = (%d, %q), want alert-danger with error text", rec.Code, rec.Body.String())
+	}
+
+	// /ui/ip/request when RPC succeeds returns alert-success with allocated IP and TTL.
+	dh.SetIPAllocationClient(stubIPAllocationClient{
+		resp: &rcnpb.AllocationResponse{
+			Allocation:     &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 128, 0, 88)},
+			TimeToLiveDays: 90,
+		},
+	})
+	rec = postFormRequest(router, "/ui/ip/request", url.Values{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /ui/ip/request (ok) status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	got := rec.Body.String()
+	for _, want := range []string{"alert-success", "10.128.0.88", "90 days"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("POST /ui/ip/request (ok) missing %q; body=%q", want, got)
+		}
+	}
+
+	// GET on POST-only routes returns 405.
+	for _, path := range []string{"/ui/settings", "/ui/ip/request"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("GET %s status = %d, want %d", path, rec.Code, http.StatusMethodNotAllowed)
+		}
 	}
 }

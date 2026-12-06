@@ -1,22 +1,50 @@
 {{define "dns"}}
 {{template "header" .}}
 
-<div class="shadow card">
+<div class="shadow card mb-4">
+  <div class="card-header bg-light">
+    <h5 class="mb-0"><i class="fa fa-list me-2 text-primary" aria-hidden="true"></i>Local DNS A Records</h5>
+  </div>
   <div class="card-body">
-    <h5 class="card-title">Delegated DNS Zone</h5>
-    <p class="card-text">
-      RCN endpoints receive a delegated DNS zone served over the WireGuard overlay network.
+    <p class="card-text text-muted small">
+      Publish hostnames for retro machines mapped onto the RCN client overlay (<code>10.128.0.0/10</code>).
     </p>
-    <dl class="row mb-0">
-      <dt class="col-sm-3">Delegated Zone</dt>
+    <div id="dns-panel">
+      {{template "dns_panel" .DNS}}
+    </div>
+  </div>
+</div>
+
+<div class="shadow card">
+  <div class="card-header bg-light">
+    <h5 class="mb-0"><i class="fa fa-globe me-2 text-primary" aria-hidden="true"></i>Split-Horizon DNS</h5>
+  </div>
+  <div class="card-body">
+    <p class="card-text small text-muted">
+      RCN endpoints serve their delegated subscriber zone authoritatively while forwarding central RCN service lookups over the WireGuard overlay network.
+    </p>
+    <dl class="row mb-3">
+      <dt class="col-sm-3">Subscriber DNS Zone</dt>
       <dd class="col-sm-9">
         {{- if .DNSZone}}<code>{{.DNSZone}}</code>{{else}}<span class="text-muted">Not configured</span>{{end}}
       </dd>
-      <dt class="col-sm-3">RCN DNS Server</dt>
+      <dt class="col-sm-3">Central RCN DNS</dt>
       <dd class="col-sm-9"><code>{{.DNSServerIP}}</code></dd>
       <dt class="col-sm-3">RCN RPC Server</dt>
       <dd class="col-sm-9"><code>{{.RPCServerIP}}</code></dd>
     </dl>
+
+    <div class="bg-light border rounded p-3 small">
+      <div class="fw-semibold mb-1">Retro Host <code>ndots:2</code> Shorthand Example</div>
+      <p class="text-muted mb-2">
+        Configure vintage resolvers with search domains and <code>ndots:2</code> so short two-label names resolve seamlessly:
+      </p>
+      <pre class="mb-0"><code>search user.i.retrocomp.network svc.i.retrocomp.network
+options ndots:2
+# Example lookups:
+#   crystaldragon.bob  -&gt; crystaldragon.bob.user.i.retrocomp.network.
+#   mgmt.svc           -&gt; mgmt.svc.i.retrocomp.network. ({{.RPCServerIP}})</code></pre>
+    </div>
   </div>
 </div>
 

@@ -318,6 +318,10 @@ func validateSettingValue(key, val string) error {
 		if err != nil || !addr.Is4() {
 			return fmt.Errorf("mgmt_ip must be a valid IPv4 address: %q", val)
 		}
+		b := addr.As4()
+		if !keytable.IsMgmtIP(keytable.IPv4(b[0], b[1], b[2], b[3])) {
+			return fmt.Errorf("mgmt_ip %q must be within management subnet 10.253.0.0/16", val)
+		}
 		return nil
 	case "lan_mode":
 		if val == "" {
@@ -358,6 +362,30 @@ func validateSettingValue(key, val string) error {
 	}
 }
 
+func validateSettingsUpdates(updates map[string]string) ([]string, error) {
+	keys := make([]string, 0, len(updates))
+	for k, v := range updates {
+		if !slices.Contains(allowedSettingsKeys, k) {
+			return nil, fmt.Errorf("unknown setting key %q", k)
+		}
+		if err := validateSettingValue(k, v); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys, nil
+}
+
+func persistSettingsUpdates(database *db.Database, keys []string, updates map[string]string) error {
+	for _, k := range keys {
+		if err := database.PutKey(k, updates[k]); err != nil {
+			return fmt.Errorf("persist setting %q: %w", k, err)
+		}
+	}
+	return nil
+}
+
 func (h *ApiHandler) currentSettings() map[string]string {
 	out := make(map[string]string, len(allowedSettingsKeys))
 	for _, k := range allowedSettingsKeys {
@@ -387,26 +415,15 @@ func (h *ApiHandler) settings(w http.ResponseWriter, r *http.Request) {
 
 		// Validate all keys and values before mutating SQLite so rejected
 		// requests never leave partial updates behind.
-		keys := make([]string, 0, len(updates))
-		for k, v := range updates {
-			if !slices.Contains(allowedSettingsKeys, k) {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown setting key %q", k))
-				return
-			}
-			if err := validateSettingValue(k, v); err != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			keys = append(keys, k)
+		keys, err := validateSettingsUpdates(updates)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
 		}
-		slices.Sort(keys)
-
-		for _, k := range keys {
-			if err := h.db.PutKey(k, updates[k]); err != nil {
-				log.Printf("Failed to persist setting %q: %v", k, err)
-				writeJSONError(w, http.StatusInternalServerError, "failed to persist settings")
-				return
-			}
+		if err := persistSettingsUpdates(h.db, keys, updates); err != nil {
+			log.Printf("Failed to persist settings: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to persist settings")
+			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -468,6 +485,31 @@ func LoadNATMappings(database *db.Database) ([]wireguard.NATMapping, error) {
 	return parseNATMappingsJSON(raw)
 }
 
+func applyAndPersistNATMappings(database *db.Database, nb wireguard.NATBackend, validated []wireguard.NATMapping) ([]NATMappingJSON, error) {
+	canonical := natMappingsToJSON(validated)
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return nil, fmt.Errorf("encode NAT mappings: %w", err)
+	}
+
+	if nb != nil {
+		var applyErr error
+		if len(validated) == 0 {
+			applyErr = nb.PurgeAllMappings()
+		} else {
+			applyErr = nb.ApplyMappings(validated)
+		}
+		if applyErr != nil {
+			return nil, fmt.Errorf("apply NAT mappings: %w", applyErr)
+		}
+	}
+
+	if err := database.PutKey(NATMappingsSettingKey, string(encoded)); err != nil {
+		return nil, fmt.Errorf("persist NAT mappings: %w", err)
+	}
+	return canonical, nil
+}
+
 func (h *ApiHandler) natMappings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -498,34 +540,14 @@ func (h *ApiHandler) natMappings(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		canonical := natMappingsToJSON(validated)
-		encoded, err := json.Marshal(canonical)
-		if err != nil {
-			log.Printf("Failed to marshal canonical NAT mappings: %v", err)
-			writeJSONError(w, http.StatusInternalServerError, "failed to encode NAT mappings")
-			return
-		}
 
 		h.natMu.Lock()
 		defer h.natMu.Unlock()
 
-		if nb := h.natBackendRef(); nb != nil {
-			var applyErr error
-			if len(validated) == 0 {
-				applyErr = nb.PurgeAllMappings()
-			} else {
-				applyErr = nb.ApplyMappings(validated)
-			}
-			if applyErr != nil {
-				log.Printf("Failed to apply NAT mappings: %v", applyErr)
-				writeJSONError(w, http.StatusInternalServerError, "failed to apply NAT mappings")
-				return
-			}
-		}
-
-		if err := h.db.PutKey(NATMappingsSettingKey, string(encoded)); err != nil {
-			log.Printf("Failed to persist NAT mappings: %v", err)
-			writeJSONError(w, http.StatusInternalServerError, "failed to persist NAT mappings")
+		canonical, err := applyAndPersistNATMappings(h.db, h.natBackendRef(), validated)
+		if err != nil {
+			log.Printf("Failed to update NAT mappings: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to update NAT mappings")
 			return
 		}
 
@@ -638,6 +660,20 @@ func ApplyDNSRecordsToZone(zone *rcndns.ZoneStore, domain string, records []DNSR
 	zone.ReplaceAllRecords(zoneRecords)
 }
 
+func persistAndApplyDNSRecords(database *db.Database, zone *rcndns.ZoneStore, domain string, canonical []DNSRecord) error {
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return fmt.Errorf("encode DNS records: %w", err)
+	}
+	if err := database.PutKey(DNSRecordsSettingKey, string(encoded)); err != nil {
+		return fmt.Errorf("persist DNS records: %w", err)
+	}
+	if zone != nil && domain != "" {
+		ApplyDNSRecordsToZone(zone, domain, canonical)
+	}
+	return nil
+}
+
 func (h *ApiHandler) dnsRecords(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -668,23 +704,15 @@ func (h *ApiHandler) dnsRecords(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		encoded, err := json.Marshal(canonical)
-		if err != nil {
-			log.Printf("Failed to marshal canonical DNS records: %v", err)
-			writeJSONError(w, http.StatusInternalServerError, "failed to encode DNS records")
-			return
-		}
 
 		h.dnsMu.Lock()
 		defer h.dnsMu.Unlock()
 
-		if err := h.db.PutKey(DNSRecordsSettingKey, string(encoded)); err != nil {
-			log.Printf("Failed to persist DNS records: %v", err)
+		zone, domain := h.dnsZoneRef()
+		if err := persistAndApplyDNSRecords(h.db, zone, domain, canonical); err != nil {
+			log.Printf("Failed to update DNS records: %v", err)
 			writeJSONError(w, http.StatusInternalServerError, "failed to persist DNS records")
 			return
-		}
-		if zone, domain := h.dnsZoneRef(); zone != nil && domain != "" {
-			ApplyDNSRecordsToZone(zone, domain, canonical)
 		}
 
 		w.Header().Set("Content-Type", "application/json")

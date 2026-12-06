@@ -1,0 +1,61 @@
+{{define "peers_panel"}}
+{{- if .LeaseExpired}}
+<div class="alert alert-danger py-2 mb-3" role="alert">
+  <i class="fa fa-exclamation-triangle me-1" aria-hidden="true"></i>
+  Lease Expired — Peers Purged fail-closed until coordination sync recovers.
+</div>
+{{- end}}
+
+{{- if .Peers}}
+<div class="table-responsive">
+  <table class="table table-sm table-striped table-hover align-middle mb-0">
+    <thead>
+      <tr>
+        <th>Node ID</th>
+        <th>Public Key</th>
+        <th>Allowed IPs</th>
+        <th>Endpoint</th>
+        <th>PQ PSK</th>
+        <th>Relay Region</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{- range .Peers}}
+      <tr>
+        <td><code>{{.NodeID}}</code></td>
+        <td><code title="{{.PublicKeyB64}}">{{.PublicKeyShort}}</code></td>
+        <td>
+          {{- range .AllowedIPs}}
+          <span class="badge bg-light text-dark border me-1"><code>{{.}}</code></span>
+          {{- end}}
+        </td>
+        <td>
+          {{- if .Endpoint}}
+          <code>{{.Endpoint}}</code>
+          {{- else}}
+          <span class="text-muted">&mdash;</span>
+          {{- end}}
+        </td>
+        <td>
+          {{- if .HasPSK}}
+          <span class="badge bg-success"><i class="fa fa-shield me-1" aria-hidden="true"></i>Active</span>
+          {{- else}}
+          <span class="badge bg-secondary">Pending</span>
+          {{- end}}
+        </td>
+        <td>
+          {{- if .RelayRegion}}
+          {{.RelayRegion}}
+          {{- else}}
+          <span class="text-muted">&mdash;</span>
+          {{- end}}
+        </td>
+      </tr>
+      {{- end}}
+    </tbody>
+  </table>
+</div>
+{{- else}}
+<p class="text-muted mb-0">No active mesh peers reported by coordination sync.</p>
+{{- end}}
+{{end}}

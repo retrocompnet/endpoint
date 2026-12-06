@@ -1,0 +1,57 @@
+{{define "dns_panel"}}
+{{template "alert_feedback" .Feedback}}
+
+<form hx-post="/ui/dns/add" hx-target="#dns-panel" hx-swap="innerHTML" class="row g-2 align-items-end mb-3">
+  <div class="col-md-5">
+    <label for="dns-host" class="form-label small fw-semibold mb-1">Host Label (e.g. <code>crystaldragon</code>)</label>
+    <input id="dns-host" name="host" type="text" class="form-control form-control-sm" placeholder="crystaldragon" value="{{.FormHost}}" required />
+  </div>
+  <div class="col-md-5">
+    <label for="dns-address" class="form-label small fw-semibold mb-1">Overlay Client IP (<code>10.128.0.0/10</code>)</label>
+    <input id="dns-address" name="address" type="text" class="form-control form-control-sm" placeholder="10.128.0.10" value="{{.FormAddress}}" required />
+  </div>
+  <div class="col-md-2 d-grid">
+    <button type="submit" class="btn btn-primary btn-sm">
+      <i class="fa fa-plus me-1" aria-hidden="true"></i>Add Record
+    </button>
+  </div>
+</form>
+
+{{- if .Records}}
+<div class="table-responsive">
+  <table class="table table-sm table-striped table-hover align-middle mb-0">
+    <thead>
+      <tr>
+        <th>Host</th>
+        {{- if $.DNSZone}}
+        <th>FQDN</th>
+        {{- end}}
+        <th>IPv4 Address</th>
+        <th class="text-end">Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{- range .Records}}
+      <tr>
+        <td><code>{{.Host}}</code></td>
+        {{- if $.DNSZone}}
+        <td><code>{{.Host}}.{{$.DNSZone}}</code></td>
+        {{- end}}
+        <td><code>{{.Address}}</code></td>
+        <td class="text-end">
+          <form hx-post="/ui/dns/delete" hx-target="#dns-panel" hx-swap="innerHTML" class="d-inline">
+            <input type="hidden" name="host" value="{{.Host}}" />
+            <button type="submit" class="btn btn-outline-danger btn-sm">
+              <i class="fa fa-trash me-1" aria-hidden="true"></i>Delete
+            </button>
+          </form>
+        </td>
+      </tr>
+      {{- end}}
+    </tbody>
+  </table>
+</div>
+{{- else}}
+<p class="text-muted mb-0">No local DNS A records configured yet.</p>
+{{- end}}
+{{end}}

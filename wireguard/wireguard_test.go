@@ -375,6 +375,16 @@ func TestMemoryBackend(t *testing.T) {
 		t.Error("PeerByKey(unknown) = true, want false")
 	}
 
+	if err := b.EnsureInterface(keytable.IPv4(10, 253, 0, 1)); err != nil {
+		t.Fatalf("EnsureInterface() error: %v", err)
+	}
+	if got := b.InterfaceMgmtIP(); got != keytable.IPv4(10, 253, 0, 1) {
+		t.Errorf("InterfaceMgmtIP() = %s, want 10.253.0.1", keytable.FormatIPv4(got))
+	}
+	if got := b.EnsureInterfaceCount(); got != 1 {
+		t.Errorf("EnsureInterfaceCount() = %d, want 1", got)
+	}
+
 	if err := b.PurgeAllPeers(); err != nil {
 		t.Fatalf("PurgeAllPeers() error: %v", err)
 	}
@@ -411,10 +421,11 @@ func TestRenderWGConfig(t *testing.T) {
 		},
 	}
 
-	got := RenderWGConfig(privB64, peers)
+	got := RenderWGConfig(privB64, DefaultListenPort, peers)
 	want := strings.Join([]string{
 		"[Interface]",
 		"PrivateKey = " + privB64,
+		"ListenPort = 51820",
 		"",
 		"[Peer]",
 		"PublicKey = " + keyBB64,
@@ -433,10 +444,16 @@ func TestRenderWGConfig(t *testing.T) {
 		t.Fatalf("RenderWGConfig() mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 
-	emptyCfg := RenderWGConfig(privB64, nil)
-	wantEmpty := "[Interface]\nPrivateKey = " + privB64 + "\n"
+	emptyCfg := RenderWGConfig(privB64, DefaultListenPort, nil)
+	wantEmpty := "[Interface]\nPrivateKey = " + privB64 + "\nListenPort = 51820\n"
 	if emptyCfg != wantEmpty {
-		t.Fatalf("RenderWGConfig(empty) = %q, want %q", emptyCfg, wantEmpty)
+		t.Fatalf("RenderWGConfig(empty, 51820) = %q, want %q", emptyCfg, wantEmpty)
+	}
+
+	noPortCfg := RenderWGConfig(privB64, 0, nil)
+	wantNoPort := "[Interface]\nPrivateKey = " + privB64 + "\n"
+	if noPortCfg != wantNoPort {
+		t.Fatalf("RenderWGConfig(empty, 0) = %q, want %q", noPortCfg, wantNoPort)
 	}
 }
 
@@ -522,11 +539,224 @@ func TestWGCommandBackend_KeyPersistenceAndApply(t *testing.T) {
 	if len(appliedConfigs) != 2 {
 		t.Fatalf("len(appliedConfigs) = %d, want 2", len(appliedConfigs))
 	}
+	if !strings.Contains(appliedConfigs[0], "ListenPort = 51820\n") {
+		t.Errorf("ApplyPeers config missing default ListenPort = 51820:\n%s", appliedConfigs[0])
+	}
 	if !strings.Contains(appliedConfigs[0], "[Peer]") || !strings.Contains(appliedConfigs[0], "10.253.0.7/32") {
 		t.Errorf("ApplyPeers config missing peer details:\n%s", appliedConfigs[0])
 	}
 	if strings.Contains(appliedConfigs[1], "[Peer]") {
 		t.Errorf("PurgeAllPeers config still contains [Peer]:\n%s", appliedConfigs[1])
+	}
+	if !strings.Contains(appliedConfigs[1], "ListenPort = 51820\n") {
+		t.Errorf("PurgeAllPeers config missing ListenPort = 51820:\n%s", appliedConfigs[1])
+	}
+
+	backend2.SetListenPort(51999)
+	if err := backend2.PurgeAllPeers(); err != nil {
+		t.Fatalf("PurgeAllPeers(custom port) error: %v", err)
+	}
+	if !strings.Contains(appliedConfigs[2], "ListenPort = 51999\n") {
+		t.Errorf("ApplyPeers after SetListenPort(51999) missing ListenPort = 51999:\n%s", appliedConfigs[2])
+	}
+}
+
+func TestWGCommandBackend_ExecSyncConfTempFile(t *testing.T) {
+	t.Parallel()
+
+	database := openTestDB(t)
+	backend, err := NewWGCommandBackend("wg0", database)
+	if err != nil {
+		t.Fatalf("NewWGCommandBackend() error: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	capturePath := filepath.Join(tmpDir, "captured.conf")
+	metaPath := filepath.Join(tmpDir, "meta.txt")
+	fakeWG := filepath.Join(tmpDir, "fake-wg")
+
+	script := strings.Join([]string{
+		"#!/bin/sh",
+		"set -e",
+		`cmd="$1"; iface="$2"; cfg="$3"`,
+		`perm=$(stat -c '%a' "$cfg")`,
+		`printf '%s|%s|%s|%s\n' "$cmd" "$iface" "$cfg" "$perm" > ` + strconv.Quote(metaPath),
+		`cp "$cfg" ` + strconv.Quote(capturePath),
+		"",
+	}, "\n")
+	if err := os.WriteFile(fakeWG, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake-wg) error: %v", err)
+	}
+	backend.wgBinary = fakeWG
+
+	peerKey := testPubKey(77)
+	if err := backend.ApplyPeers([]PeerConfig{{
+		NodeID:     3,
+		PublicKey:  peerKey,
+		AllowedIPs: []uint32{keytable.IPv4(10, 253, 0, 3)},
+	}}); err != nil {
+		t.Fatalf("ApplyPeers(fake-wg) error: %v", err)
+	}
+
+	metaRaw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("ReadFile(meta) error: %v", err)
+	}
+	parts := strings.Split(strings.TrimSpace(string(metaRaw)), "|")
+	if len(parts) != 4 {
+		t.Fatalf("unexpected fake-wg metadata %q", string(metaRaw))
+	}
+	if parts[0] != "syncconf" || parts[1] != "wg0" {
+		t.Errorf("fake-wg args = (%q, %q), want (\"syncconf\", \"wg0\")", parts[0], parts[1])
+	}
+	if parts[3] != "600" {
+		t.Errorf("temp config file mode = %q, want \"600\"", parts[3])
+	}
+	tmpCfgPath := parts[2]
+	if _, err := os.Stat(tmpCfgPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("temp config file %q still exists after execSyncConf (stat err=%v)", tmpCfgPath, err)
+	}
+
+	captured, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("ReadFile(captured) error: %v", err)
+	}
+	if !strings.Contains(string(captured), "ListenPort = 51820\n") || !strings.Contains(string(captured), "10.253.0.3/32") {
+		t.Errorf("captured wg syncconf file missing expected content:\n%s", string(captured))
+	}
+}
+
+func TestWGCommandBackend_EnsureInterface(t *testing.T) {
+	t.Parallel()
+
+	mgmtIP := keytable.IPv4(10, 253, 1, 9)
+
+	t.Run("fresh_interface_full_sequence", func(t *testing.T) {
+		t.Parallel()
+		database := openTestDB(t)
+		backend, err := NewWGCommandBackend("wg0", database)
+		if err != nil {
+			t.Fatalf("NewWGCommandBackend() error: %v", err)
+		}
+
+		var calls [][]string
+		backend.runIP = func(args ...string) error {
+			calls = append(calls, append([]string(nil), args...))
+			return nil
+		}
+
+		if err := backend.EnsureInterface(mgmtIP); err != nil {
+			t.Fatalf("EnsureInterface() error: %v", err)
+		}
+
+		want := [][]string{
+			{"link", "add", "wg0", "type", "wireguard"},
+			{"addr", "replace", "10.253.1.9/32", "dev", "wg0"},
+			{"link", "set", "up", "dev", "wg0"},
+			{"route", "replace", "10.253.0.0/16", "dev", "wg0"},
+			{"route", "replace", "10.128.0.0/10", "dev", "wg0"},
+			{"route", "replace", "10.254.0.0/16", "dev", "wg0"},
+		}
+		if len(calls) != len(want) {
+			t.Fatalf("EnsureInterface() called ip %d times (%v), want %d (%v)", len(calls), calls, len(want), want)
+		}
+		for i := range want {
+			if !slices.Equal(calls[i], want[i]) {
+				t.Errorf("ip call[%d] = %v, want %v", i, calls[i], want[i])
+			}
+		}
+	})
+
+	t.Run("idempotent_file_exists", func(t *testing.T) {
+		t.Parallel()
+		database := openTestDB(t)
+		backend, err := NewWGCommandBackend("wg0", database)
+		if err != nil {
+			t.Fatalf("NewWGCommandBackend() error: %v", err)
+		}
+
+		var calls int
+		backend.runIP = func(args ...string) error {
+			calls++
+			if len(args) >= 2 && args[0] == "link" && args[1] == "add" {
+				return errors.New("ip link add wg0 type wireguard: exit status 2 (output: RTNETLINK answers: File exists)")
+			}
+			return nil
+		}
+
+		if err := backend.EnsureInterface(mgmtIP); err != nil {
+			t.Fatalf("EnsureInterface(File exists) unexpected error: %v", err)
+		}
+		if calls != 6 {
+			t.Errorf("EnsureInterface(File exists) ip call count = %d, want 6", calls)
+		}
+	})
+
+	t.Run("link_add_other_error_fails", func(t *testing.T) {
+		t.Parallel()
+		database := openTestDB(t)
+		backend, err := NewWGCommandBackend("wg0", database)
+		if err != nil {
+			t.Fatalf("NewWGCommandBackend() error: %v", err)
+		}
+
+		backend.runIP = func(args ...string) error {
+			return errors.New("RTNETLINK answers: Operation not permitted")
+		}
+		if err := backend.EnsureInterface(mgmtIP); err == nil {
+			t.Fatal("EnsureInterface(EPERM) = nil, want error")
+		}
+	})
+
+	t.Run("non_mgmt_ip_skips_addr_replace", func(t *testing.T) {
+		t.Parallel()
+		database := openTestDB(t)
+		backend, err := NewWGCommandBackend("wg0", database)
+		if err != nil {
+			t.Fatalf("NewWGCommandBackend() error: %v", err)
+		}
+
+		var calls [][]string
+		backend.runIP = func(args ...string) error {
+			calls = append(calls, append([]string(nil), args...))
+			return nil
+		}
+		if err := backend.EnsureInterface(0); err != nil {
+			t.Fatalf("EnsureInterface(0) error: %v", err)
+		}
+		if len(calls) != 5 {
+			t.Fatalf("EnsureInterface(0) ip calls = %d (%v), want 5 (no addr replace)", len(calls), calls)
+		}
+	})
+}
+
+func TestReconcileSelfMgmtIP(t *testing.T) {
+	t.Parallel()
+
+	keyA := testPubKey(1)
+	keyB := testPubKey(2)
+	mgmtA := keytable.IPv4(10, 253, 0, 11)
+	mgmtB := keytable.IPv4(10, 253, 0, 22)
+
+	kt := &rcnpb.KeyTable{
+		Peers: []*rcnpb.PeerRecord{
+			makePeer(1, keyA, mgmtA, nil, nil, "us-east"),
+			makePeer(2, keyB, mgmtB, nil, nil, "us-west"),
+		},
+	}
+
+	got, ok := ReconcileSelfMgmtIP(kt, keyB)
+	if !ok || got != mgmtB {
+		t.Errorf("ReconcileSelfMgmtIP(keyB) = (%s, %v), want (%s, true)", keytable.FormatIPv4(got), ok, keytable.FormatIPv4(mgmtB))
+	}
+	if _, ok := ReconcileSelfMgmtIP(kt, testPubKey(99)); ok {
+		t.Error("ReconcileSelfMgmtIP(unknown) = true, want false")
+	}
+	if _, ok := ReconcileSelfMgmtIP(nil, keyA); ok {
+		t.Error("ReconcileSelfMgmtIP(nil) = true, want false")
+	}
+	if _, ok := ReconcileSelfMgmtIP(kt, [32]byte{}); ok {
+		t.Error("ReconcileSelfMgmtIP(zero) = true, want false")
 	}
 }
 
@@ -559,10 +789,11 @@ func TestRenderWGConfig_PresharedKey(t *testing.T) {
 		t.Error("peerWithoutPSK.HasPresharedKey() = true, want false")
 	}
 
-	got := RenderWGConfig(privB64, []PeerConfig{peerWithoutPSK, peerWithPSK})
+	got := RenderWGConfig(privB64, DefaultListenPort, []PeerConfig{peerWithoutPSK, peerWithPSK})
 	want := strings.Join([]string{
 		"[Interface]",
 		"PrivateKey = " + privB64,
+		"ListenPort = 51820",
 		"",
 		"[Peer]",
 		"PublicKey = " + keyBB64,

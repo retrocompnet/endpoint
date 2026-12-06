@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "api.go",
         "dashboard.go",
+        "htmx.go",
         "metrics.go",
     ],
     importpath = "retrocomp.network/endpoint/controllers",
@@ -15,6 +16,7 @@ go_library(
         "//endpoint/syncer",
         "//endpoint/traversal",
         "//endpoint/wireguard",
+        "//librcn-api:go",
         "//pkg/dns",
         "//pkg/keytable",
         "@com_github_gorilla_mux//:mux",
@@ -32,8 +34,10 @@ go_test(
         "//endpoint/syncer",
         "//endpoint/traversal",
         "//endpoint/wireguard",
+        "//librcn-api:go",
         "//pkg/dns",
         "//pkg/keytable",
         "@com_github_gorilla_mux//:mux",
+        "@org_golang_google_grpc//:grpc",
     ],
 )

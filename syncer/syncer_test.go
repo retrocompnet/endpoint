@@ -611,3 +611,114 @@ func TestSyncer_PeerPSKOverlayRevocationAndLeaseExpiry(t *testing.T) {
 		t.Errorf("OnLeaseExpired call count = %d, want 1", gotExpiredCalls)
 	}
 }
+
+func TestSyncer_EnsureInterfaceAndEndpointOverride(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const leaseTTL = 30 * time.Minute
+	env := startTestCoord(t, leaseTTL)
+
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+	}
+
+	var (
+		overrideMu sync.RWMutex
+		overrideEP string
+	)
+	s, err := syncer.New(syncer.Config{
+		Client:     env.client,
+		Verifier:   env.verifier,
+		Backend:    backend,
+		SelfPubKey: selfPub,
+		Now:        env.clock.Now,
+		EndpointOverride: func(peer wireguard.PeerConfig) []string {
+			overrideMu.RLock()
+			ep := overrideEP
+			overrideMu.RUnlock()
+			if peer.PublicKey == peerPub && ep != "" {
+				return []string{ep}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+
+	selfMgmtIP := keytable.IPv4(10, 253, 0, 10)
+	if _, err := env.store.EnrollNode(1, selfPub, selfMgmtIP, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 20), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.20", Port: 51820}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(epoch 2) error: %v", err)
+	}
+
+	// EnsureInterface was automatically invoked with self's management IP.
+	if got := backend.InterfaceMgmtIP(); got != selfMgmtIP {
+		t.Errorf("backend.InterfaceMgmtIP() = %s, want %s", keytable.FormatIPv4(got), keytable.FormatIPv4(selfMgmtIP))
+	}
+	if got := backend.EnsureInterfaceCount(); got != 1 {
+		t.Errorf("backend.EnsureInterfaceCount() = %d, want 1", got)
+	}
+
+	// Another epoch with unchanged self mgmtIP must not redundantly re-run EnsureInterface.
+	if _, err := env.store.AllocateClientIP(2, keytable.IPv4(10, 128, 0, 42)); err != nil {
+		t.Fatalf("AllocateClientIP(2) error: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(epoch 3) error: %v", err)
+	}
+	if got := backend.EnsureInterfaceCount(); got != 1 {
+		t.Errorf("backend.EnsureInterfaceCount() after unchanged mgmtIP = %d, want 1", got)
+	}
+
+	// Direct endpoint is active initially.
+	peerCfg, ok := backend.PeerByKey(peerPub)
+	if !ok || !slices.Equal(peerCfg.Endpoints, []string{"198.51.100.20:51820"}) {
+		t.Fatalf("initial peer endpoints = %v (ok=%v), want [198.51.100.20:51820]", peerCfg.Endpoints, ok)
+	}
+
+	// Switch peer to local WGBridge loopback endpoint and call ReapplyPeers.
+	overrideMu.Lock()
+	overrideEP = "127.0.0.1:45123"
+	overrideMu.Unlock()
+	if err := s.ReapplyPeers(); err != nil {
+		t.Fatalf("ReapplyPeers(relay) error: %v", err)
+	}
+	peerCfg, ok = backend.PeerByKey(peerPub)
+	if !ok || !slices.Equal(peerCfg.Endpoints, []string{"127.0.0.1:45123"}) {
+		t.Fatalf("overridden peer endpoints = %v (ok=%v), want [127.0.0.1:45123]", peerCfg.Endpoints, ok)
+	}
+
+	// Clear override and ReapplyPeers: original KeyTable direct endpoint must be restored.
+	overrideMu.Lock()
+	overrideEP = ""
+	overrideMu.Unlock()
+	if err := s.ReapplyPeers(); err != nil {
+		t.Fatalf("ReapplyPeers(direct) error: %v", err)
+	}
+	peerCfg, ok = backend.PeerByKey(peerPub)
+	if !ok || !slices.Equal(peerCfg.Endpoints, []string{"198.51.100.20:51820"}) {
+		t.Fatalf("restored peer endpoints = %v (ok=%v), want [198.51.100.20:51820]", peerCfg.Endpoints, ok)
+	}
+
+	// Expired lease makes ReapplyPeers fail closed.
+	env.clock.Advance(leaseTTL + time.Second)
+	if err := s.ReapplyPeers(); !errors.Is(err, keytable.ErrLeaseExpired) {
+		t.Errorf("ReapplyPeers(expired) error = %v, want %v", err, keytable.ErrLeaseExpired)
+	}
+}

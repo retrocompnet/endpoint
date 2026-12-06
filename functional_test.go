@@ -3,13 +3,17 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,9 +22,11 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 
+	"retrocomp.network/coord/auth"
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
 	"retrocomp.network/coord/stun"
@@ -50,7 +56,10 @@ func startFunctionalEndpoint(t *testing.T) (*httptest.Server, *db.Database, *nat
 	})
 
 	natBackend := nat.NewMemoryBackend()
-	srv := httptest.NewServer(newRouter(database, nil, nil, natBackend, nil, ""))
+	srv := httptest.NewServer(newRouter(routerDeps{
+		database:   database,
+		natBackend: natBackend,
+	}))
 	t.Cleanup(srv.Close)
 	return srv, database, natBackend
 }
@@ -308,6 +317,16 @@ func TestEndpointHTTPFunctional(t *testing.T) {
 		}
 	})
 
+	t.Run("static_htmx_js", func(t *testing.T) {
+		code, _, body := httpGetBody(t, client, srv.URL+"/static/js/htmx.min.js")
+		if code != http.StatusOK {
+			t.Fatalf("GET /static/js/htmx.min.js status = %d, want %d", code, http.StatusOK)
+		}
+		if len(body) == 0 || !strings.Contains(string(body), "htmx") {
+			t.Errorf("GET /static/js/htmx.min.js returned unexpected body len=%d", len(body))
+		}
+	})
+
 	t.Run("api_nonexistent_404", func(t *testing.T) {
 		code, _, _ := httpGetBody(t, client, srv.URL+"/api/v1/nonexistent")
 		if code != http.StatusNotFound {
@@ -436,7 +455,11 @@ func TestEndpointLiveSyncAndPeersAPI(t *testing.T) {
 	}
 
 	natBackend := nat.NewMemoryBackend()
-	httpSrv := httptest.NewServer(newRouter(database, s, nil, natBackend, nil, ""))
+	httpSrv := httptest.NewServer(newRouter(routerDeps{
+		database:     database,
+		syncProvider: s,
+		natBackend:   natBackend,
+	}))
 	t.Cleanup(httpSrv.Close)
 	httpClient := httpSrv.Client()
 
@@ -1046,8 +1069,8 @@ func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
 		cancelRun()
 		t.Fatalf("unmarshal /api/v1/status: %v", err)
 	}
-	if !strings.HasPrefix(st.STUNUnderlay, "127.0.0.1:") {
-		t.Errorf("GET /api/v1/status stun_underlay = %q, want 127.0.0.1:<port>", st.STUNUnderlay)
+	if st.STUNUnderlay != "127.0.0.1:51820" {
+		t.Errorf("GET /api/v1/status stun_underlay = %q, want %q", st.STUNUnderlay, "127.0.0.1:51820")
 	}
 	if !st.RelayConnected {
 		t.Errorf("GET /api/v1/status relay_connected = false, want true")
@@ -1059,5 +1082,512 @@ func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
 	cancelRun()
 	if err := <-runErrCh; err != nil {
 		t.Fatalf("run() exited with error after graceful cancellation: %v", err)
+	}
+}
+
+func TestEndpointFirstBootKeygenAndCoordMTLS(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("first_boot_without_coord_generates_both_keys", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(probe) error: %v", err)
+		}
+		httpAddr := probeLis.Addr().String()
+		if err := probeLis.Close(); err != nil {
+			t.Fatalf("probeLis.Close() error: %v", err)
+		}
+
+		dataDir := t.TempDir()
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- run(runCtx, logger, endpointConfig{
+				listen:   httpAddr,
+				dataPath: dataDir,
+				wgIface:  "wg0",
+				lanIface: "eth0",
+				natTable: "rcn_nat",
+			})
+		}()
+
+		client := &http.Client{Timeout: time.Second}
+		deadline := time.Now().Add(5 * time.Second)
+		ready := false
+		for time.Now().Before(deadline) {
+			resp, getErr := client.Get("http://" + httpAddr + "/api/v1/health")
+			if getErr == nil {
+				_ = resp.Body.Close() // Best-effort close during readiness poll.
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !ready {
+			cancelRun()
+			t.Fatal("endpoint HTTP server failed to become ready")
+		}
+
+		code, _, body := httpGetBody(t, client, "http://"+httpAddr+"/api/v1/status")
+		if code != http.StatusOK {
+			cancelRun()
+			t.Fatalf("GET /api/v1/status status = %d, want 200", code)
+		}
+		var st struct {
+			PublicKey        string `json:"PublicKey"`
+			MLKEMFingerprint string `json:"mlkem_fingerprint"`
+		}
+		if err := json.Unmarshal(body, &st); err != nil {
+			cancelRun()
+			t.Fatalf("unmarshal /api/v1/status: %v", err)
+		}
+		if len(st.PublicKey) != 44 {
+			t.Errorf("PublicKey len = %d (%q), want 44", len(st.PublicKey), st.PublicKey)
+		}
+		if len(st.MLKEMFingerprint) != 44 {
+			t.Errorf("MLKEMFingerprint len = %d (%q), want 44", len(st.MLKEMFingerprint), st.MLKEMFingerprint)
+		}
+
+		// Dashboard HTML immediately displays both 44-char keys on first boot.
+		dashCode, _, dashBody := httpGetBody(t, client, "http://"+httpAddr+"/")
+		if dashCode != http.StatusOK {
+			cancelRun()
+			t.Fatalf("GET / status = %d, want 200", dashCode)
+		}
+		dashHTML := html.UnescapeString(string(dashBody))
+		if !strings.Contains(dashHTML, st.PublicKey) || !strings.Contains(dashHTML, st.MLKEMFingerprint) {
+			t.Errorf("GET / HTML missing generated WireGuard (%q) or ML-KEM (%q) key", st.PublicKey, st.MLKEMFingerprint)
+		}
+
+		cancelRun()
+		if err := <-runErrCh; err != nil {
+			t.Fatalf("run() exited with error: %v", err)
+		}
+
+		// Verify wg0.private_key was also persisted in SQLite on first boot.
+		database, err := db.New(filepath.Join(dataDir, "endpoint.db"))
+		if err != nil {
+			t.Fatalf("reopen endpoint.db error: %v", err)
+		}
+		defer func() {
+			if closeErr := database.Close(); closeErr != nil {
+				t.Errorf("database.Close() error: %v", closeErr)
+			}
+		}()
+		if priv := database.GetKeyString(wireguard.PrivateKeySettingKey); len(priv) != 44 {
+			t.Errorf("persisted %s len = %d, want 44", wireguard.PrivateKeySettingKey, len(priv))
+		}
+	})
+
+	t.Run("coord_mtls_tls13_connection", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		tmpDir := t.TempDir()
+		ca, err := auth.GenerateCA("rcn-test-ca", time.Hour)
+		if err != nil {
+			t.Fatalf("GenerateCA() error: %v", err)
+		}
+		srvCertPEM, srvKeyPEM, err := ca.IssueServerCert([]string{"coord.test.rcn"}, []net.IP{net.ParseIP("127.0.0.1")}, time.Hour)
+		if err != nil {
+			t.Fatalf("IssueServerCert() error: %v", err)
+		}
+		cliCertPEM, cliKeyPEM, err := ca.IssueNodeCert(1, time.Hour)
+		if err != nil {
+			t.Fatalf("IssueNodeCert() error: %v", err)
+		}
+
+		caPath := filepath.Join(tmpDir, "ca.pem")
+		srvCertPath := filepath.Join(tmpDir, "srv.pem")
+		srvKeyPath := filepath.Join(tmpDir, "srv.key")
+		cliCertPath := filepath.Join(tmpDir, "cli.pem")
+		cliKeyPath := filepath.Join(tmpDir, "cli.key")
+		for path, data := range map[string][]byte{
+			caPath:      ca.CertPEM,
+			srvCertPath: srvCertPEM,
+			srvKeyPath:  srvKeyPEM,
+			cliCertPath: cliCertPEM,
+			cliKeyPath:  cliKeyPEM,
+		} {
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatalf("WriteFile(%q) error: %v", path, err)
+			}
+		}
+
+		srvTLSCfg, err := auth.NewServerTLSConfig(srvCertPath, srvKeyPath, caPath)
+		if err != nil {
+			t.Fatalf("NewServerTLSConfig() error: %v", err)
+		}
+
+		signer, err := keytable.GenerateSignerV1("coord-mtls-test-v1")
+		if err != nil {
+			t.Fatalf("GenerateSignerV1() error: %v", err)
+		}
+		pubPath := filepath.Join(tmpDir, "coord-pub.json")
+		if err := keytable.SavePublicKeyV1(pubPath, signer.PublicKeyV1()); err != nil {
+			t.Fatalf("SavePublicKeyV1() error: %v", err)
+		}
+		coordStore, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+		if err != nil {
+			t.Fatalf("NewMemoryStore() error: %v", err)
+		}
+		mtlsAuth, err := auth.NewMTLSAuthenticator(coordStore)
+		if err != nil {
+			t.Fatalf("NewMTLSAuthenticator() error: %v", err)
+		}
+		coordSrv, err := server.New(coordStore, mtlsAuth)
+		if err != nil {
+			t.Fatalf("server.New() error: %v", err)
+		}
+
+		grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(grpc) error: %v", err)
+		}
+		grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(srvTLSCfg)))
+		coordSrv.Register(grpcServer)
+		grpcDone := make(chan struct{})
+		go func() {
+			defer close(grpcDone)
+			_ = grpcServer.Serve(grpcLis) // Stops cleanly via GracefulStop in cleanup.
+		}()
+		t.Cleanup(func() {
+			grpcServer.GracefulStop()
+			<-grpcDone
+		})
+
+		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(probe) error: %v", err)
+		}
+		httpAddr := probeLis.Addr().String()
+		if err := probeLis.Close(); err != nil {
+			t.Fatalf("probeLis.Close() error: %v", err)
+		}
+
+		// Validate mismatched --tls-cert/--tls-key fails fast.
+		if _, err := buildCoordDialOption(endpointConfig{tlsCert: cliCertPath}); err == nil {
+			t.Error("buildCoordDialOption(only tlsCert) = nil, want error")
+		}
+		// Validate out-of-range --wg-listen-port fails fast.
+		if err := run(ctx, logger, endpointConfig{listen: httpAddr, dataPath: t.TempDir(), wgListenPort: 70000}); err == nil {
+			t.Error("run(wgListenPort=70000) = nil, want error")
+		}
+
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- run(runCtx, logger, endpointConfig{
+				listen:           httpAddr,
+				dataPath:         t.TempDir(),
+				coordAddr:        grpcLis.Addr().String(),
+				coordPubFile:     pubPath,
+				wgIface:          "wg0",
+				wgListenPort:     51820,
+				lanIface:         "eth0",
+				natTable:         "rcn_nat",
+				pqListen:         "127.0.0.1:0",
+				pqRotateInterval: time.Minute,
+				tlsCA:            caPath,
+				tlsCert:          cliCertPath,
+				tlsKey:           cliKeyPath,
+				tlsServerName:    "coord.test.rcn",
+				useMockBackends:  true,
+			})
+		}()
+
+		client := &http.Client{Timeout: time.Second}
+		deadline := time.Now().Add(5 * time.Second)
+		connected := false
+		for time.Now().Before(deadline) {
+			resp, getErr := client.Get("http://" + httpAddr + "/metrics")
+			if getErr == nil {
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close() // Best-effort close during readiness poll.
+				if readErr == nil && resp.StatusCode == http.StatusOK && strings.Contains(string(body), "rcn_coord_connected 1\n") {
+					connected = true
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !connected {
+			cancelRun()
+			t.Fatal("endpoint failed to connect to mTLS coord server within timeout")
+		}
+
+		cancelRun()
+		if err := <-runErrCh; err != nil {
+			t.Fatalf("run(mTLS) exited with error: %v", err)
+		}
+	})
+}
+
+type functionalStaticNodeAuth struct {
+	nodeID uint64
+}
+
+func (a functionalStaticNodeAuth) AuthenticateNode(_ context.Context) (uint64, error) {
+	return a.nodeID, nil
+}
+
+func httpPostForm(t *testing.T, client *http.Client, targetURL string, values url.Values) (int, http.Header, []byte) {
+	t.Helper()
+
+	resp, err := client.PostForm(targetURL, values)
+	if err != nil {
+		t.Fatalf("POST %q error: %v", targetURL, err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read body for POST %q: %v", targetURL, readErr)
+	}
+	if closeErr != nil {
+		t.Errorf("close body for POST %q: %v", targetURL, closeErr)
+	}
+	return resp.StatusCode, resp.Header, body
+}
+
+func TestEndpointHTMXEndToEndWorkflow(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const (
+		leaseTTL  = 30 * time.Minute
+		dnsDomain = "bob.user.i.retrocomp.network."
+	)
+	clk := &functionalClock{now: time.Unix(1_700_000_000, 0).UTC()}
+
+	signer, err := keytable.GenerateSignerV1("coord-htmx-e2e-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	coordStore, err := store.NewMemoryStore(signer, leaseTTL, clk.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	coordSrv, err := server.New(coordStore, functionalStaticNodeAuth{nodeID: 1}, server.WithClock(clk.Now))
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+
+	lis := bufconn.Listen(1024 * 1024)
+	grpcServer := grpc.NewServer()
+	coordSrv.Register(grpcServer)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = grpcServer.Serve(lis) // Stops cleanly via GracefulStop in cleanup.
+	}()
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		grpcServer.Stop()
+		_ = lis.Close() // Best-effort cleanup on dial failure.
+		<-serveDone
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn.Close() error: %v", err)
+		}
+		grpcServer.GracefulStop()
+		if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("lis.Close() error: %v", err)
+		}
+		<-serveDone
+	})
+
+	dbPath := filepath.Join(t.TempDir(), "endpoint.db")
+	database, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("database.Close() error: %v", err)
+		}
+	})
+
+	wgBackend := wireguard.NewMemoryBackend()
+	selfPub, err := wgBackend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+	}
+	if err := database.PutKey(wireguard.PublicKeySettingKey, base64.StdEncoding.EncodeToString(selfPub[:])); err != nil {
+		t.Fatalf("PutKey(wg0.public_key) error: %v", err)
+	}
+	if _, err := wireguard.EnsureMLKEMKeyPair(database); err != nil {
+		t.Fatalf("EnsureMLKEMKeyPair() error: %v", err)
+	}
+
+	s, err := syncer.New(syncer.Config{
+		Client:           rcnpb.NewCoordinationClient(conn),
+		Verifier:         verifier,
+		Backend:          wgBackend,
+		DB:               database,
+		SelfPubKey:       selfPub,
+		Now:              clk.Now,
+		WatchdogInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+
+	natBackend := nat.NewMemoryBackend()
+	dnsZone := rcndns.NewZoneStore(dnsDomain)
+	ipAllocClient := rcnpb.NewIPAllocationClient(conn)
+
+	httpSrv := httptest.NewServer(newRouter(routerDeps{
+		database:      database,
+		syncProvider:  s,
+		natBackend:    natBackend,
+		dnsZone:       dnsZone,
+		dnsDomain:     dnsDomain,
+		ipAllocClient: ipAllocClient,
+	}))
+	t.Cleanup(httpSrv.Close)
+	client := httpSrv.Client()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = s.Run(runCtx) // Exits with context.Canceled on runCancel.
+	}()
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+
+	// Enroll self (node 1) and peer (node 2) -> epoch 2.
+	if _, err := coordStore.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := coordStore.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.20", Port: 51820}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if err := s.WaitForEpoch(ctx, 2); err != nil {
+		t.Fatalf("WaitForEpoch(2) error: %v", err)
+	}
+
+	// 1. Verify /static/js/htmx.min.js is served cleanly.
+	code, _, body := httpGetBody(t, client, httpSrv.URL+"/static/js/htmx.min.js")
+	if code != http.StatusOK || len(body) == 0 {
+		t.Fatalf("GET /static/js/htmx.min.js = (%d, len=%d), want (200, >0)", code, len(body))
+	}
+
+	// 2. Verify HTMX live status & peers partials reflect synced coord state.
+	code, _, body = httpGetBody(t, client, httpSrv.URL+"/ui/partials/status")
+	if code != http.StatusOK || !strings.Contains(string(body), "Connected") || !strings.Contains(string(body), "Valid") {
+		t.Fatalf("GET /ui/partials/status = (%d, %q), want Connected + Valid", code, string(body))
+	}
+	code, _, body = httpGetBody(t, client, httpSrv.URL+"/ui/partials/peers")
+	if code != http.StatusOK || !strings.Contains(string(body), "198.51.100.20:51820") || !strings.Contains(string(body), "us-west") {
+		t.Fatalf("GET /ui/partials/peers = (%d, %q), want peer endpoint and region", code, string(body))
+	}
+
+	// 3. Request a new RCN client IP through HTMX -> live coord IPAllocation.Request.
+	code, _, body = httpPostForm(t, client, httpSrv.URL+"/ui/ip/request", url.Values{})
+	if code != http.StatusOK || !strings.Contains(string(body), "alert-success") || !strings.Contains(string(body), "10.128.0.1") {
+		t.Fatalf("POST /ui/ip/request = (%d, %q), want alert-success with 10.128.0.1", code, string(body))
+	}
+
+	// 4. Add & delete 1:1 NAT mapping via HTMX and verify live NATBackend updates.
+	code, _, body = httpPostForm(t, client, httpSrv.URL+"/ui/nat/add", url.Values{
+		"overlay_client_ip": {"10.128.0.1"},
+		"local_lan_ip":      {"192.168.1.35"},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), "alert-success") {
+		t.Fatalf("POST /ui/nat/add = (%d, %q), want alert-success", code, string(body))
+	}
+	if len(natBackend.Mappings()) != 1 || natBackend.Mappings()[0].LocalLANIP != "192.168.1.35" {
+		t.Fatalf("natBackend.Mappings() = %+v, want 192.168.1.35", natBackend.Mappings())
+	}
+
+	code, _, body = httpPostForm(t, client, httpSrv.URL+"/ui/nat/delete", url.Values{
+		"overlay_client_ip": {"10.128.0.1"},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), "alert-success") {
+		t.Fatalf("POST /ui/nat/delete = (%d, %q), want alert-success", code, string(body))
+	}
+	if len(natBackend.Mappings()) != 0 || natBackend.PurgeCount() != 1 {
+		t.Fatalf("natBackend after delete = (len=%d, purge=%d), want (0, 1)", len(natBackend.Mappings()), natBackend.PurgeCount())
+	}
+
+	// 5. Add & delete local DNS A record via HTMX and verify live ZoneStore updates.
+	code, _, body = httpPostForm(t, client, httpSrv.URL+"/ui/dns/add", url.Values{
+		"host":    {"crystaldragon"},
+		"address": {"10.128.0.1"},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), "alert-success") {
+		t.Fatalf("POST /ui/dns/add = (%d, %q), want alert-success", code, string(body))
+	}
+	recs, found := dnsZone.Lookup("crystaldragon."+dnsDomain, rcndns.TypeA)
+	if !found || len(recs) != 1 || binary.BigEndian.Uint32(recs[0].RData) != keytable.IPv4(10, 128, 0, 1) {
+		t.Fatalf("dnsZone.Lookup(crystaldragon) = (%+v, %v), want 10.128.0.1", recs, found)
+	}
+
+	code, _, body = httpPostForm(t, client, httpSrv.URL+"/ui/dns/delete", url.Values{
+		"host": {"crystaldragon"},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), "alert-success") {
+		t.Fatalf("POST /ui/dns/delete = (%d, %q), want alert-success", code, string(body))
+	}
+	if _, found := dnsZone.Lookup("crystaldragon."+dnsDomain, rcndns.TypeA); found {
+		t.Error("crystaldragon still present in live dnsZone after /ui/dns/delete")
+	}
+
+	// 6. Save settings via HTMX and verify persistence across /settings and /api/v1/settings.
+	code, _, body = httpPostForm(t, client, httpSrv.URL+"/ui/settings", url.Values{
+		"mgmt_ip":  {"10.253.0.1"},
+		"lan_mode": {"static"},
+		"dns_zone": {dnsDomain},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), "alert-success") {
+		t.Fatalf("POST /ui/settings = (%d, %q), want alert-success", code, string(body))
+	}
+
+	code, _, body = httpGetBody(t, client, httpSrv.URL+"/api/v1/settings")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status = %d, want 200", code)
+	}
+	var gotSettings map[string]string
+	if err := json.Unmarshal(body, &gotSettings); err != nil {
+		t.Fatalf("unmarshal /api/v1/settings: %v", err)
+	}
+	if gotSettings["mgmt_ip"] != "10.253.0.1" || gotSettings["lan_mode"] != "static" || gotSettings["dns_zone"] != dnsDomain {
+		t.Errorf("GET /api/v1/settings = %+v, want persisted HTMX settings", gotSettings)
 	}
 }

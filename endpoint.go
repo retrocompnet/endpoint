@@ -24,6 +24,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"embed"
 	"encoding/base64"
 	"errors"
@@ -42,6 +44,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"retrocomp.network/endpoint/controllers"
@@ -68,6 +71,7 @@ var (
 	flagCoordAddr        = flag.String("coord-addr", "", "Optional gRPC address of the coordination server")
 	flagCoordPubFile     = flag.String("coord-pub-file", "", "Path to pinned coordination PublicKeyV1 JSON file")
 	flagWGIface          = flag.String("wg-iface", "wg0", "WireGuard interface name")
+	flagWGListenPort     = flag.Int("wg-listen-port", int(wireguard.DefaultListenPort), "UDP listen port for local WireGuard interface")
 	flagLANIface         = flag.String("lan-iface", "eth0", "Local retro LAN interface name")
 	flagNATTable         = flag.String("nat-table", "rcn_nat", "nftables IPv4 NAT table name")
 	flagPQListen         = flag.String("pq-listen", ":51821", "UDP listen address for live ML-KEM-1024 PSK daemon (empty disables)")
@@ -78,6 +82,10 @@ var (
 	flagSTUNAddr         = flag.String("stun-addr", "", "Optional UDP address of STUN server for underlay discovery")
 	flagSTUNInterval     = flag.Duration("stun-interval", traversal.DefaultSTUNInterval, "Interval between periodic STUN underlay probes")
 	flagRelayAddr        = flag.String("relay-addr", "", "Optional UDP address of blind relay server for automatic fallback")
+	flagTLSCA            = flag.String("tls-ca", "", "Path to CA PEM bundle for verifying coordination server TLS certificate")
+	flagTLSCert          = flag.String("tls-cert", "", "Path to optional client TLS certificate PEM for mTLS to coordination server")
+	flagTLSKey           = flag.String("tls-key", "", "Path to optional client TLS private key PEM for mTLS to coordination server")
+	flagTLSServerName    = flag.String("tls-server-name", "", "Optional TLS SNI server name override for coordination server")
 	flagUseMockBackends  = flag.Bool("use-mock-backends", false, "Use in-memory WireGuard and NAT backends for non-root local testing")
 )
 
@@ -94,6 +102,7 @@ type endpointConfig struct {
 	coordAddr        string
 	coordPubFile     string
 	wgIface          string
+	wgListenPort     int
 	lanIface         string
 	natTable         string
 	pqListen         string
@@ -105,7 +114,44 @@ type endpointConfig struct {
 	stunAddr         string
 	stunInterval     time.Duration
 	relayAddr        string
+	tlsCA            string
+	tlsCert          string
+	tlsKey           string
+	tlsServerName    string
 	useMockBackends  bool
+}
+
+func buildCoordDialOption(cfg endpointConfig) (grpc.DialOption, error) {
+	if (cfg.tlsCert == "") != (cfg.tlsKey == "") {
+		return nil, errors.New("both --tls-cert and --tls-key must be provided together")
+	}
+	if cfg.tlsCA == "" && cfg.tlsCert == "" && cfg.tlsServerName == "" {
+		return grpc.WithTransportCredentials(insecure.NewCredentials()), nil
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ServerName: cfg.tlsServerName,
+	}
+	if cfg.tlsCA != "" {
+		caPEM, err := os.ReadFile(cfg.tlsCA)
+		if err != nil {
+			return nil, fmt.Errorf("read --tls-ca %q: %w", cfg.tlsCA, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("parse --tls-ca %q: no valid PEM certificates found", cfg.tlsCA)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if cfg.tlsCert != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.tlsCert, cfg.tlsKey)
+		if err != nil {
+			return nil, fmt.Errorf("load client TLS keypair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+	return grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)), nil
 }
 
 func loggingMiddleware(next http.Handler) http.Handler {
@@ -115,14 +161,17 @@ func loggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func newRouter(
-	database *db.Database,
-	syncProvider controllers.SyncStatusProvider,
-	traversalProvider controllers.TraversalStatusProvider,
-	natBackend wireguard.NATBackend,
-	dnsZone *rcndns.ZoneStore,
-	dnsDomain string,
-) *mux.Router {
+type routerDeps struct {
+	database          *db.Database
+	syncProvider      controllers.SyncStatusProvider
+	traversalProvider controllers.TraversalStatusProvider
+	natBackend        wireguard.NATBackend
+	dnsZone           *rcndns.ZoneStore
+	dnsDomain         string
+	ipAllocClient     rcnpb.IPAllocationClient
+}
+
+func newRouter(deps routerDeps) *mux.Router {
 	router := mux.NewRouter()
 	router.PathPrefix("/static/").Handler(
 		http.FileServer(http.FS(statics)))
@@ -130,29 +179,41 @@ func newRouter(
 		http.RedirectHandler("/static/images/favicon.ico", http.StatusFound))
 	router.Use(loggingMiddleware)
 
-	dashboardHandler := controllers.NewDashboardHandler(database, templates)
-	if syncProvider != nil {
-		dashboardHandler.SetSyncStatusProvider(syncProvider)
+	dashboardHandler := controllers.NewDashboardHandler(deps.database, templates)
+	if deps.syncProvider != nil {
+		dashboardHandler.SetSyncStatusProvider(deps.syncProvider)
+	}
+	if deps.traversalProvider != nil {
+		dashboardHandler.SetTraversalStatusProvider(deps.traversalProvider)
+	}
+	if deps.natBackend != nil {
+		dashboardHandler.SetNATBackend(deps.natBackend)
+	}
+	if deps.dnsZone != nil {
+		dashboardHandler.SetDNSZone(deps.dnsZone, deps.dnsDomain)
+	}
+	if deps.ipAllocClient != nil {
+		dashboardHandler.SetIPAllocationClient(deps.ipAllocClient)
 	}
 	dashboardHandler.RegisterPages(router)
 
-	apiHandler := controllers.NewApiHandler(database, nil)
-	if syncProvider != nil {
-		apiHandler.SetSyncStatusProvider(syncProvider)
+	apiHandler := controllers.NewApiHandler(deps.database, nil)
+	if deps.syncProvider != nil {
+		apiHandler.SetSyncStatusProvider(deps.syncProvider)
 	}
-	if traversalProvider != nil {
-		apiHandler.SetTraversalStatusProvider(traversalProvider)
+	if deps.traversalProvider != nil {
+		apiHandler.SetTraversalStatusProvider(deps.traversalProvider)
 	}
-	if natBackend != nil {
-		apiHandler.SetNATBackend(natBackend)
+	if deps.natBackend != nil {
+		apiHandler.SetNATBackend(deps.natBackend)
 	}
-	if dnsZone != nil {
-		apiHandler.SetDNSZone(dnsZone, dnsDomain)
+	if deps.dnsZone != nil {
+		apiHandler.SetDNSZone(deps.dnsZone, deps.dnsDomain)
 	}
 
-	metricsHandler := controllers.NewMetricsHandler(database, syncProvider)
-	if traversalProvider != nil {
-		metricsHandler.SetTraversalStatusProvider(traversalProvider)
+	metricsHandler := controllers.NewMetricsHandler(deps.database, deps.syncProvider)
+	if deps.traversalProvider != nil {
+		metricsHandler.SetTraversalStatusProvider(deps.traversalProvider)
 	}
 
 	router.PathPrefix("/api/v1/").Handler(apiHandler)
@@ -163,6 +224,17 @@ func newRouter(
 func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	if (cfg.coordAddr != "") != (cfg.coordPubFile != "") {
 		return errors.New("both --coord-addr and --coord-pub-file must be provided together")
+	}
+	if cfg.wgListenPort < 0 || cfg.wgListenPort > 65535 {
+		return fmt.Errorf("--wg-listen-port must be between 1 and 65535, got %d", cfg.wgListenPort)
+	}
+	wgListenPort := uint16(cfg.wgListenPort)
+	if wgListenPort == 0 {
+		wgListenPort = wireguard.DefaultListenPort
+	}
+	wgIface := cfg.wgIface
+	if wgIface == "" {
+		wgIface = "wg0"
 	}
 
 	if cfg.dataPath != "" {
@@ -187,11 +259,34 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		return fmt.Errorf("ensure ML-KEM-1024 keypair: %w", err)
 	}
 
+	var wgBackend wireguard.Backend
+	if cfg.useMockBackends {
+		wgBackend = wireguard.NewMemoryBackend()
+	} else {
+		cmdBackend, initErr := wireguard.NewWGCommandBackend(wgIface, database)
+		if initErr != nil {
+			return fmt.Errorf("initialize wireguard backend: %w", initErr)
+		}
+		cmdBackend.SetListenPort(wgListenPort)
+		wgBackend = cmdBackend
+	}
+
+	selfPub, err := wgBackend.EnsureKeyPair()
+	if err != nil {
+		return fmt.Errorf("ensure wireguard keypair: %w", err)
+	}
+	if cfg.useMockBackends {
+		pubB64 := base64.StdEncoding.EncodeToString(selfPub[:])
+		if err := database.PutKey(wireguard.PublicKeySettingKey, pubB64); err != nil {
+			return fmt.Errorf("persist mock public key: %w", err)
+		}
+	}
+
 	var natBackend wireguard.NATBackend
 	if cfg.useMockBackends {
 		natBackend = nat.NewMemoryBackend()
 	} else {
-		nb, err := nat.NewNFTablesBackend(cfg.natTable, cfg.wgIface, cfg.lanIface)
+		nb, err := nat.NewNFTablesBackend(cfg.natTable, wgIface, cfg.lanIface)
 		if err != nil {
 			return fmt.Errorf("initialize nftables backend: %w", err)
 		}
@@ -214,14 +309,23 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		syncWG            sync.WaitGroup
 		coordConn         *grpc.ClientConn
 		coordClient       rcnpb.CoordinationClient
+		ipAllocClient     rcnpb.IPAllocationClient
 		stunRefresher     *traversal.STUNRefresher
 		relayFallback     *traversal.RelayFallback
+		wgBridge          *traversal.WGBridge
 		dnsZone           *rcndns.ZoneStore
 		dnsDomain         string
 	)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	defer func() {
+		if wgBridge != nil {
+			if closeErr := wgBridge.Close(); closeErr != nil {
+				logger.Warn("close WireGuard relay bridge", "err", closeErr)
+			}
+		}
+	}()
 
 	if cfg.dnsListen != "" {
 		dnsDomain = cfg.dnsDomain
@@ -291,28 +395,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			return fmt.Errorf("initialize keytable verifier: %w", err)
 		}
 
-		var wgBackend wireguard.Backend
-		if cfg.useMockBackends {
-			wgBackend = wireguard.NewMemoryBackend()
-		} else {
-			wgBackend, err = wireguard.NewWGCommandBackend(cfg.wgIface, database)
-			if err != nil {
-				return fmt.Errorf("initialize wireguard backend: %w", err)
-			}
-		}
-
-		selfPub, err := wgBackend.EnsureKeyPair()
+		dialOpt, err := buildCoordDialOption(cfg)
 		if err != nil {
-			return fmt.Errorf("ensure wireguard keypair: %w", err)
+			return fmt.Errorf("configure coordination TLS: %w", err)
 		}
-		if cfg.useMockBackends {
-			pubB64 := base64.StdEncoding.EncodeToString(selfPub[:])
-			if err := database.PutKey(wireguard.PublicKeySettingKey, pubB64); err != nil {
-				return fmt.Errorf("persist mock public key: %w", err)
-			}
-		}
-
-		coordConn, err = grpc.NewClient(cfg.coordAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		coordConn, err = grpc.NewClient(cfg.coordAddr, dialOpt)
 		if err != nil {
 			return fmt.Errorf("dial coordination server %q: %w", cfg.coordAddr, err)
 		}
@@ -323,6 +410,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		}()
 
 		coordClient = rcnpb.NewCoordinationClient(coordConn)
+		ipAllocClient = rcnpb.NewIPAllocationClient(coordConn)
 		syncerCfg := syncer.Config{
 			Client:     coordClient,
 			Verifier:   verifier,
@@ -338,6 +426,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			})
 			if err != nil {
 				return fmt.Errorf("initialize blind relay fallback: %w", err)
+			}
+			wgBridge, err = traversal.NewWGBridge(fmt.Sprintf("127.0.0.1:%d", wgListenPort), relayFallback.SendViaRelay)
+			if err != nil {
+				return fmt.Errorf("initialize local WireGuard relay bridge: %w", err)
+			}
+			syncerCfg.EndpointOverride = func(peer wireguard.PeerConfig) []string {
+				if relayFallback.PathFor(peer.PublicKey) != traversal.PathBlindRelay {
+					return nil
+				}
+				ep, ensureErr := wgBridge.EnsurePeer(peer.PublicKey)
+				if ensureErr != nil {
+					logger.Warn("ensure local WireGuard relay bridge", "node_id", peer.NodeID, "err", ensureErr)
+					return nil
+				}
+				return []string{ep}
 			}
 		}
 
@@ -370,6 +473,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			}
 			if relayFallback != nil {
 				pqCfg.SendPacket = func(peerWGPub [32]byte, directAddr string, pkt []byte) error {
+					prevMode := relayFallback.PathFor(peerWGPub)
 					directSend := func(addr string, payload []byte) error {
 						udpAddr, resolveErr := net.ResolveUDPAddr("udp", addr)
 						if resolveErr != nil {
@@ -379,6 +483,17 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 						return writeErr
 					}
 					_, sendErr := relayFallback.SendToPeer(peerWGPub, directAddr, directSend, pkt)
+					newMode := relayFallback.PathFor(peerWGPub)
+					if newMode != prevMode {
+						if newMode == traversal.PathDirect && wgBridge != nil {
+							wgBridge.RemovePeer(peerWGPub)
+						}
+						if s != nil {
+							if reapplyErr := s.ReapplyPeers(); reapplyErr != nil {
+								logger.Warn("reapply WireGuard peer endpoints after path switch", "err", reapplyErr)
+							}
+						}
+					}
 					return sendErr
 				}
 			}
@@ -430,11 +545,19 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			syncWG.Add(1)
 			go func() {
 				defer syncWG.Done()
-				var onPacket func(sender [32]byte, payload []byte) ([]byte, error)
-				if pqd != nil {
-					onPacket = func(_ [32]byte, payload []byte) ([]byte, error) {
-						return pqd.HandlePacket(payload, nil)
+				onPacket := func(sender [32]byte, payload []byte) ([]byte, error) {
+					if len(payload) >= 4 && string(payload[:4]) == "RCNP" {
+						if pqd != nil {
+							return pqd.HandlePacket(payload, nil)
+						}
+						return nil, nil
 					}
+					if wgBridge != nil {
+						if deliverErr := wgBridge.DeliverFromRelay(sender, payload); deliverErr != nil {
+							return nil, deliverErr
+						}
+					}
+					return nil, nil
 				}
 				if relayErr := relayFallback.Run(runCtx, onPacket); relayErr != nil && !errors.Is(relayErr, context.Canceled) {
 					logger.Error("blind relay fallback exited with error", "err", relayErr)
@@ -446,15 +569,17 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		logger.Info("started coordination keytable syncer",
 			"coord_addr", cfg.coordAddr,
 			"coord_key_id", pubKey.KeyID,
+			"wg_listen_port", wgListenPort,
 			"use_mock_backends", cfg.useMockBackends,
 		)
 	}
 
 	if cfg.stunAddr != "" {
 		stunRefresher, err = traversal.NewSTUNRefresher(traversal.STUNConfig{
-			STUNAddr:    cfg.stunAddr,
-			CoordClient: coordClient,
-			Interval:    cfg.stunInterval,
+			STUNAddr:       cfg.stunAddr,
+			CoordClient:    coordClient,
+			Interval:       cfg.stunInterval,
+			AdvertisedPort: wgListenPort,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize STUN underlay refresher: %w", err)
@@ -485,7 +610,15 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	}
 
 	server := &http.Server{
-		Handler:      newRouter(database, syncProvider, traversalProvider, natBackend, dnsZone, dnsDomain),
+		Handler: newRouter(routerDeps{
+			database:          database,
+			syncProvider:      syncProvider,
+			traversalProvider: traversalProvider,
+			natBackend:        natBackend,
+			dnsZone:           dnsZone,
+			dnsDomain:         dnsDomain,
+			ipAllocClient:     ipAllocClient,
+		}),
 		Addr:         cfg.listen,
 		WriteTimeout: 15 * time.Second,
 		ReadTimeout:  15 * time.Second,
@@ -541,6 +674,7 @@ func main() {
 		coordAddr:        *flagCoordAddr,
 		coordPubFile:     *flagCoordPubFile,
 		wgIface:          *flagWGIface,
+		wgListenPort:     *flagWGListenPort,
 		lanIface:         *flagLANIface,
 		natTable:         *flagNATTable,
 		pqListen:         *flagPQListen,
@@ -551,6 +685,10 @@ func main() {
 		stunAddr:         *flagSTUNAddr,
 		stunInterval:     *flagSTUNInterval,
 		relayAddr:        *flagRelayAddr,
+		tlsCA:            *flagTLSCA,
+		tlsCert:          *flagTLSCert,
+		tlsKey:           *flagTLSKey,
+		tlsServerName:    *flagTLSServerName,
 		useMockBackends:  *flagUseMockBackends,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
