@@ -1,0 +1,26 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "wireguard",
+    srcs = ["wireguard.go"],
+    importpath = "retrocomp.network/endpoint/wireguard",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//endpoint/db",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "//pkg/pqpsk",
+    ],
+)
+
+go_test(
+    name = "wireguard_test",
+    srcs = ["wireguard_test.go"],
+    embed = [":wireguard"],
+    deps = [
+        "//endpoint/db",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "//pkg/pqpsk",
+    ],
+)

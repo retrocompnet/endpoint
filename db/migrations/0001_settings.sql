@@ -1,5 +1,5 @@
 CREATE TABLE Settings (
-       key VARCHAR(255),
+       key VARCHAR(255) PRIMARY KEY,
        val VARCHAR(255)
 );
 

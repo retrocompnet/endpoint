@@ -17,26 +17,30 @@
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
 
+// Package db manages the persistent SQLite settings database and schema migrations
+// for the RCN endpoint.
 package db
 
 import (
+	"database/sql"
 	"embed"
+	"errors"
+	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path"
-	"io/fs"
 	"sort"
-	"strings"
 	"strconv"
-
-	"database/sql"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
 
+// Database wraps a SQLite connection and tracks its applied schema version.
 type Database struct {
 	SchemaVersion int
-	db *sql.DB
+	db            *sql.DB
 }
 
 var (
@@ -44,77 +48,154 @@ var (
 	migrations embed.FS
 )
 
-func applyMigration(entry os.DirEntry, db *sql.DB) (error) {
+func applyMigration(entry os.DirEntry, sqlDB *sql.DB) error {
 	log.Print("Applying migration ", entry.Name())
-	migration, err := fs.ReadFile(migrations, path.Join("migrations/", entry.Name()))
+	migration, err := fs.ReadFile(migrations, path.Join("migrations", entry.Name()))
 	if err != nil {
-		return err
+		return fmt.Errorf("read migration %s: %w", entry.Name(), err)
 	}
 
-	if tx, err := db.Begin(); err == nil {
-		if _, err := tx.Exec(string(migration[:])); err != nil {
-			if err := tx.Rollback(); err != nil {
-				return err
-			}
-
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-
-		return nil
-	} else {
-		return err
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		return fmt.Errorf("begin migration %s: %w", entry.Name(), err)
 	}
+
+	if _, err := tx.Exec(string(migration)); err != nil {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			return fmt.Errorf("exec migration %s: %w (rollback failed: %v)", entry.Name(), err, rbErr)
+		}
+		return fmt.Errorf("exec migration %s: %w", entry.Name(), err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %s: %w", entry.Name(), err)
+	}
+
+	return nil
 }
 
-func getSchemaVersion(db *sql.DB) (int) {
+func getSchemaVersion(sqlDB *sql.DB) int {
 	version := -1
-	result := db.QueryRow("SELECT db_version FROM Migration LIMIT 1")
-	_ = result.Scan(&version)
-
+	result := sqlDB.QueryRow("SELECT db_version FROM Migration LIMIT 1")
+	if err := result.Scan(&version); err != nil {
+		// An uninitialized database has no Migration table yet, so treat
+		// lookup failure as version -1 to trigger initial migrations.
+		return -1
+	}
 	return version
 }
 
+// New opens the SQLite database at dbfile, applies any pending migrations in
+// order, and returns the ready Database handle.
 func New(dbfile string) (*Database, error) {
 	log.Print("Opening sqlite db ", dbfile)
-	db, err := sql.Open("sqlite", dbfile)
+	sqlDB, err := sql.Open("sqlite", dbfile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open sqlite %q: %w", dbfile, err)
 	}
 
-	version := getSchemaVersion(db)
+	initialVersion := getSchemaVersion(sqlDB)
+	database := &Database{
+		SchemaVersion: initialVersion,
+		db:            sqlDB,
+	}
 
-	if entries, err := migrations.ReadDir("migrations"); err == nil {
-		sort.Slice(entries, func(i, j int) bool {
-			return strings.Compare(entries[i].Name(), entries[j].Name()) == -1
-		})
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		_ = sqlDB.Close() // Best-effort cleanup on initialization error.
+		return nil, fmt.Errorf("read migrations directory: %w", err)
+	}
 
-		for _, entry := range entries {
-			migration_version, err := strconv.Atoi(strings.Split(entry.Name(), "_")[0])
-			if err != nil {
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	for _, entry := range entries {
+		migrationVersion, err := strconv.Atoi(strings.Split(entry.Name(), "_")[0])
+		if err != nil {
+			_ = sqlDB.Close() // Best-effort cleanup on initialization error.
+			return nil, fmt.Errorf("parse migration version %q: %w", entry.Name(), err)
+		}
+
+		if migrationVersion > database.SchemaVersion {
+			if err := applyMigration(entry, sqlDB); err != nil {
+				_ = sqlDB.Close() // Best-effort cleanup on initialization error.
 				return nil, err
 			}
-
-			if migration_version > version {
-				if err := applyMigration(entry, db); err != nil {
-					return nil, err
-				}
-			}
+			newVersion := getSchemaVersion(sqlDB)
+			database.SchemaVersion = newVersion
 		}
 	}
-	
-	new_version := getSchemaVersion(db)
 
-	if version != new_version {
-		log.Printf("Database migration complete. Schema upgraded from %d to %d", version, new_version)
+	if initialVersion != database.SchemaVersion {
+		log.Printf("Database migration complete. Schema upgraded from %d to %d", initialVersion, database.SchemaVersion)
 	} else {
 		log.Print("Database ready.")
 	}
 
-	return &Database{
-		SchemaVersion: version,
-		db: db,
-	}, nil
+	return database, nil
+}
+
+// Close closes the underlying SQLite database connection.
+func (d *Database) Close() error {
+	return d.db.Close()
+}
+
+// GetKeyString returns the string value stored for key, or "" if absent.
+func (d *Database) GetKeyString(key string) string {
+	var value string
+	result := d.db.QueryRow(
+		"SELECT val FROM Settings WHERE key=? LIMIT 1",
+		key)
+	if err := result.Scan(&value); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("Failed to read string setting %q: %v", key, err)
+	}
+	return value
+}
+
+// GetKeyInt returns the integer value stored for key, or 0 if absent.
+func (d *Database) GetKeyInt(key string) int {
+	var value int
+	result := d.db.QueryRow(
+		"SELECT val FROM Settings WHERE key=? LIMIT 1",
+		key)
+	if err := result.Scan(&value); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("Failed to read int setting %q: %v", key, err)
+	}
+	return value
+}
+
+// GetKeyBool returns the boolean value stored for key, or false if absent.
+func (d *Database) GetKeyBool(key string) bool {
+	var value bool
+	result := d.db.QueryRow(
+		"SELECT val FROM Settings WHERE key=? LIMIT 1",
+		key)
+	if err := result.Scan(&value); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("Failed to read bool setting %q: %v", key, err)
+	}
+	return value
+}
+
+// PutKey inserts or updates the setting stored under key.
+func (d *Database) PutKey(key string, val any) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+
+	if _, err := tx.Exec(
+		"INSERT INTO Settings (key, val) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+		key, val,
+	); err != nil {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			return fmt.Errorf("upsert setting %q: %w (rollback failed: %v)", key, err, rbErr)
+		}
+		return fmt.Errorf("upsert setting %q: %w", key, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit setting %q: %w", key, err)
+	}
+	return nil
 }

@@ -1,0 +1,36 @@
+{{define "settings"}}
+{{template "header" .}}
+
+<div class="shadow card">
+  <div class="card-body">
+    <h5 class="card-title">Endpoint Settings</h5>
+    <p class="card-text">
+      Current persistent endpoint and coordination configuration.
+    </p>
+    <dl class="row mb-0">
+      <dt class="col-sm-3">Management IP</dt>
+      <dd class="col-sm-9">
+        {{- if .MgmtIP}}<code>{{.MgmtIP}}</code>{{else}}<span class="text-muted">Not configured</span>{{end}}
+      </dd>
+      <dt class="col-sm-3">LAN Mode</dt>
+      <dd class="col-sm-9">
+        {{- if .LANMode}}<code>{{.LANMode}}</code>{{else}}<span class="text-muted">Default</span>{{end}}
+      </dd>
+      <dt class="col-sm-3">DNS Zone</dt>
+      <dd class="col-sm-9">
+        {{- if .DNSZone}}<code>{{.DNSZone}}</code>{{else}}<span class="text-muted">Not configured</span>{{end}}
+      </dd>
+      <dt class="col-sm-3">WireGuard Public Key</dt>
+      <dd class="col-sm-9">
+        {{- if .PublicKey}}<code>{{.PublicKey}}</code>{{else}}<span class="text-muted">Uninitialized</span>{{end}}
+      </dd>
+      <dt class="col-sm-3">Last Synced Epoch</dt>
+      <dd class="col-sm-9"><code>{{.SyncEpoch}}</code></dd>
+      <dt class="col-sm-3">Coordination Stream</dt>
+      <dd class="col-sm-9">{{if .CoordConnected}}Connected{{else}}Disconnected{{end}}</dd>
+    </dl>
+  </div>
+</div>
+
+{{template "footer" .}}
+{{end}}

@@ -1,0 +1,22 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "nat",
+    srcs = ["nat.go"],
+    importpath = "retrocomp.network/endpoint/nat",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//endpoint/wireguard",
+        "//pkg/keytable",
+    ],
+)
+
+go_test(
+    name = "nat_test",
+    srcs = ["nat_test.go"],
+    embed = [":nat"],
+    deps = [
+        "//endpoint/wireguard",
+        "//pkg/keytable",
+    ],
+)

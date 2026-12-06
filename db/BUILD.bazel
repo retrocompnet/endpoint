@@ -1,4 +1,4 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "db",
@@ -7,7 +7,13 @@ go_library(
         "migrations/0000_base.sql",
         "migrations/0001_settings.sql",
     ],
-    importpath = "gazelle/endpoint/db",
+    importpath = "retrocomp.network/endpoint/db",
     visibility = ["//visibility:public"],
     deps = ["@org_modernc_sqlite//:sqlite"],
+)
+
+go_test(
+    name = "db_test",
+    srcs = ["db_test.go"],
+    embed = [":db"],
 )

@@ -1,9 +1,35 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "endpoint_lib",
-    srcs = ["dashboard.go"],
-    importpath = "gazelle/endpoint/controllers",
+    srcs = [
+        "api.go",
+        "dashboard.go",
+        "metrics.go",
+    ],
+    importpath = "retrocomp.network/endpoint/controllers",
     visibility = ["//endpoint:__pkg__"],
-    deps = ["//endpoint/db"],
+    deps = [
+        "//endpoint/db",
+        "//endpoint/nat",
+        "//endpoint/syncer",
+        "//endpoint/wireguard",
+        "//pkg/keytable",
+        "@com_github_gorilla_mux//:mux",
+    ],
+)
+
+go_test(
+    name = "controllers_test",
+    srcs = ["controllers_test.go"],
+    data = ["//endpoint:tmpl_files"],
+    embed = [":endpoint_lib"],
+    deps = [
+        "//endpoint/db",
+        "//endpoint/nat",
+        "//endpoint/syncer",
+        "//endpoint/wireguard",
+        "//pkg/keytable",
+        "@com_github_gorilla_mux//:mux",
+    ],
 )

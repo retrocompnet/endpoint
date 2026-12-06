@@ -1,0 +1,36 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "syncer",
+    srcs = ["syncer.go"],
+    importpath = "retrocomp.network/endpoint/syncer",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//endpoint/db",
+        "//endpoint/wireguard",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_protobuf//proto",
+    ],
+)
+
+go_test(
+    name = "syncer_test",
+    srcs = [
+        "generative_test.go",
+        "syncer_test.go",
+    ],
+    deps = [
+        ":syncer",
+        "//coord/server",
+        "//coord/store",
+        "//endpoint/db",
+        "//endpoint/wireguard",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//test/bufconn",
+        "@org_golang_google_protobuf//proto",
+    ],
+)

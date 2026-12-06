@@ -3,7 +3,23 @@
     background: linear-gradient(
 	0deg,
 	rgba(0, 0, 0, 1) 1%,
-	rgba(255, 255, 255, 1) 2%,
-	rgba(83, 108, 166, 1) 4%,
-	rgba(41, 72, 145, 1) 100%);
+	rgba(83, 100, 150, 1) 2%,
+	rgba(41, 72, 145, 1) 4%,
+	rgba(83, 100, 150, 1) 90%,
+	rgba(41, 72, 145, 1) 98%,
+	rgba(170, 200, 250, 1) 99%,
+	rgba(0, 0, 0, 1) 100%
+    );
+}
+
+.rcn-gradient-bg {
+    background: radial-gradient(
+	farthest-corner at 50% 0%,
+	rgba(30, 60, 118, 1) 10%,
+	rgba(0, 0, 0, 1) 100%
+    ) no-repeat;
+    background-image: url("/static/images/background.svg");
+    background-size: cover;
+    background-position: 50% 60%;
+    background-attachment: fixed;
 }

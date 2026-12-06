@@ -1,0 +1,24 @@
+{{define "dns"}}
+{{template "header" .}}
+
+<div class="shadow card">
+  <div class="card-body">
+    <h5 class="card-title">Delegated DNS Zone</h5>
+    <p class="card-text">
+      RCN endpoints receive a delegated DNS zone served over the WireGuard overlay network.
+    </p>
+    <dl class="row mb-0">
+      <dt class="col-sm-3">Delegated Zone</dt>
+      <dd class="col-sm-9">
+        {{- if .DNSZone}}<code>{{.DNSZone}}</code>{{else}}<span class="text-muted">Not configured</span>{{end}}
+      </dd>
+      <dt class="col-sm-3">RCN DNS Server</dt>
+      <dd class="col-sm-9"><code>{{.DNSServerIP}}</code></dd>
+      <dt class="col-sm-3">RCN RPC Server</dt>
+      <dd class="col-sm-9"><code>{{.RPCServerIP}}</code></dd>
+    </dl>
+  </div>
+</div>
+
+{{template "footer" .}}
+{{end}}

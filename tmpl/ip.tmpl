@@ -1,0 +1,62 @@
+{{define "ip"}}
+{{template "header" .}}
+
+<div class="shadow card mb-4">
+  <div class="card-body">
+    <h5 class="card-title">1:1 Overlay NAT Mappings</h5>
+    <p class="card-text">
+      Bidirectional 1:1 NAT between allocated RCN client IPs (<code>10.128.0.0/10</code>) and local retro LAN hosts.
+    </p>
+    {{- if .NATMappings}}
+    <table class="table table-sm table-striped">
+      <thead>
+        <tr>
+          <th>Overlay Client IP</th>
+          <th>Local LAN IP</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{- range .NATMappings}}
+        <tr>
+          <td><code>{{.OverlayClientIP}}</code></td>
+          <td><code>{{.LocalLANIP}}</code></td>
+        </tr>
+        {{- end}}
+      </tbody>
+    </table>
+    {{- else}}
+    <p class="text-muted mb-0">No 1:1 NAT mappings configured yet.</p>
+    {{- end}}
+  </div>
+</div>
+
+<div class="shadow card">
+  <div class="card-body">
+    <h5 class="card-title">Peer Client IP Allocations</h5>
+    {{- if .PeerClientIPs}}
+    <table class="table table-sm table-striped">
+      <thead>
+        <tr>
+          <th>Node ID</th>
+          <th>Overlay IP</th>
+          <th>Relay Region</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{- range .PeerClientIPs}}
+        <tr>
+          <td>{{.NodeID}}</td>
+          <td><code>{{.IP}}</code></td>
+          <td>{{.RelayRegion}}</td>
+        </tr>
+        {{- end}}
+      </tbody>
+    </table>
+    {{- else}}
+    <p class="text-muted mb-0">No active peer client IP allocations reported by coordination sync.</p>
+    {{- end}}
+  </div>
+</div>
+
+{{template "footer" .}}
+{{end}}

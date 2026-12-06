@@ -1,12 +1,18 @@
 {{define "dashboard"}}
 {{template "header" .}}
 
-<div class="card">
+<div class="shadow card">
   <div class="card-body">
     <h5>Welcome to RCN!</h5>
     <p class="card-text">
        Looks like this is the first time you've started up the device!
     </p>
+    {{- if .PublicKey}}
+    <p class="card-text">Public Key: <code>{{.PublicKey}}</code></p>
+    {{- end}}
+    {{- if .MLKEMFingerprint}}
+    <p class="card-text">ML-KEM-1024 Fingerprint: <code>{{.MLKEMFingerprint}}</code></p>
+    {{- end}}
   </div>
 </div>
 

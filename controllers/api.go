@@ -1,0 +1,492 @@
+// Copyright 2026, Retrocomp Networks Foundation, Inc.
+//
+// This file is part of RCN endpoint, a user-facing program to make
+// management of an RCN endpoint easy.
+//
+// librcn-api is free software: you can redistribute it and/or
+// modify it under the terms of the GNU General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+package controllers
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/gorilla/mux"
+
+	"retrocomp.network/endpoint/db"
+	"retrocomp.network/endpoint/nat"
+	"retrocomp.network/endpoint/syncer"
+	"retrocomp.network/endpoint/wireguard"
+	"retrocomp.network/pkg/keytable"
+)
+
+const (
+	// NATMappingsSettingKey is the SQLite Settings key persisting the JSON array
+	// of active 1:1 overlay-to-LAN NAT mappings.
+	NATMappingsSettingKey = "nat.mappings_json"
+
+	maxSettingsBodyBytes = 64 * 1024
+	maxNATBodyBytes      = 1024 * 1024
+)
+
+var allowedSettingsKeys = []string{
+	"dns_zone",
+	"lan_mode",
+	"mgmt_ip",
+}
+
+// NATMappingJSON is the JSON representation of a 1:1 bidirectional NAT mapping
+// exchanged over `/api/v1/nat` and stored in SQLite under NATMappingsSettingKey.
+type NATMappingJSON struct {
+	OverlayClientIP string `json:"overlay_client_ip"`
+	LocalLANIP      string `json:"local_lan_ip"`
+}
+
+// SyncStatusProvider returns a live snapshot of coordination sync status and
+// active reconciled peers.
+type SyncStatusProvider interface {
+	Status() syncer.SyncStatus
+}
+
+// ApiHandler serves the /api/v1 HTTP JSON endpoints.
+type ApiHandler struct {
+	db     *db.Database
+	router *mux.Router
+
+	// natMu serializes NAT backend application and SQLite persistence so kernel
+	// nftables state and nat.mappings_json remain consistent under concurrency.
+	natMu sync.Mutex
+
+	mu           sync.RWMutex
+	syncProvider SyncStatusProvider
+	natBackend   wireguard.NATBackend
+}
+
+// SetSyncStatusProvider attaches an optional SyncStatusProvider used to enrich
+// /api/v1/status and serve /api/v1/peers.
+func (h *ApiHandler) SetSyncStatusProvider(p SyncStatusProvider) {
+	h.mu.Lock()
+	h.syncProvider = p
+	h.mu.Unlock()
+}
+
+func (h *ApiHandler) syncStatusProvider() SyncStatusProvider {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.syncProvider
+}
+
+// SetNATBackend attaches an optional wireguard.NATBackend invoked when applying
+// 1:1 NAT mappings via POST /api/v1/nat.
+func (h *ApiHandler) SetNATBackend(b wireguard.NATBackend) {
+	h.mu.Lock()
+	h.natBackend = b
+	h.mu.Unlock()
+}
+
+func (h *ApiHandler) natBackendRef() wireguard.NATBackend {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.natBackend
+}
+
+// ServeHTTP dispatches incoming /api/v1 requests to registered API routes.
+func (h *ApiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.router.ServeHTTP(w, r)
+}
+
+func writeJSONError(w http.ResponseWriter, statusCode int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	if err := json.NewEncoder(w).Encode(map[string]string{"error": msg}); err != nil {
+		log.Printf("Failed to encode JSON error response: %v", err)
+	}
+}
+
+func decodeStrictJSONBody(r *http.Request, maxBytes int64, dst any, disallowUnknown bool) error {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return fmt.Errorf("read request body: %w", err)
+	}
+	if int64(len(raw)) > maxBytes {
+		return fmt.Errorf("request body exceeds %d bytes", maxBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if disallowUnknown {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("decode json: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data in JSON body")
+	}
+	return nil
+}
+
+func (h *ApiHandler) health(w http.ResponseWriter, r *http.Request) {
+	type HealthResponse struct {
+		Ok             bool
+		CpuUsedPercent int
+		MemUsedPercent int
+		TxBytes        uint64
+		RxBytes        uint64
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(HealthResponse{
+		Ok: true,
+	}); err != nil {
+		log.Printf("Failed to encode health response: %v", err)
+	}
+}
+
+func (h *ApiHandler) status(w http.ResponseWriter, r *http.Request) {
+	type StatusResponse struct {
+		CpuUsagePercent    int
+		FirstTimeSetup     bool
+		PublicKey          string
+		MLKEMFingerprint   string `json:"mlkem_fingerprint"`
+		SyncEpoch          uint64 `json:"sync_epoch"`
+		PeerCount          int    `json:"peer_count"`
+		LeaseExpired       bool   `json:"lease_expired"`
+		LeaseExpiresAtUnix int64  `json:"lease_expires_at_unix"`
+		CoordConnected     bool   `json:"coord_connected"`
+	}
+
+	resp := StatusResponse{
+		CpuUsagePercent:  0,
+		FirstTimeSetup:   h.db.GetKeyBool("first_run"),
+		PublicKey:        h.db.GetKeyString("wg0.public_key"),
+		MLKEMFingerprint: h.db.GetKeyString(wireguard.MLKEMFingerprintSettingKey),
+	}
+	if p := h.syncStatusProvider(); p != nil {
+		st := p.Status()
+		resp.SyncEpoch = st.Epoch
+		resp.PeerCount = st.PeerCount
+		resp.LeaseExpired = st.LeaseExpired
+		resp.CoordConnected = st.Connected
+		if !st.ExpiresAt.IsZero() {
+			resp.LeaseExpiresAtUnix = st.ExpiresAt.Unix()
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		log.Printf("Failed to encode status response: %v", err)
+	}
+}
+
+func (h *ApiHandler) peers(w http.ResponseWriter, r *http.Request) {
+	type PeerResponse struct {
+		NodeID       uint64   `json:"node_id"`
+		PublicKeyB64 string   `json:"public_key_b64"`
+		AllowedIPs   []string `json:"allowed_ips"`
+		Endpoints    []string `json:"endpoints"`
+		RelayRegion  string   `json:"relay_region"`
+	}
+
+	out := make([]PeerResponse, 0)
+	if p := h.syncStatusProvider(); p != nil {
+		st := p.Status()
+		out = make([]PeerResponse, 0, len(st.Peers))
+		for _, peer := range st.Peers {
+			allowed := make([]string, len(peer.AllowedIPs))
+			for i, ip := range peer.AllowedIPs {
+				allowed[i] = keytable.FormatIPv4(ip)
+			}
+			endpoints := make([]string, len(peer.Endpoints))
+			copy(endpoints, peer.Endpoints)
+			out = append(out, PeerResponse{
+				NodeID:       peer.NodeID,
+				PublicKeyB64: base64.StdEncoding.EncodeToString(peer.PublicKey[:]),
+				AllowedIPs:   allowed,
+				Endpoints:    endpoints,
+				RelayRegion:  peer.RelayRegion,
+			})
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(out); err != nil {
+		log.Printf("Failed to encode peers response: %v", err)
+	}
+}
+
+func validateSettingValue(key, val string) error {
+	switch key {
+	case "mgmt_ip":
+		if val == "" {
+			return nil
+		}
+		addr, err := netip.ParseAddr(val)
+		if err != nil || !addr.Is4() {
+			return fmt.Errorf("mgmt_ip must be a valid IPv4 address: %q", val)
+		}
+		return nil
+	case "lan_mode":
+		if val == "" {
+			return nil
+		}
+		if len(val) > 32 {
+			return fmt.Errorf("lan_mode exceeds 32 characters")
+		}
+		for i := range len(val) {
+			c := val[i]
+			isLower := c >= 'a' && c <= 'z'
+			isUpper := c >= 'A' && c <= 'Z'
+			isDigit := c >= '0' && c <= '9'
+			if !isLower && !isUpper && !isDigit && c != '_' && c != '-' {
+				return fmt.Errorf("lan_mode contains invalid character: %q", val)
+			}
+		}
+		return nil
+	case "dns_zone":
+		if val == "" {
+			return nil
+		}
+		if len(val) > 253 || strings.HasPrefix(val, ".") || strings.HasPrefix(val, "-") || strings.Contains(val, "..") {
+			return fmt.Errorf("invalid dns_zone: %q", val)
+		}
+		for i := range len(val) {
+			c := val[i]
+			isLower := c >= 'a' && c <= 'z'
+			isUpper := c >= 'A' && c <= 'Z'
+			isDigit := c >= '0' && c <= '9'
+			if !isLower && !isUpper && !isDigit && c != '.' && c != '-' {
+				return fmt.Errorf("dns_zone contains invalid character: %q", val)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown setting key: %q", key)
+	}
+}
+
+func (h *ApiHandler) currentSettings() map[string]string {
+	out := make(map[string]string, len(allowedSettingsKeys))
+	for _, k := range allowedSettingsKeys {
+		out[k] = h.db.GetKeyString(k)
+	}
+	return out
+}
+
+func (h *ApiHandler) settings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(h.currentSettings()); err != nil {
+			log.Printf("Failed to encode settings response: %v", err)
+		}
+
+	case http.MethodPost:
+		var updates map[string]string
+		if err := decodeStrictJSONBody(r, maxSettingsBodyBytes, &updates, false); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if updates == nil {
+			writeJSONError(w, http.StatusBadRequest, "settings payload must be a JSON object")
+			return
+		}
+
+		// Validate all keys and values before mutating SQLite so rejected
+		// requests never leave partial updates behind.
+		keys := make([]string, 0, len(updates))
+		for k, v := range updates {
+			if !slices.Contains(allowedSettingsKeys, k) {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown setting key %q", k))
+				return
+			}
+			if err := validateSettingValue(k, v); err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		for _, k := range keys {
+			if err := h.db.PutKey(k, updates[k]); err != nil {
+				log.Printf("Failed to persist setting %q: %v", k, err)
+				writeJSONError(w, http.StatusInternalServerError, "failed to persist settings")
+				return
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(h.currentSettings()); err != nil {
+			log.Printf("Failed to encode updated settings response: %v", err)
+		}
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func parseNATMappingsJSON(raw []NATMappingJSON) ([]wireguard.NATMapping, error) {
+	mappings := make([]wireguard.NATMapping, 0, len(raw))
+	for _, entry := range raw {
+		addr, err := netip.ParseAddr(entry.OverlayClientIP)
+		if err != nil || !addr.Is4() {
+			return nil, fmt.Errorf("%w: %q", nat.ErrInvalidOverlayIP, entry.OverlayClientIP)
+		}
+		b := addr.As4()
+		mappings = append(mappings, wireguard.NATMapping{
+			OverlayClientIP: keytable.IPv4(b[0], b[1], b[2], b[3]),
+			LocalLANIP:      entry.LocalLANIP,
+		})
+	}
+	if err := nat.ValidateMappings(mappings); err != nil {
+		return nil, err
+	}
+	return nat.CloneMappings(mappings), nil
+}
+
+func natMappingsToJSON(mappings []wireguard.NATMapping) []NATMappingJSON {
+	out := make([]NATMappingJSON, 0, len(mappings))
+	for _, m := range mappings {
+		out = append(out, NATMappingJSON{
+			OverlayClientIP: keytable.FormatIPv4(m.OverlayClientIP),
+			LocalLANIP:      m.LocalLANIP,
+		})
+	}
+	return out
+}
+
+// LoadNATMappings loads and validates the persisted 1:1 NAT mappings stored in
+// database under NATMappingsSettingKey. It returns an empty slice when no
+// mappings have been configured yet.
+func LoadNATMappings(database *db.Database) ([]wireguard.NATMapping, error) {
+	if database == nil {
+		return nil, nil
+	}
+	rawStr := strings.TrimSpace(database.GetKeyString(NATMappingsSettingKey))
+	if rawStr == "" {
+		return nil, nil
+	}
+	var raw []NATMappingJSON
+	if err := json.Unmarshal([]byte(rawStr), &raw); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", NATMappingsSettingKey, err)
+	}
+	return parseNATMappingsJSON(raw)
+}
+
+func (h *ApiHandler) natMappings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		mappings, err := LoadNATMappings(h.db)
+		if err != nil {
+			log.Printf("Failed to load persisted NAT mappings: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to load NAT mappings")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(natMappingsToJSON(mappings)); err != nil {
+			log.Printf("Failed to encode NAT mappings response: %v", err)
+		}
+
+	case http.MethodPost:
+		var req []NATMappingJSON
+		if err := decodeStrictJSONBody(r, maxNATBodyBytes, &req, true); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req == nil {
+			writeJSONError(w, http.StatusBadRequest, "NAT mappings payload must be a JSON array")
+			return
+		}
+
+		validated, err := parseNATMappingsJSON(req)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		canonical := natMappingsToJSON(validated)
+		encoded, err := json.Marshal(canonical)
+		if err != nil {
+			log.Printf("Failed to marshal canonical NAT mappings: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to encode NAT mappings")
+			return
+		}
+
+		h.natMu.Lock()
+		defer h.natMu.Unlock()
+
+		if nb := h.natBackendRef(); nb != nil {
+			var applyErr error
+			if len(validated) == 0 {
+				applyErr = nb.PurgeAllMappings()
+			} else {
+				applyErr = nb.ApplyMappings(validated)
+			}
+			if applyErr != nil {
+				log.Printf("Failed to apply NAT mappings: %v", applyErr)
+				writeJSONError(w, http.StatusInternalServerError, "failed to apply NAT mappings")
+				return
+			}
+		}
+
+		if err := h.db.PutKey(NATMappingsSettingKey, string(encoded)); err != nil {
+			log.Printf("Failed to persist NAT mappings: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to persist NAT mappings")
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(canonical); err != nil {
+			log.Printf("Failed to encode applied NAT mappings response: %v", err)
+		}
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (h *ApiHandler) registerApiPaths(r *mux.Router) {
+	r.HandleFunc("/api/v1/health", h.health)
+	r.HandleFunc("/api/v1/status", h.status)
+	r.HandleFunc("/api/v1/peers", h.peers)
+	r.HandleFunc("/api/v1/settings", h.settings)
+	r.HandleFunc("/api/v1/nat", h.natMappings)
+}
+
+// NewApiHandler creates an ApiHandler backed by database. If r is non-nil, the
+// /api/v1 routes are also registered directly on r.
+func NewApiHandler(database *db.Database, r *mux.Router) *ApiHandler {
+	handler := &ApiHandler{
+		db:     database,
+		router: mux.NewRouter(),
+	}
+
+	handler.registerApiPaths(handler.router)
+	if r != nil {
+		handler.registerApiPaths(r)
+	}
+	return handler
+}
