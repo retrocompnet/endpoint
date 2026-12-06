@@ -63,7 +63,9 @@ const (
 	// WireGuard interface (wg0).
 	DefaultListenPort uint16 = 51820
 
-	defaultPersistentKeepaliveSeconds = 25
+	// DefaultPersistentKeepaliveSeconds is the default WireGuard
+	// PersistentKeepalive interval applied to peers that require keepalives.
+	DefaultPersistentKeepaliveSeconds uint16 = 25
 )
 
 var overlayRouteSubnets = []string{
@@ -74,12 +76,26 @@ var overlayRouteSubnets = []string{
 
 // PeerConfig holds the reconciled WireGuard configuration for a single remote peer.
 type PeerConfig struct {
-	NodeID       uint64
-	PublicKey    [32]byte
-	PresharedKey [32]byte
-	AllowedIPs   []uint32
-	Endpoints    []string
-	RelayRegion  string
+	NodeID           uint64
+	PublicKey        [32]byte
+	PresharedKey     [32]byte
+	AllowedIPs       []uint32
+	Endpoints        []string
+	RelayRegion      string
+	KeepaliveSeconds uint16
+}
+
+// ReconcileOptions controls per-peer WireGuard reconciliation behavior.
+type ReconcileOptions struct {
+	// LazyKeepalive enables PersistentKeepalive only for peers present and true
+	// in ActivePeers, leaving idle peers at 0 to eliminate idle keepalive traffic.
+	LazyKeepalive bool
+	// ActivePeers identifies peers currently considered active when LazyKeepalive
+	// is true.
+	ActivePeers map[[32]byte]bool
+	// KeepaliveSeconds overrides DefaultPersistentKeepaliveSeconds (25) for peers
+	// that receive a keepalive. Zero uses DefaultPersistentKeepaliveSeconds.
+	KeepaliveSeconds uint16
 }
 
 // HasPresharedKey reports whether p has a non-zero 32-byte WireGuard PresharedKey.
@@ -118,10 +134,23 @@ type NATBackend interface {
 
 // Reconcile validates kt via keytable.ValidateKeyTable, excludes the peer
 // matching selfPubKey, and returns the remaining remote peers deterministically
-// sorted by NodeID ascending.
+// sorted by NodeID ascending with eager DefaultPersistentKeepaliveSeconds.
 func Reconcile(kt *rcnpb.KeyTable, selfPubKey [32]byte) ([]PeerConfig, error) {
+	return ReconcileWithOptions(kt, selfPubKey, ReconcileOptions{})
+}
+
+// ReconcileWithOptions validates kt via keytable.ValidateKeyTable, excludes the
+// peer matching selfPubKey, configures per-peer KeepaliveSeconds according to
+// opts, and returns the remaining remote peers deterministically sorted by
+// NodeID ascending.
+func ReconcileWithOptions(kt *rcnpb.KeyTable, selfPubKey [32]byte, opts ReconcileOptions) ([]PeerConfig, error) {
 	if err := keytable.ValidateKeyTable(kt); err != nil {
 		return nil, err
+	}
+
+	keepalive := opts.KeepaliveSeconds
+	if keepalive == 0 {
+		keepalive = DefaultPersistentKeepaliveSeconds
 	}
 
 	peers := make([]PeerConfig, 0, len(kt.Peers))
@@ -149,12 +178,18 @@ func Reconcile(kt *rcnpb.KeyTable, selfPubKey [32]byte) ([]PeerConfig, error) {
 			endpoints = append(endpoints, net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10)))
 		}
 
+		var peerKeepalive uint16
+		if !opts.LazyKeepalive || opts.ActivePeers[pubKey] {
+			peerKeepalive = keepalive
+		}
+
 		peers = append(peers, PeerConfig{
-			NodeID:      p.NodeId,
-			PublicKey:   pubKey,
-			AllowedIPs:  allowed,
-			Endpoints:   endpoints,
-			RelayRegion: p.RelayRegion,
+			NodeID:           p.NodeId,
+			PublicKey:        pubKey,
+			AllowedIPs:       allowed,
+			Endpoints:        endpoints,
+			RelayRegion:      p.RelayRegion,
+			KeepaliveSeconds: peerKeepalive,
 		})
 	}
 
@@ -198,12 +233,13 @@ func ClonePeerConfigs(peers []PeerConfig) []PeerConfig {
 
 func clonePeerConfig(p PeerConfig) PeerConfig {
 	return PeerConfig{
-		NodeID:       p.NodeID,
-		PublicKey:    p.PublicKey,
-		PresharedKey: p.PresharedKey,
-		AllowedIPs:   append([]uint32(nil), p.AllowedIPs...),
-		Endpoints:    append([]string(nil), p.Endpoints...),
-		RelayRegion:  p.RelayRegion,
+		NodeID:           p.NodeID,
+		PublicKey:        p.PublicKey,
+		PresharedKey:     p.PresharedKey,
+		AllowedIPs:       append([]uint32(nil), p.AllowedIPs...),
+		Endpoints:        append([]string(nil), p.Endpoints...),
+		RelayRegion:      p.RelayRegion,
+		KeepaliveSeconds: p.KeepaliveSeconds,
 	}
 }
 
@@ -579,9 +615,11 @@ func RenderWGConfig(privKeyB64 string, listenPort uint16, peers []PeerConfig) st
 			}
 			sb.WriteByte('\n')
 		}
-		sb.WriteString("PersistentKeepalive = ")
-		sb.WriteString(strconv.Itoa(defaultPersistentKeepaliveSeconds))
-		sb.WriteByte('\n')
+		if p.KeepaliveSeconds > 0 {
+			sb.WriteString("PersistentKeepalive = ")
+			sb.WriteString(strconv.FormatUint(uint64(p.KeepaliveSeconds), 10))
+			sb.WriteByte('\n')
+		}
 	}
 
 	return sb.String()

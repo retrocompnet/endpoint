@@ -74,6 +74,10 @@ var (
 	flagCoordPubFile     = flag.String("coord-pub-file", "", "Path to pinned coordination PublicKeyV1 JSON file")
 	flagWGIface          = flag.String("wg-iface", "wg0", "WireGuard interface name")
 	flagWGListenPort     = flag.Int("wg-listen-port", int(wireguard.DefaultListenPort), "UDP listen port for local WireGuard interface")
+	flagWGSyncDebounce   = flag.Duration("wg-sync-debounce", time.Second, "Debounce window for coalescing rapid WireGuard peer PSK syncconf updates (0 disables)")
+	flagLazyKeepalive    = flag.Bool("lazy-keepalive", true, "Emit WireGuard PersistentKeepalive only for active peers")
+	flagLazyPQRotation   = flag.Bool("lazy-pq-rotation", false, "Initiate periodic ML-KEM-1024 PSK rotations only for active peers")
+	flagDeltaSync        = flag.Bool("delta-sync", true, "Stream signed incremental KeyTable deltas via WatchKeyTableUpdates")
 	flagLANIface         = flag.String("lan-iface", "eth0", "Local retro LAN interface name")
 	flagNATTable         = flag.String("nat-table", "rcn_nat", "nftables IPv4 NAT table name")
 	flagPQListen         = flag.String("pq-listen", ":51821", "UDP listen address for live ML-KEM-1024 PSK daemon (empty disables)")
@@ -105,6 +109,10 @@ type endpointConfig struct {
 	coordPubFile     string
 	wgIface          string
 	wgListenPort     int
+	wgSyncDebounce   time.Duration
+	lazyKeepalive    bool
+	lazyPQRotation   bool
+	deltaSync        bool
 	lanIface         string
 	natTable         string
 	pqListen         string
@@ -281,6 +289,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	if cfg.wgListenPort < 0 || cfg.wgListenPort > 65535 {
 		return fmt.Errorf("--wg-listen-port must be between 1 and 65535, got %d", cfg.wgListenPort)
 	}
+	if cfg.wgSyncDebounce < 0 {
+		return fmt.Errorf("--wg-sync-debounce must be non-negative, got %v", cfg.wgSyncDebounce)
+	}
 	wgListenPort := uint16(cfg.wgListenPort)
 	if wgListenPort == 0 {
 		wgListenPort = wireguard.DefaultListenPort
@@ -361,6 +372,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 
 	var (
 		syncProvider      controllers.SyncStatusProvider
+		keySyncer         *syncer.Syncer
 		traversalProvider controllers.TraversalStatusProvider
 		syncWG            sync.WaitGroup
 		coordConn         *grpc.ClientConn
@@ -468,12 +480,15 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		coordClient = rcnpb.NewCoordinationClient(coordConn)
 		ipAllocClient = rcnpb.NewIPAllocationClient(coordConn)
 		syncerCfg := syncer.Config{
-			Client:     coordClient,
-			Verifier:   verifier,
-			Backend:    wgBackend,
-			DB:         database,
-			SelfPubKey: selfPub,
-			SelfMLKEM:  mlkemKP,
+			Client:           coordClient,
+			Verifier:         verifier,
+			Backend:          wgBackend,
+			DB:               database,
+			SelfPubKey:       selfPub,
+			SelfMLKEM:        mlkemKP,
+			UseDeltaSync:     cfg.deltaSync,
+			PSKApplyDebounce: cfg.wgSyncDebounce,
+			LazyKeepalive:    cfg.lazyKeepalive,
 		}
 
 		if cfg.relayAddr != "" {
@@ -522,6 +537,17 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 				SelfWGPub:      selfPub,
 				SelfMLKEM:      mlkemKP,
 				RotateInterval: cfg.pqRotateInterval,
+				LazyRotation:   cfg.lazyPQRotation,
+				FetchMLKEMKey: func(fetchCtx context.Context, nodeID uint64, wgPub [32]byte) ([]byte, error) {
+					resp, fetchErr := coordClient.GetPeerMLKEMKey(fetchCtx, &rcnpb.GetPeerMLKEMKeyRequest{
+						NodeId:      nodeID,
+						WgPublicKey: wgPub[:],
+					})
+					if fetchErr != nil {
+						return nil, fetchErr
+					}
+					return resp.GetMlkemPublicKey(), nil
+				},
 				OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
 					if setErr := s.SetPeerPSK(peerWGPub, psk); setErr != nil {
 						logger.Warn("apply negotiated PQ PSK", "err", setErr)
@@ -573,6 +599,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		if err != nil {
 			return fmt.Errorf("initialize keytable syncer: %w", err)
 		}
+		keySyncer = s
 		syncProvider = s
 
 		syncWG.Add(1)
@@ -739,6 +766,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	}
 
 	syncWG.Wait()
+	if keySyncer != nil {
+		if closeErr := keySyncer.Close(); closeErr != nil {
+			logger.Warn("close keytable syncer", "err", closeErr)
+		}
+	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", serveErr)
 	}
@@ -763,6 +795,10 @@ func main() {
 		coordPubFile:     *flagCoordPubFile,
 		wgIface:          *flagWGIface,
 		wgListenPort:     *flagWGListenPort,
+		wgSyncDebounce:   *flagWGSyncDebounce,
+		lazyKeepalive:    *flagLazyKeepalive,
+		lazyPQRotation:   *flagLazyPQRotation,
+		deltaSync:        *flagDeltaSync,
 		lanIface:         *flagLANIface,
 		natTable:         *flagNATTable,
 		pqListen:         *flagPQListen,

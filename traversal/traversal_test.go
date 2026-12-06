@@ -975,3 +975,51 @@ func TestTraversalValidationAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestSTUNRefresherJitter(t *testing.T) {
+	t.Parallel()
+
+	dummyDiscover := func(context.Context, string) (netip.AddrPort, error) {
+		return netip.MustParseAddrPort("198.51.100.1:51820"), nil
+	}
+
+	if _, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
+		DiscoverFn:     dummyDiscover,
+		JitterFraction: -0.1,
+	}); err == nil {
+		t.Error("NewSTUNRefresher(negative JitterFraction) = nil error, want error")
+	}
+	if _, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
+		DiscoverFn:     dummyDiscover,
+		JitterFraction: 1.0,
+	}); err == nil {
+		t.Error("NewSTUNRefresher(JitterFraction=1.0) = nil error, want error")
+	}
+
+	refresher, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
+		DiscoverFn:     dummyDiscover,
+		Interval:       25 * time.Millisecond,
+		JitterFraction: 0.20,
+	})
+	if err != nil {
+		t.Fatalf("NewSTUNRefresher() error: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- refresher.Run(runCtx)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for refresher.Status().STUNDiscoveries < 4 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("STUNRefresher.Run() error = %v, want %v", err, context.Canceled)
+	}
+	if got := refresher.Status().STUNDiscoveries; got < 4 {
+		t.Errorf("STUNDiscoveries = %d, want >= 4", got)
+	}
+}

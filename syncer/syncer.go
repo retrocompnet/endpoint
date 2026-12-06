@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,10 +53,46 @@ const (
 	// lease-expiry watchdog checks whether the current KeyTable lease has expired.
 	DefaultWatchdogInterval = 5 * time.Second
 
-	initialReconnectBackoff = 50 * time.Millisecond
-	maxReconnectBackoff     = 2 * time.Second
-	mlkemRegisterTimeout    = 5 * time.Second
+	// DefaultBackoffBase is the default initial base delay for full-jitter
+	// truncated exponential reconnect backoff.
+	DefaultBackoffBase = 200 * time.Millisecond
+
+	// DefaultBackoffMax is the default maximum delay cap for full-jitter
+	// truncated exponential reconnect backoff.
+	DefaultBackoffMax = 30 * time.Second
+
+	mlkemRegisterTimeout = 5 * time.Second
 )
+
+// FullJitterBackoff returns a full-jitter truncated exponential backoff delay
+// uniformly distributed in [0, min(maxDelay, base*2^attempt)).
+func FullJitterBackoff(base, maxDelay time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = DefaultBackoffBase
+	}
+	if maxDelay <= 0 {
+		maxDelay = DefaultBackoffMax
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+
+	capDelay := base
+	for range attempt {
+		if capDelay >= maxDelay/2 {
+			capDelay = maxDelay
+			break
+		}
+		capDelay *= 2
+	}
+	if capDelay <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(int64(capDelay)))
+}
 
 // Sentinel errors returned by package syncer.
 var (
@@ -66,14 +103,16 @@ var (
 
 // SyncStatus is an immutable snapshot of a Syncer's live synchronization state.
 type SyncStatus struct {
-	Epoch        uint64
-	PeerCount    int
-	PSKPeerCount int
-	ExpiresAt    time.Time
-	LeaseExpired bool
-	Connected    bool
-	LastError    string
-	Peers        []wireguard.PeerConfig
+	Epoch             uint64
+	PeerCount         int
+	PSKPeerCount      int
+	ExpiresAt         time.Time
+	LeaseExpired      bool
+	Connected         bool
+	LastError         string
+	Peers             []wireguard.PeerConfig
+	DeltasApplied     uint64
+	FullTablesApplied uint64
 }
 
 // Config configures a Syncer instance.
@@ -89,6 +128,11 @@ type Config struct {
 	OnKeyTableApplied func(kt *rcnpb.KeyTable)
 	OnLeaseExpired    func()
 	EndpointOverride  func(peer wireguard.PeerConfig) []string
+	UseDeltaSync      bool
+	PSKApplyDebounce  time.Duration
+	LazyKeepalive     bool
+	BackoffBase       time.Duration
+	BackoffMax        time.Duration
 }
 
 // Syncer maintains fail-closed KeyTable synchronization between a Coordination
@@ -106,15 +150,26 @@ type Syncer struct {
 	onKeyTableApplied func(kt *rcnpb.KeyTable)
 	onLeaseExpired    func()
 	endpointOverride  func(peer wireguard.PeerConfig) []string
+	useDeltaSync      bool
+	pskApplyDebounce  time.Duration
+	lazyKeepalive     bool
+	backoffBase       time.Duration
+	backoffMax        time.Duration
 
 	// applyMu serializes table verification/application, interface setup, PSK
-	// updates, persistence, and lease expiry purges so backend and database
-	// updates are strictly ordered.
+	// updates, debounce scheduling, persistence, and lease expiry purges so
+	// backend and database updates are strictly ordered.
 	applyMu       sync.Mutex
 	ensuredMgmtIP uint32
+	currentTable  *rcnpb.KeyTable
+	pskDirty      bool
+	debounceGen   uint64
+	debounceTimer *time.Timer
+	debounceDone  chan struct{}
+	closed        bool
 
-	// mu protects the in-memory status snapshot fields, peerPSKs, epochNotify,
-	// and ML-KEM auto-registration state.
+	// mu protects the in-memory status snapshot fields, peerPSKs, activePeers,
+	// epochNotify, and ML-KEM auto-registration state.
 	mu                  sync.RWMutex
 	lastSeenEpoch       uint64
 	notifiedEpoch       uint64
@@ -125,6 +180,9 @@ type Syncer struct {
 	basePeers           []wireguard.PeerConfig
 	peers               []wireguard.PeerConfig
 	peerPSKs            map[[32]byte][32]byte
+	activePeers         map[[32]byte]bool
+	deltasApplied       uint64
+	fullTablesApplied   uint64
 	epochNotify         chan struct{}
 	mlkemRegistered     bool
 	mlkemRegistering    bool
@@ -142,6 +200,15 @@ func New(cfg Config) (*Syncer, error) {
 	if cfg.Backend == nil {
 		return nil, errors.New("syncer: backend is required")
 	}
+	if cfg.PSKApplyDebounce < 0 {
+		return nil, fmt.Errorf("syncer: PSK apply debounce must be non-negative, got %v", cfg.PSKApplyDebounce)
+	}
+	if cfg.BackoffBase < 0 {
+		return nil, fmt.Errorf("syncer: backoff base must be non-negative, got %v", cfg.BackoffBase)
+	}
+	if cfg.BackoffMax < 0 {
+		return nil, fmt.Errorf("syncer: backoff max must be non-negative, got %v", cfg.BackoffMax)
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -149,6 +216,17 @@ func New(cfg Config) (*Syncer, error) {
 	watchdog := cfg.WatchdogInterval
 	if watchdog <= 0 {
 		watchdog = DefaultWatchdogInterval
+	}
+	backoffBase := cfg.BackoffBase
+	if backoffBase == 0 {
+		backoffBase = DefaultBackoffBase
+	}
+	backoffMax := cfg.BackoffMax
+	if backoffMax == 0 {
+		backoffMax = DefaultBackoffMax
+	}
+	if backoffMax < backoffBase {
+		backoffMax = backoffBase
 	}
 
 	var initialEpoch uint64
@@ -175,19 +253,58 @@ func New(cfg Config) (*Syncer, error) {
 		onKeyTableApplied: cfg.OnKeyTableApplied,
 		onLeaseExpired:    cfg.OnLeaseExpired,
 		endpointOverride:  cfg.EndpointOverride,
+		useDeltaSync:      cfg.UseDeltaSync,
+		pskApplyDebounce:  cfg.PSKApplyDebounce,
+		lazyKeepalive:     cfg.LazyKeepalive,
+		backoffBase:       backoffBase,
+		backoffMax:        backoffMax,
 		lastSeenEpoch:     initialEpoch,
 		notifiedEpoch:     initialEpoch,
 		peerPSKs:          make(map[[32]byte][32]byte),
+		activePeers:       make(map[[32]byte]bool),
 		epochNotify:       make(chan struct{}),
 	}, nil
 }
 
 // ApplySignedTable verifies skt fail-closed against the pinned verifier, current
-// clock, and highest seen epoch, reconciles remote peers, overlays negotiated
-// PresharedKeys, applies them to the backend, and durably persists last_seen_epoch
-// when a database is configured.
+// clock, and highest seen epoch, cancels any pending PSK debounce timer,
+// reconciles remote peers, overlays negotiated PresharedKeys, applies them
+// immediately to the backend, and durably persists last_seen_epoch when a
+// database is configured.
 func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 	return s.applySignedTable(context.Background(), skt)
+}
+
+// ApplySignedDelta verifies sdelta fail-closed against the current verified
+// KeyTable, pinned verifier, and current clock, cancels any pending PSK
+// debounce timer, reconciles remote peers, applies them immediately to the
+// backend, and durably persists last_seen_epoch when a database is configured.
+func (s *Syncer) ApplySignedDelta(sdelta *rcnpb.SignedKeyTableDelta) error {
+	return s.applySignedDelta(context.Background(), sdelta)
+}
+
+// ApplyUpdate applies either a full SignedKeyTable snapshot or a
+// SignedKeyTableDelta received from WatchKeyTableUpdates.
+func (s *Syncer) ApplyUpdate(upd *rcnpb.KeyTableUpdate) error {
+	return s.applyUpdate(context.Background(), upd)
+}
+
+func (s *Syncer) applyUpdate(ctx context.Context, upd *rcnpb.KeyTableUpdate) error {
+	if upd == nil {
+		err := errors.New("syncer: key table update is nil")
+		s.setLastError(err)
+		return err
+	}
+	switch u := upd.Update.(type) {
+	case *rcnpb.KeyTableUpdate_FullTable:
+		return s.applySignedTable(ctx, u.FullTable)
+	case *rcnpb.KeyTableUpdate_Delta:
+		return s.applySignedDelta(ctx, u.Delta)
+	default:
+		err := errors.New("syncer: empty key table update")
+		s.setLastError(err)
+		return err
+	}
 }
 
 func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable) error {
@@ -200,8 +317,46 @@ func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable
 		s.applyMu.Unlock()
 		return err
 	}
+	return s.applyVerifiedTableLocked(ctx, kt, false)
+}
 
-	peers, err := wireguard.Reconcile(kt, s.selfPubKey)
+func (s *Syncer) applySignedDelta(ctx context.Context, sdelta *rcnpb.SignedKeyTableDelta) error {
+	s.applyMu.Lock()
+
+	kt, err := s.verifier.VerifyAndApplyDelta(s.currentTable, sdelta, s.now())
+	if err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		return err
+	}
+	if kt.Epoch <= s.lastSeen() {
+		err = fmt.Errorf("%w: got %d, last seen %d", keytable.ErrEpochRollback, kt.Epoch, s.lastSeen())
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		return err
+	}
+	return s.applyVerifiedTableLocked(ctx, kt, true)
+}
+
+// applyVerifiedTableLocked finishes applying a verified KeyTable while s.applyMu
+// is held, and always unlocks s.applyMu before returning.
+func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTable, isDelta bool) error {
+	reconcileOpts := wireguard.ReconcileOptions{
+		LazyKeepalive: s.lazyKeepalive,
+	}
+	if s.lazyKeepalive {
+		s.mu.RLock()
+		activeCopy := make(map[[32]byte]bool, len(s.activePeers))
+		for pub, active := range s.activePeers {
+			if active {
+				activeCopy[pub] = true
+			}
+		}
+		s.mu.RUnlock()
+		reconcileOpts.ActivePeers = activeCopy
+	}
+
+	peers, err := wireguard.ReconcileWithOptions(kt, s.selfPubKey, reconcileOpts)
 	if err != nil {
 		s.setLastError(err)
 		s.applyMu.Unlock()
@@ -227,9 +382,16 @@ func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable
 
 	effectivePeers := s.applyEndpointOverrides(peers)
 
+	// Fail-closed invariant: cancel any pending PSK debounce timer and apply
+	// KeyTable updates (including peer revocations) immediately with zero delay.
+	cancelDone := s.cancelDebounceLocked()
+
 	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
 		s.applyMu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
 		return fmt.Errorf("apply wireguard peers: %w", err)
 	}
 
@@ -237,9 +399,14 @@ func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable
 		if err := s.db.PutKey(LastSeenEpochSettingKey, strconv.FormatUint(kt.Epoch, 10)); err != nil {
 			s.setLastError(err)
 			s.applyMu.Unlock()
+			if cancelDone != nil {
+				<-cancelDone
+			}
 			return fmt.Errorf("persist %s: %w", LastSeenEpochSettingKey, err)
 		}
 	}
+
+	s.currentTable = proto.Clone(kt).(*rcnpb.KeyTable)
 
 	activeKeys := make(map[[32]byte]struct{}, len(peers))
 	for _, p := range peers {
@@ -253,15 +420,29 @@ func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable
 			delete(s.peerPSKs, pub)
 		}
 	}
+	for pub := range s.activePeers {
+		if _, ok := activeKeys[pub]; !ok {
+			delete(s.activePeers, pub)
+		}
+	}
 	s.lastSeenEpoch = kt.Epoch
 	s.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
 	s.leaseExpired = false
 	s.lastErr = ""
 	s.basePeers = wireguard.ClonePeerConfigs(peers)
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+	if isDelta {
+		s.deltasApplied++
+	} else {
+		s.fullTablesApplied++
+	}
 	s.mu.Unlock()
 
 	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
 
 	if s.onKeyTableApplied != nil {
 		s.onKeyTableApplied(kt)
@@ -316,7 +497,7 @@ func (s *Syncer) maybeAutoRegisterMLKEM(ctx context.Context, kt *rcnpb.KeyTable)
 		s.mlkemRegistered = false
 	}
 
-	if len(selfPeer.MlkemPublicKey) > 0 {
+	if len(selfPeer.MlkemPublicKey) > 0 || selfPeer.MlkemKeyRegistered {
 		s.mlkemRegistered = true
 	} else if hasCommitment && s.selfMLKEM != nil && s.client != nil && !s.mlkemRegistered && !s.mlkemRegistering {
 		expected := s.selfMLKEM.CommitmentSHA256()
@@ -375,7 +556,8 @@ func (s *Syncer) registerMLKEMKey(parentCtx context.Context, ekBytes []byte, com
 }
 
 // SetPeerPSK installs a negotiated 32-byte WireGuard PresharedKey for peerWGPub
-// and re-applies the active peer set to the backend. It fails closed with
+// and applies (or schedules a debounced batch apply when PSKApplyDebounce > 0)
+// the active peer set to the backend. It fails closed with
 // keytable.ErrLeaseExpired when the lease has expired or ErrPeerNotActive when
 // peerWGPub is unknown or revoked.
 func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
@@ -406,11 +588,31 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 
 	effectivePeers := s.applyEndpointOverrides(basePeers)
 
-	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
-		s.setLastError(err)
-		return fmt.Errorf("apply wireguard peer PSK: %w", err)
+	if s.pskApplyDebounce == 0 || s.closed {
+		if err := s.backend.ApplyPeers(effectivePeers); err != nil {
+			s.setLastError(err)
+			return fmt.Errorf("apply wireguard peer PSK: %w", err)
+		}
+		s.recordPeerPSK(peerWGPub, psk, basePeers, effectivePeers)
+		return nil
 	}
 
+	s.recordPeerPSK(peerWGPub, psk, basePeers, effectivePeers)
+	s.pskDirty = true
+	if s.debounceTimer == nil {
+		s.debounceGen++
+		gen := s.debounceGen
+		done := make(chan struct{})
+		s.debounceDone = done
+		s.debounceTimer = time.AfterFunc(s.pskApplyDebounce, func() {
+			defer close(done)
+			s.flushDebouncedPSK(gen)
+		})
+	}
+	return nil
+}
+
+func (s *Syncer) recordPeerPSK(peerWGPub, psk [32]byte, basePeers, effectivePeers []wireguard.PeerConfig) {
 	s.mu.Lock()
 	if psk == ([32]byte{}) {
 		s.peerPSKs[peerWGPub] = [32]byte{}
@@ -421,15 +623,39 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	s.basePeers = wireguard.ClonePeerConfigs(basePeers)
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
-	return nil
 }
 
-// ReapplyPeers re-evaluates EndpointOverride for the currently active peer set
-// and applies the resulting endpoints to the backend. It fails closed with
-// keytable.ErrLeaseExpired when the active KeyTable lease has expired.
-func (s *Syncer) ReapplyPeers() error {
+// cancelDebounceLocked invalidates any pending PSK debounce timer while
+// s.applyMu is held. If the timer had already fired and its callback is in
+// flight, the returned channel closes once that callback finishes; callers
+// must wait on it only after releasing s.applyMu.
+func (s *Syncer) cancelDebounceLocked() chan struct{} {
+	s.debounceGen++
+	s.pskDirty = false
+	if s.debounceTimer == nil {
+		return nil
+	}
+	stopped := s.debounceTimer.Stop()
+	done := s.debounceDone
+	s.debounceTimer = nil
+	s.debounceDone = nil
+	if stopped {
+		close(done)
+		return nil
+	}
+	return done
+}
+
+func (s *Syncer) flushDebouncedPSK(gen uint64) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+
+	if s.closed || !s.pskDirty || s.debounceGen != gen {
+		return
+	}
+	s.debounceTimer = nil
+	s.debounceDone = nil
+	s.pskDirty = false
 
 	s.mu.RLock()
 	leaseExpired := s.leaseExpired
@@ -438,21 +664,157 @@ func (s *Syncer) ReapplyPeers() error {
 	s.mu.RUnlock()
 
 	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
-		return keytable.ErrLeaseExpired
-	}
-	if len(basePeers) == 0 {
-		return nil
+		return
 	}
 
 	effectivePeers := s.applyEndpointOverrides(basePeers)
 	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
+		return
+	}
+
+	s.mu.Lock()
+	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+	s.mu.Unlock()
+}
+
+func (s *Syncer) stopAndFlushDebounce(markClosed bool) error {
+	s.applyMu.Lock()
+	wasDirty := s.pskDirty
+	cancelDone := s.cancelDebounceLocked()
+	if markClosed {
+		s.closed = true
+	}
+
+	var flushErr error
+	if wasDirty {
+		s.mu.RLock()
+		leaseExpired := s.leaseExpired
+		expiresAt := s.expiresAt
+		basePeers := wireguard.ClonePeerConfigs(s.basePeers)
+		s.mu.RUnlock()
+		if !leaseExpired && (expiresAt.IsZero() || s.now().Unix() <= expiresAt.Unix()) && len(basePeers) > 0 {
+			effectivePeers := s.applyEndpointOverrides(basePeers)
+			if err := s.backend.ApplyPeers(effectivePeers); err != nil {
+				s.setLastError(err)
+				flushErr = fmt.Errorf("flush debounced wireguard peer PSK: %w", err)
+			} else {
+				s.mu.Lock()
+				s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+				s.mu.Unlock()
+			}
+		}
+	}
+	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
+	return flushErr
+}
+
+// Close stops any pending PSK debounce timer, flushes any queued PSK updates if
+// the lease is still valid, and waits for any in-flight debounce callback to
+// finish. Calling Close multiple times is safe.
+func (s *Syncer) Close() error {
+	return s.stopAndFlushDebounce(true)
+}
+
+// MarkPeerActive marks peerWGPub as active for LazyKeepalive reconciliation.
+// When LazyKeepalive is enabled and peerWGPub is already reconciled with
+// KeepaliveSeconds == 0 under a valid lease, PersistentKeepalive is enabled
+// and applied to the backend.
+func (s *Syncer) MarkPeerActive(peerWGPub [32]byte) {
+	s.applyMu.Lock()
+
+	s.mu.Lock()
+	alreadyActive := s.activePeers[peerWGPub]
+	s.activePeers[peerWGPub] = true
+	leaseExpired := s.leaseExpired
+	expiresAt := s.expiresAt
+	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
+	s.mu.Unlock()
+
+	if !s.lazyKeepalive || alreadyActive || leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+		s.applyMu.Unlock()
+		return
+	}
+
+	changed := false
+	for i := range basePeers {
+		if basePeers[i].PublicKey == peerWGPub && basePeers[i].KeepaliveSeconds == 0 {
+			basePeers[i].KeepaliveSeconds = wireguard.DefaultPersistentKeepaliveSeconds
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		s.applyMu.Unlock()
+		return
+	}
+
+	effectivePeers := s.applyEndpointOverrides(basePeers)
+	cancelDone := s.cancelDebounceLocked()
+	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
+		return
+	}
+
+	s.mu.Lock()
+	s.basePeers = wireguard.ClonePeerConfigs(basePeers)
+	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+	s.mu.Unlock()
+	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
+}
+
+// ReapplyPeers re-evaluates EndpointOverride for the currently active peer set
+// and applies the resulting endpoints to the backend. It fails closed with
+// keytable.ErrLeaseExpired when the active KeyTable lease has expired.
+func (s *Syncer) ReapplyPeers() error {
+	s.applyMu.Lock()
+
+	s.mu.RLock()
+	leaseExpired := s.leaseExpired
+	expiresAt := s.expiresAt
+	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
+	s.mu.RUnlock()
+
+	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+		s.applyMu.Unlock()
+		return keytable.ErrLeaseExpired
+	}
+	if len(basePeers) == 0 {
+		s.applyMu.Unlock()
+		return nil
+	}
+
+	effectivePeers := s.applyEndpointOverrides(basePeers)
+	cancelDone := s.cancelDebounceLocked()
+	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
 		return fmt.Errorf("reapply wireguard peers: %w", err)
 	}
 
 	s.mu.Lock()
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
+	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
 	return nil
 }
 
@@ -493,11 +855,18 @@ func (s *Syncer) CheckLease() (bool, error) {
 		return false, nil
 	}
 
+	// Fail-closed invariant: cancel any pending PSK debounce timer and purge
+	// immediately with zero delay.
+	cancelDone := s.cancelDebounceLocked()
+
 	shouldPurge := !alreadyExpired || hasPeers || hasPSKs
 	if shouldPurge {
 		if err := s.backend.PurgeAllPeers(); err != nil {
 			s.setLastError(err)
 			s.applyMu.Unlock()
+			if cancelDone != nil {
+				<-cancelDone
+			}
 			return true, fmt.Errorf("purge expired peers: %w", err)
 		}
 	}
@@ -507,6 +876,7 @@ func (s *Syncer) CheckLease() (bool, error) {
 		s.peerPSKs[pub] = [32]byte{}
 		delete(s.peerPSKs, pub)
 	}
+	clear(s.activePeers)
 	s.basePeers = nil
 	s.peers = nil
 	s.leaseExpired = true
@@ -514,6 +884,10 @@ func (s *Syncer) CheckLease() (bool, error) {
 	s.mu.Unlock()
 
 	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
 
 	if shouldPurge && s.onLeaseExpired != nil {
 		s.onLeaseExpired()
@@ -555,8 +929,11 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	return err
 }
 
-// Run streams KeyTable updates via WatchKeyTable with reconnect backoff and
-// runs the background lease-expiry watchdog until ctx is canceled.
+// Run streams KeyTable updates (via WatchKeyTableUpdates when UseDeltaSync is
+// true, or WatchKeyTable otherwise) with full-jitter truncated exponential
+// reconnect backoff and runs the background lease-expiry watchdog until ctx is
+// canceled. Any pending PSK debounce timer is cleanly stopped and flushed
+// before Run returns.
 func (s *Syncer) Run(ctx context.Context) error {
 	if s.client == nil {
 		return errors.New("syncer: coordination client is required")
@@ -569,26 +946,43 @@ func (s *Syncer) Run(ctx context.Context) error {
 		s.runWatchdog(ctx)
 	}()
 
-	backoff := initialReconnectBackoff
+	attempt := 0
+	forceFullSync := false
 	for ctx.Err() == nil {
-		progressed, err := s.watchOnce(ctx)
+		var (
+			progressed bool
+			needFull   bool
+			err        error
+		)
+		if s.useDeltaSync {
+			progressed, needFull, err = s.watchOnceUpdates(ctx, forceFullSync)
+		} else {
+			progressed, err = s.watchOnce(ctx)
+		}
 		if ctx.Err() != nil {
 			break
 		}
 		if progressed {
-			backoff = initialReconnectBackoff
+			attempt = 0
+			forceFullSync = false
+		}
+		if needFull {
+			forceFullSync = true
 		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			s.setLastError(err)
 		}
 
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
+		delay := FullJitterBackoff(s.backoffBase, s.backoffMax, attempt)
+		attempt++
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
 		}
-		backoff = min(backoff*2, maxReconnectBackoff)
 	}
 
 	s.setConnected(false)
@@ -599,7 +993,54 @@ func (s *Syncer) Run(ctx context.Context) error {
 	if regDone != nil {
 		<-regDone
 	}
+	// Cleanly stop/flush any pending PSK debounce timer so no timers leak on exit.
+	if flushErr := s.stopAndFlushDebounce(false); flushErr != nil {
+		s.setLastError(flushErr)
+	}
 	return ctx.Err()
+}
+
+func (s *Syncer) deltaBaseEpoch() uint64 {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.currentTable == nil {
+		return 0
+	}
+	return s.currentTable.Epoch
+}
+
+func (s *Syncer) watchOnceUpdates(ctx context.Context, forceFullSync bool) (bool, bool, error) {
+	reqEpoch := uint64(0)
+	if !forceFullSync {
+		reqEpoch = s.deltaBaseEpoch()
+	}
+	stream, err := s.client.WatchKeyTableUpdates(ctx, &rcnpb.SyncRequest{
+		LastSeenEpoch: reqEpoch,
+	})
+	if err != nil {
+		s.setConnected(false)
+		return false, false, fmt.Errorf("watch key table updates: %w", err)
+	}
+	s.setConnected(true)
+	defer s.setConnected(false)
+
+	progressed := false
+	for {
+		upd, err := stream.Recv()
+		if err != nil {
+			return progressed, false, err
+		}
+		if err := s.applyUpdate(ctx, upd); err != nil {
+			if errors.Is(err, keytable.ErrNilKeyTable) || errors.Is(err, keytable.ErrDeltaBaseEpochMismatch) {
+				// Reconnect with LastSeenEpoch=0 to request a full snapshot resync.
+				return progressed, true, err
+			}
+			// Keep listening on the open stream so a subsequent valid update
+			// (for example after RefreshLease) can still be received.
+			continue
+		}
+		progressed = true
+	}
 }
 
 func (s *Syncer) watchOnce(ctx context.Context) (bool, error) {
@@ -657,14 +1098,16 @@ func (s *Syncer) Status() SyncStatus {
 	}
 
 	return SyncStatus{
-		Epoch:        s.lastSeenEpoch,
-		PeerCount:    len(s.peers),
-		PSKPeerCount: pskCount,
-		ExpiresAt:    s.expiresAt,
-		LeaseExpired: s.leaseExpired,
-		Connected:    s.connected,
-		LastError:    s.lastErr,
-		Peers:        wireguard.ClonePeerConfigs(s.peers),
+		Epoch:             s.lastSeenEpoch,
+		PeerCount:         len(s.peers),
+		PSKPeerCount:      pskCount,
+		ExpiresAt:         s.expiresAt,
+		LeaseExpired:      s.leaseExpired,
+		Connected:         s.connected,
+		LastError:         s.lastErr,
+		Peers:             wireguard.ClonePeerConfigs(s.peers),
+		DeltasApplied:     s.deltasApplied,
+		FullTablesApplied: s.fullTablesApplied,
 	}
 }
 

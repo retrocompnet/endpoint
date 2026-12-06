@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,6 +106,13 @@ func (f testPeerFixture) record() *rcnpb.PeerRecord {
 	if f.host != "" {
 		rec.UnderlayEndpoints = []*rcnpb.UnderlayEndpoint{{Host: f.host, Port: f.port}}
 	}
+	return rec
+}
+
+func (f testPeerFixture) compactRecord() *rcnpb.PeerRecord {
+	rec := f.record()
+	rec.MlkemPublicKey = nil
+	rec.MlkemKeyRegistered = true
 	return rec
 }
 
@@ -875,4 +883,425 @@ func FuzzParsePQMessage(f *testing.F) {
 			t.Fatalf("EncodeMessage(ParseMessage(data)) did not round-trip identically")
 		}
 	})
+}
+
+func TestDaemon_OnDemandMLKEMFetchAndCommitmentVerification(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	peerA := makePeerFixture(t, 1, 10, 1, "198.51.100.1", 51820)
+	peerB := makePeerFixture(t, 2, 20, 2, "198.51.100.2", 51820)
+	peerTampered := makePeerFixture(t, 3, 30, 3, "198.51.100.3", 51820)
+	wrongKP, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(wrong) error: %v", err)
+	}
+
+	var fetchCallsA atomic.Int64
+	var fetchCallsB atomic.Int64
+
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub: peerA.wgPub,
+		SelfMLKEM: peerA.kp,
+		Now:       clk.Now,
+		FetchMLKEMKey: func(_ context.Context, nodeID uint64, wgPub [32]byte) ([]byte, error) {
+			fetchCallsA.Add(1)
+			switch nodeID {
+			case peerB.nodeID:
+				if wgPub != peerB.wgPub {
+					return nil, errors.New("unexpected wgPub")
+				}
+				return peerB.kp.EncapsulationKeyBytes(), nil
+			case peerTampered.nodeID:
+				// Return mismatched key that does not match peerTampered's commitment!
+				return wrongKP.EncapsulationKeyBytes(), nil
+			default:
+				return nil, errors.New("unknown node")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub: peerB.wgPub,
+		SelfMLKEM: peerB.kp,
+		Now:       clk.Now,
+		FetchMLKEMKey: func(_ context.Context, nodeID uint64, _ [32]byte) ([]byte, error) {
+			fetchCallsB.Add(1)
+			switch nodeID {
+			case peerA.nodeID:
+				return peerA.kp.EncapsulationKeyBytes(), nil
+			case peerTampered.nodeID:
+				return wrongKP.EncapsulationKeyBytes(), nil
+			default:
+				return nil, errors.New("unknown node")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	compactKT := buildKeyTable(1, peerA.compactRecord(), peerB.compactRecord(), peerTampered.compactRecord())
+	if err := dA.UpdateKeyTable(compactKT); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(compact) error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(compactKT); err != nil {
+		t.Fatalf("dB.UpdateKeyTable(compact) error: %v", err)
+	}
+
+	// UpdateKeyTable on a compact KeyTable must NOT eagerly fetch any ML-KEM keys.
+	if got := fetchCallsA.Load(); got != 0 {
+		t.Fatalf("fetchCallsA after UpdateKeyTable = %d, want 0", got)
+	}
+	if got := fetchCallsB.Load(); got != 0 {
+		t.Fatalf("fetchCallsB after UpdateKeyTable = %d, want 0", got)
+	}
+
+	// First handshake fetches peer B's key on A and peer A's key on B.
+	initPkt, _, err := dA.InitiatePeer(peerB.wgPub)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(B) error: %v", err)
+	}
+	if got := fetchCallsA.Load(); got != 1 {
+		t.Fatalf("fetchCallsA after first InitiatePeer = %d, want 1", got)
+	}
+	respPkt, err := dB.HandlePacket(initPkt, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(init) error: %v", err)
+	}
+	if got := fetchCallsB.Load(); got != 1 {
+		t.Fatalf("fetchCallsB after first HandlePacket = %d, want 1", got)
+	}
+	if _, err := dA.HandlePacket(respPkt, nil); err != nil {
+		t.Fatalf("dA.HandlePacket(resp) error: %v", err)
+	}
+	pskA, okA := dA.PSK(peerB.wgPub)
+	pskB, okB := dB.PSK(peerA.wgPub)
+	if !okA || !okB || pskA != pskB {
+		t.Fatalf("compact-mode derived PSKs mismatch: okA=%v okB=%v pskA=%x pskB=%x", okA, okB, pskA, pskB)
+	}
+
+	// Second handshake reuses cached verified keys without calling FetchMLKEMKey again.
+	initPkt2, _, err := dA.InitiatePeer(peerB.wgPub)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(B, cached) error: %v", err)
+	}
+	if _, err := dB.HandlePacket(initPkt2, nil); err != nil {
+		t.Fatalf("dB.HandlePacket(init2, cached) error: %v", err)
+	}
+	if got := fetchCallsA.Load(); got != 1 {
+		t.Errorf("fetchCallsA after cached InitiatePeer = %d, want 1", got)
+	}
+	if got := fetchCallsB.Load(); got != 1 {
+		t.Errorf("fetchCallsB after cached HandlePacket = %d, want 1", got)
+	}
+
+	// Tampered fetched key (commitment mismatch) MUST be rejected and never cached.
+	if _, _, err := dA.InitiatePeer(peerTampered.wgPub); !errors.Is(err, pqpsk.ErrCommitmentMismatch) {
+		t.Errorf("dA.InitiatePeer(tampered) error = %v, want %v", err, pqpsk.ErrCommitmentMismatch)
+	}
+	// Calling again must re-fetch (not cached) and fail again.
+	beforeTampered := fetchCallsA.Load()
+	if _, _, err := dA.InitiatePeer(peerTampered.wgPub); !errors.Is(err, pqpsk.ErrCommitmentMismatch) {
+		t.Errorf("dA.InitiatePeer(tampered, 2nd) error = %v, want %v", err, pqpsk.ErrCommitmentMismatch)
+	}
+	if fetchCallsA.Load() != beforeTampered+1 {
+		t.Error("tampered key fetch was unexpectedly cached")
+	}
+
+	// Inbound MsgTypeInit from a peer whose fetched key fails commitment verification
+	// must also be rejected fail-closed.
+	tamperedInit, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+		Version:     pqdaemon.ProtocolVersion,
+		Type:        pqdaemon.MsgTypeInit,
+		Epoch:       1,
+		SessionID:   777,
+		SenderWGPub: peerTampered.wgPub,
+	})
+	if err != nil {
+		t.Fatalf("EncodeMessage(tamperedInit) error: %v", err)
+	}
+	if reply, err := dB.HandlePacket(tamperedInit, nil); !errors.Is(err, pqpsk.ErrCommitmentMismatch) || reply != nil {
+		t.Errorf("dB.HandlePacket(tamperedInit) = (%v, %v), want (nil, %v)", reply, err, pqpsk.ErrCommitmentMismatch)
+	}
+
+	// Revoking peer B immediately purges its cached ML-KEM key; re-enrolling
+	// peer B must trigger a fresh fetch.
+	if err := dA.UpdateKeyTable(buildKeyTable(2, peerA.compactRecord())); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(revoke B) error: %v", err)
+	}
+	if err := dA.UpdateKeyTable(buildKeyTable(3, peerA.compactRecord(), peerB.compactRecord())); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(re-enroll B) error: %v", err)
+	}
+	beforeReFetch := fetchCallsA.Load()
+	if _, _, err := dA.InitiatePeer(peerB.wgPub); err != nil {
+		t.Fatalf("dA.InitiatePeer(B after re-enroll) error: %v", err)
+	}
+	if got := fetchCallsA.Load(); got != beforeReFetch+1 {
+		t.Errorf("fetchCallsA after revocation + re-enroll = %d, want %d (cache must be purged on revocation)", got, beforeReFetch+1)
+	}
+}
+
+func TestDaemon_LazyRotationAndOnDemandInboundInit(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	// Ensure peerA.wgPub < peerB.wgPub < peerC.wgPub so A is the initiator.
+	peerA := makePeerFixture(t, 1, 1, 1, "198.51.100.1", 51820)
+	peerB := makePeerFixture(t, 2, 2, 2, "198.51.100.2", 51820)
+	peerC := makePeerFixture(t, 3, 3, 3, "198.51.100.3", 51820)
+
+	var (
+		sentMu    sync.Mutex
+		sentPeers [][32]byte
+	)
+	var fetchCallsA atomic.Int64
+
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:     peerA.wgPub,
+		SelfMLKEM:     peerA.kp,
+		LazyRotation:  true,
+		ActivePeerTTL: 5 * time.Minute,
+		Now:           clk.Now,
+		SendPacket: func(peerWGPub [32]byte, _ string, _ []byte) error {
+			sentMu.Lock()
+			sentPeers = append(sentPeers, peerWGPub)
+			sentMu.Unlock()
+			return nil
+		},
+		FetchMLKEMKey: func(_ context.Context, nodeID uint64, _ [32]byte) ([]byte, error) {
+			fetchCallsA.Add(1)
+			switch nodeID {
+			case peerB.nodeID:
+				return peerB.kp.EncapsulationKeyBytes(), nil
+			case peerC.nodeID:
+				return peerC.kp.EncapsulationKeyBytes(), nil
+			default:
+				return nil, errors.New("unknown node")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+
+	dC, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub: peerC.wgPub,
+		SelfMLKEM: peerC.kp,
+		Now:       clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("New(C) error: %v", err)
+	}
+
+	if err := dA.UpdateKeyTable(buildKeyTable(1, peerA.compactRecord(), peerB.compactRecord(), peerC.compactRecord())); err != nil {
+		t.Fatalf("dA.UpdateKeyTable() error: %v", err)
+	}
+	if err := dC.UpdateKeyTable(buildKeyTable(1, peerA.record(), peerC.record())); err != nil {
+		t.Fatalf("dC.UpdateKeyTable() error: %v", err)
+	}
+
+	// While all peers are idle under LazyRotation, RotateOnce sends 0 handshakes.
+	if sent := dA.RotateOnce(nil); sent != 0 {
+		t.Fatalf("RotateOnce(all idle) = %d, want 0", sent)
+	}
+
+	// Marking peer B active makes RotateOnce initiate ONLY to peer B.
+	dA.MarkPeerActive(peerB.wgPub)
+	if sent := dA.RotateOnce(nil); sent != 1 {
+		t.Fatalf("RotateOnce(B active) = %d, want 1", sent)
+	}
+	sentMu.Lock()
+	gotSent := append([][32]byte(nil), sentPeers...)
+	sentMu.Unlock()
+	if len(gotSent) != 1 || gotSent[0] != peerB.wgPub {
+		t.Fatalf("sent peers = %x, want only peer B", gotSent)
+	}
+
+	// Advancing clock past ActivePeerTTL returns peer B to idle -> 0 rotations.
+	clk.Advance(5*time.Minute + time.Second)
+	if sent := dA.RotateOnce(nil); sent != 0 {
+		t.Fatalf("RotateOnce(after ActivePeerTTL expired) = %d, want 0", sent)
+	}
+
+	// Meanwhile, an inbound MsgTypeInit from IDLE authorized peer C MUST still
+	// be answered immediately on demand, fetching C's ML-KEM key via FetchMLKEMKey.
+	initFromC, _, err := dC.InitiatePeer(peerA.wgPub)
+	if err != nil {
+		t.Fatalf("dC.InitiatePeer(A) error: %v", err)
+	}
+	respFromA, err := dA.HandlePacket(initFromC, nil)
+	if err != nil {
+		t.Fatalf("dA.HandlePacket(inbound init from idle C) error: %v", err)
+	}
+	if _, err := dC.HandlePacket(respFromA, nil); err != nil {
+		t.Fatalf("dC.HandlePacket(resp from A) error: %v", err)
+	}
+	pskA, okA := dA.PSK(peerC.wgPub)
+	pskC, okC := dC.PSK(peerA.wgPub)
+	if !okA || !okC || pskA != pskC {
+		t.Fatalf("on-demand inbound handshake PSK mismatch: okA=%v okB=%v", okA, okC)
+	}
+}
+
+func TestDaemon_StaggeredRotationDistribution(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	t0 := clk.Now()
+	const (
+		numRemotePeers = 120
+		rotateInterval = 2 * time.Minute
+		jitterFrac     = 0.15
+	)
+
+	// Self has lowest WGPub (all 0x00 except last byte = 1) so self initiates to all remote peers.
+	selfKP, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(self) error: %v", err)
+	}
+	var selfWG [32]byte
+	selfWG[31] = 1
+	selfCommit := selfKP.CommitmentSHA256()
+
+	records := make([]*rcnpb.PeerRecord, 0, numRemotePeers+1)
+	records = append(records, &rcnpb.PeerRecord{
+		NodeId:            1,
+		WgPublicKey:       append([]byte(nil), selfWG[:]...),
+		MgmtIp:            &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)},
+		MlkemPublicKey:    selfKP.EncapsulationKeyBytes(),
+		MlkemPubkeySha256: append([]byte(nil), selfCommit[:]...),
+	})
+
+	remoteKeys := make([][32]byte, 0, numRemotePeers)
+	for i := range numRemotePeers {
+		kp, genErr := pqpsk.GenerateKeyPair()
+		if genErr != nil {
+			t.Fatalf("GenerateKeyPair(%d) error: %v", i, genErr)
+		}
+		var wg [32]byte
+		wg[0] = 0x80
+		wg[1] = byte(i + 1)
+		wg[31] = byte(i + 2)
+		commit := kp.CommitmentSHA256()
+		remoteKeys = append(remoteKeys, wg)
+		records = append(records, &rcnpb.PeerRecord{
+			NodeId:            uint64(i + 2),
+			WgPublicKey:       append([]byte(nil), wg[:]...),
+			MgmtIp:            &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 1, byte(i+1))},
+			MlkemPublicKey:    kp.EncapsulationKeyBytes(),
+			MlkemPubkeySha256: append([]byte(nil), commit[:]...),
+		})
+	}
+
+	var sentCount atomic.Int64
+	d, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:              selfWG,
+		SelfMLKEM:              selfKP,
+		RotateInterval:         rotateInterval,
+		StaggeredRotation:      true,
+		RotationJitterFraction: jitterFrac,
+		Now:                    clk.Now,
+		SendPacket: func(_ [32]byte, _ string, _ []byte) error {
+			sentCount.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+
+	if err := d.UpdateKeyTable(buildKeyTable(1, records...)); err != nil {
+		t.Fatalf("UpdateKeyTable() error: %v", err)
+	}
+
+	// Verify initial nextRotateAt timestamps are spread across [t0, t0 + rotateInterval].
+	const numBuckets = 10
+	var buckets [numBuckets]int
+	for _, pub := range remoteKeys {
+		due, ok := d.NextRotateAt(pub)
+		if !ok {
+			t.Fatalf("NextRotateAt(%x) = false, want true", pub[:4])
+		}
+		offset := due.Sub(t0)
+		if offset < 0 || offset > rotateInterval {
+			t.Fatalf("initial NextRotateAt offset = %v, want in [0, %v]", offset, rotateInterval)
+		}
+		b := int(offset * numBuckets / rotateInterval)
+		if b >= numBuckets {
+			b = numBuckets - 1
+		}
+		buckets[b]++
+	}
+	nonEmptyBuckets := 0
+	for _, cnt := range buckets {
+		if cnt > 0 {
+			nonEmptyBuckets++
+		}
+	}
+	if nonEmptyBuckets < 7 {
+		t.Errorf("staggered initial rotation buckets = %v (only %d/10 non-empty), want uniform spread", buckets, nonEmptyBuckets)
+	}
+
+	// Advance clock across one full rotateInterval in 10 steps and verify no
+	// single step bursts the entire peer set, while every peer rotates and gets
+	// rescheduled with +/-15% jitter.
+	stepDur := rotateInterval / numBuckets
+	totalRotated := 0
+	maxSingleStep := 0
+	minResched := time.Duration(float64(rotateInterval) * (1.0 - jitterFrac))
+	maxResched := time.Duration(float64(rotateInterval) * (1.0 + jitterFrac))
+
+	for step := 1; step <= numBuckets; step++ {
+		clk.Advance(stepDur)
+		now := clk.Now()
+		n := d.RotateDue(nil)
+		totalRotated += n
+		if n > maxSingleStep {
+			maxSingleStep = n
+		}
+		// Any peer whose nextRotateAt was rescheduled at this tick must fall
+		// within [now + 0.85*interval, now + 1.15*interval].
+		for _, pub := range remoteKeys {
+			due, _ := d.NextRotateAt(pub)
+			if due.After(t0.Add(rotateInterval)) {
+				delta := due.Sub(now)
+				if delta > maxResched {
+					t.Fatalf("step %d: rescheduled delta = %v, exceeds max %v", step, delta, maxResched)
+				}
+			}
+		}
+	}
+
+	if totalRotated < numRemotePeers {
+		t.Errorf("total rotated over full interval = %d, want >= %d", totalRotated, numRemotePeers)
+	}
+	if maxSingleStep >= numRemotePeers/2 {
+		t.Errorf("maxSingleStep = %d out of %d peers, indicates thundering burst", maxSingleStep, numRemotePeers)
+	}
+
+	// Verify rescheduled timestamps on a clean tick fall within +/-15% jitter bounds.
+	clk.Advance(maxResched + time.Second)
+	now := clk.Now()
+	if n := d.RotateDue(nil); n != numRemotePeers {
+		t.Fatalf("RotateDue(after full window) = %d, want %d", n, numRemotePeers)
+	}
+	for _, pub := range remoteKeys {
+		due, ok := d.NextRotateAt(pub)
+		if !ok {
+			t.Fatalf("NextRotateAt missing after RotateDue")
+		}
+		delta := due.Sub(now)
+		if delta < minResched || delta > maxResched {
+			t.Fatalf("rescheduled delta = %v, want in [%v, %v]", delta, minResched, maxResched)
+		}
+	}
+
+	// RotateOnce must remain deterministic and immediately initiate all remote peers.
+	if n := d.RotateOnce(nil); n != numRemotePeers {
+		t.Errorf("RotateOnce() = %d, want %d", n, numRemotePeers)
+	}
 }

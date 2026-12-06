@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
@@ -41,6 +42,10 @@ const (
 	// DefaultSTUNInterval is the default interval between periodic STUN underlay
 	// discovery probes.
 	DefaultSTUNInterval = 5 * time.Minute
+
+	// DefaultSTUNJitterFraction is the default +/- fractional jitter applied to
+	// periodic STUN probes when Interval >= 1s to avoid fleet-wide STUN spikes.
+	DefaultSTUNJitterFraction = 0.20
 
 	// DefaultSTUNTimeout is the default timeout applied to each STUN probe and
 	// coordination UpdateUnderlay RPC.
@@ -107,6 +112,7 @@ type STUNConfig struct {
 	Timeout        time.Duration
 	AdvertisedPort uint16
 	DiscoverFn     func(ctx context.Context, addr string) (netip.AddrPort, error)
+	JitterFraction float64
 }
 
 // STUNRefresher periodically probes an RFC 5389 STUN server to discover this
@@ -120,6 +126,7 @@ type STUNRefresher struct {
 	timeout        time.Duration
 	advertisedPort uint16
 	discoverFn     func(ctx context.Context, addr string) (netip.AddrPort, error)
+	jitterFraction float64
 
 	refreshMu sync.Mutex
 
@@ -144,6 +151,9 @@ func NewSTUNRefresher(cfg STUNConfig) (*STUNRefresher, error) {
 	if cfg.Timeout < 0 {
 		return nil, fmt.Errorf("traversal: STUN timeout must be non-negative, got %v", cfg.Timeout)
 	}
+	if cfg.JitterFraction < 0 || cfg.JitterFraction >= 1 {
+		return nil, fmt.Errorf("traversal: STUN jitter fraction must be in [0, 1), got %v", cfg.JitterFraction)
+	}
 
 	interval := cfg.Interval
 	if interval == 0 {
@@ -157,6 +167,10 @@ func NewSTUNRefresher(cfg STUNConfig) (*STUNRefresher, error) {
 	if discoverFn == nil {
 		discoverFn = stun.DiscoverUnderlay
 	}
+	jitterFraction := cfg.JitterFraction
+	if jitterFraction == 0 && interval >= time.Second {
+		jitterFraction = DefaultSTUNJitterFraction
+	}
 
 	return &STUNRefresher{
 		stunAddr:       cfg.STUNAddr,
@@ -165,6 +179,7 @@ func NewSTUNRefresher(cfg STUNConfig) (*STUNRefresher, error) {
 		timeout:        timeout,
 		advertisedPort: cfg.AdvertisedPort,
 		discoverFn:     discoverFn,
+		jitterFraction: jitterFraction,
 	}, nil
 }
 
@@ -239,29 +254,40 @@ func (r *STUNRefresher) RefreshOnce(ctx context.Context) (netip.AddrPort, bool, 
 	return published, true, nil
 }
 
-// Run performs an immediate STUN discovery probe and then repeats probes every
-// Interval until ctx is canceled.
+// Run performs an immediate STUN discovery probe and then repeats probes at
+// Interval (jittered by +/-JitterFraction) until ctx is canceled.
 func (r *STUNRefresher) Run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	// RefreshOnce records probe/RPC errors in Status().LastError; continue
-	// retrying on the periodic ticker until ctx is canceled.
+	// retrying on the periodic timer until ctx is canceled.
 	_, _, _ = r.RefreshOnce(ctx)
 
-	ticker := time.NewTicker(r.interval)
-	defer ticker.Stop()
-
 	for {
+		timer := time.NewTimer(jitteredInterval(r.interval, r.jitterFraction))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 			// RefreshOnce records probe/RPC errors in Status().LastError.
 			_, _, _ = r.RefreshOnce(ctx)
 		}
 	}
+}
+
+func jitteredInterval(base time.Duration, frac float64) time.Duration {
+	if base <= 0 || frac <= 0 {
+		return base
+	}
+	factor := (1.0 - frac) + 2.0*frac*rand.Float64()
+	d := time.Duration(float64(base) * factor)
+	if d <= 0 {
+		return time.Nanosecond
+	}
+	return d
 }
 
 // Status returns a thread-safe snapshot of STUN discovery counters and state.

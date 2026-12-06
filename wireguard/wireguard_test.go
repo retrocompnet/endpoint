@@ -407,17 +407,19 @@ func TestRenderWGConfig(t *testing.T) {
 
 	peers := []PeerConfig{
 		{
-			NodeID:      20,
-			PublicKey:   keyC,
-			AllowedIPs:  []uint32{keytable.IPv4(10, 253, 0, 20)},
-			RelayRegion: "eu-central",
+			NodeID:           20,
+			PublicKey:        keyC,
+			AllowedIPs:       []uint32{keytable.IPv4(10, 253, 0, 20)},
+			RelayRegion:      "eu-central",
+			KeepaliveSeconds: 0,
 		},
 		{
-			NodeID:      10,
-			PublicKey:   keyB,
-			AllowedIPs:  []uint32{keytable.IPv4(10, 253, 0, 10), keytable.IPv4(10, 128, 0, 1)},
-			Endpoints:   []string{"198.51.100.10:51820", "198.51.100.11:51820"},
-			RelayRegion: "us-east",
+			NodeID:           10,
+			PublicKey:        keyB,
+			AllowedIPs:       []uint32{keytable.IPv4(10, 253, 0, 10), keytable.IPv4(10, 128, 0, 1)},
+			Endpoints:        []string{"198.51.100.10:51820", "198.51.100.11:51820"},
+			RelayRegion:      "us-east",
+			KeepaliveSeconds: DefaultPersistentKeepaliveSeconds,
 		},
 	}
 
@@ -436,7 +438,6 @@ func TestRenderWGConfig(t *testing.T) {
 		"[Peer]",
 		"PublicKey = " + keyCB64,
 		"AllowedIPs = 10.253.0.20/32",
-		"PersistentKeepalive = 25",
 		"",
 	}, "\n")
 
@@ -772,15 +773,17 @@ func TestRenderWGConfig_PresharedKey(t *testing.T) {
 	const privB64 = "cHJpdmF0ZS1rZXktdGVzdC1wbGFjZWhvbGRlcg=="
 
 	peerWithPSK := PeerConfig{
-		NodeID:       10,
-		PublicKey:    keyB,
-		PresharedKey: psk,
-		AllowedIPs:   []uint32{keytable.IPv4(10, 253, 0, 10)},
+		NodeID:           10,
+		PublicKey:        keyB,
+		PresharedKey:     psk,
+		AllowedIPs:       []uint32{keytable.IPv4(10, 253, 0, 10)},
+		KeepaliveSeconds: DefaultPersistentKeepaliveSeconds,
 	}
 	peerWithoutPSK := PeerConfig{
-		NodeID:     20,
-		PublicKey:  keyC,
-		AllowedIPs: []uint32{keytable.IPv4(10, 253, 0, 20)},
+		NodeID:           20,
+		PublicKey:        keyC,
+		AllowedIPs:       []uint32{keytable.IPv4(10, 253, 0, 20)},
+		KeepaliveSeconds: DefaultPersistentKeepaliveSeconds,
 	}
 	if !peerWithPSK.HasPresharedKey() {
 		t.Error("peerWithPSK.HasPresharedKey() = false, want true")
@@ -865,5 +868,107 @@ func TestEnsureMLKEMKeyPair_Persistence(t *testing.T) {
 	}
 	if _, err := EnsureMLKEMKeyPair(badDB); !errors.Is(err, pqpsk.ErrInvalidSeedLength) {
 		t.Errorf("EnsureMLKEMKeyPair(short seed) error = %v, want %v", err, pqpsk.ErrInvalidSeedLength)
+	}
+}
+
+func TestReconcileWithOptions_LazyAndEagerKeepalive(t *testing.T) {
+	t.Parallel()
+
+	keySelf := testPubKey(1)
+	keyActive := testPubKey(2)
+	keyIdle := testPubKey(3)
+	const privB64 = "cHJpdmF0ZS1rZXktdGVzdC1wbGFjZWhvbGRlcg=="
+
+	kt := &rcnpb.KeyTable{
+		Epoch:         1,
+		IssuedAtUnix:  1000,
+		ExpiresAtUnix: 2000,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers: []*rcnpb.PeerRecord{
+			makePeer(1, keySelf, keytable.IPv4(10, 253, 0, 1), nil, nil, "us-east"),
+			makePeer(2, keyActive, keytable.IPv4(10, 253, 0, 2), nil, nil, "us-east"),
+			makePeer(3, keyIdle, keytable.IPv4(10, 253, 0, 3), nil, nil, "us-west"),
+		},
+	}
+
+	tests := []struct {
+		name              string
+		opts              ReconcileOptions
+		wantActiveKA      uint16
+		wantIdleKA        uint16
+		wantRenderedKACnt int
+		wantRenderedKAStr string
+	}{
+		{
+			name:              "eager_default_keepalive",
+			opts:              ReconcileOptions{},
+			wantActiveKA:      DefaultPersistentKeepaliveSeconds,
+			wantIdleKA:        DefaultPersistentKeepaliveSeconds,
+			wantRenderedKACnt: 2,
+			wantRenderedKAStr: "PersistentKeepalive = 25\n",
+		},
+		{
+			name:              "eager_custom_keepalive",
+			opts:              ReconcileOptions{KeepaliveSeconds: 15},
+			wantActiveKA:      15,
+			wantIdleKA:        15,
+			wantRenderedKACnt: 2,
+			wantRenderedKAStr: "PersistentKeepalive = 15\n",
+		},
+		{
+			name: "lazy_only_active_peer",
+			opts: ReconcileOptions{
+				LazyKeepalive: true,
+				ActivePeers:   map[[32]byte]bool{keyActive: true, keyIdle: false},
+			},
+			wantActiveKA:      DefaultPersistentKeepaliveSeconds,
+			wantIdleKA:        0,
+			wantRenderedKACnt: 1,
+			wantRenderedKAStr: "PersistentKeepalive = 25\n",
+		},
+		{
+			name:              "lazy_no_active_peers",
+			opts:              ReconcileOptions{LazyKeepalive: true},
+			wantActiveKA:      0,
+			wantIdleKA:        0,
+			wantRenderedKACnt: 0,
+			wantRenderedKAStr: "PersistentKeepalive",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := ReconcileWithOptions(kt, keySelf, tt.opts)
+			if err != nil {
+				t.Fatalf("ReconcileWithOptions(%s) error: %v", tt.name, err)
+			}
+			if len(got) != 2 {
+				t.Fatalf("ReconcileWithOptions(%s) len = %d, want 2", tt.name, len(got))
+			}
+			if got[0].PublicKey != keyActive || got[1].PublicKey != keyIdle {
+				t.Fatalf("ReconcileWithOptions(%s) unexpected peer ordering", tt.name)
+			}
+			if got[0].KeepaliveSeconds != tt.wantActiveKA {
+				t.Errorf("active peer KeepaliveSeconds = %d, want %d", got[0].KeepaliveSeconds, tt.wantActiveKA)
+			}
+			if got[1].KeepaliveSeconds != tt.wantIdleKA {
+				t.Errorf("idle peer KeepaliveSeconds = %d, want %d", got[1].KeepaliveSeconds, tt.wantIdleKA)
+			}
+
+			// ClonePeerConfigs must preserve KeepaliveSeconds.
+			cloned := ClonePeerConfigs(got)
+			if cloned[0].KeepaliveSeconds != tt.wantActiveKA || cloned[1].KeepaliveSeconds != tt.wantIdleKA {
+				t.Errorf("ClonePeerConfigs() did not preserve KeepaliveSeconds: got (%d, %d)",
+					cloned[0].KeepaliveSeconds, cloned[1].KeepaliveSeconds)
+			}
+
+			rendered := RenderWGConfig(privB64, DefaultListenPort, got)
+			if cnt := strings.Count(rendered, tt.wantRenderedKAStr); cnt != tt.wantRenderedKACnt {
+				t.Errorf("RenderWGConfig() occurrences of %q = %d, want %d\nrendered:\n%s",
+					tt.wantRenderedKAStr, cnt, tt.wantRenderedKACnt, rendered)
+			}
+		})
 	}
 }

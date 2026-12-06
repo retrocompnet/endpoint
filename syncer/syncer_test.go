@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
@@ -943,4 +944,437 @@ func TestSyncer_AutoRegisterMLKEMKey(t *testing.T) {
 			t.Errorf("RegisterMLKEMKey call count with mismatched commitment = %d, want 0", got)
 		}
 	})
+}
+
+func TestSyncer_DeltaSyncAndFullFallback(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	env := startTestCoord(t, time.Hour)
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peer2Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer2) error: %v", err)
+	}
+	peer3Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer3) error: %v", err)
+	}
+
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(2, peer2Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+
+	s, err := syncer.New(syncer.Config{
+		Client:           env.client,
+		Verifier:         env.verifier,
+		Backend:          backend,
+		SelfPubKey:       selfPub,
+		Now:              env.clock.Now,
+		WatchdogInterval: 50 * time.Millisecond,
+		UseDeltaSync:     true,
+		BackoffBase:      10 * time.Millisecond,
+		BackoffMax:       50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("s.Close() error: %v", closeErr)
+		}
+	})
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = s.Run(runCtx) // Exits with context.Canceled on runCancel.
+	}()
+
+	// Initial sync receives a full snapshot at epoch 2.
+	if err := s.WaitForEpoch(ctx, 2); err != nil {
+		runCancel()
+		<-runDone
+		t.Fatalf("WaitForEpoch(2) error: %v", err)
+	}
+	st := s.Status()
+	if st.FullTablesApplied != 1 || st.DeltasApplied != 0 {
+		runCancel()
+		<-runDone
+		t.Fatalf("initial Status() = (full=%d delta=%d), want (1, 0)", st.FullTablesApplied, st.DeltasApplied)
+	}
+
+	// Subsequent transitions stream as signed deltas: enroll peer 3 (epoch 3),
+	// allocate client IP (epoch 4), revoke peer 2 (epoch 5).
+	if _, err := env.store.EnrollNode(3, peer3Pub, keytable.IPv4(10, 253, 0, 3), nil, "eu-central"); err != nil {
+		runCancel()
+		<-runDone
+		t.Fatalf("EnrollNode(3) error: %v", err)
+	}
+	if _, err := env.store.AllocateClientIP(3, keytable.IPv4(10, 128, 0, 10)); err != nil {
+		runCancel()
+		<-runDone
+		t.Fatalf("AllocateClientIP(3) error: %v", err)
+	}
+	if _, err := env.store.RevokeNode(2); err != nil {
+		runCancel()
+		<-runDone
+		t.Fatalf("RevokeNode(2) error: %v", err)
+	}
+	if err := s.WaitForEpoch(ctx, 5); err != nil {
+		runCancel()
+		<-runDone
+		t.Fatalf("WaitForEpoch(5) error: %v", err)
+	}
+
+	st = s.Status()
+	if st.Epoch != 5 || st.FullTablesApplied != 1 || st.DeltasApplied != 3 {
+		runCancel()
+		<-runDone
+		t.Fatalf("Status() after deltas = (epoch=%d full=%d delta=%d), want (5, 1, 3)",
+			st.Epoch, st.FullTablesApplied, st.DeltasApplied)
+	}
+	if _, ok := backend.PeerByKey(peer2Pub); ok {
+		t.Error("revoked peer 2 still present in backend after delta revocation")
+	}
+	peer3Cfg, ok := backend.PeerByKey(peer3Pub)
+	if !ok || !slices.Equal(peer3Cfg.AllowedIPs, []uint32{keytable.IPv4(10, 253, 0, 3), keytable.IPv4(10, 128, 0, 10)}) {
+		t.Errorf("peer 3 config after deltas = (%+v, %v), want mgmt+client IPs", peer3Cfg, ok)
+	}
+
+	// Disconnect stream so we can test tampered delta rejection and full fallback.
+	runCancel()
+	<-runDone
+
+	// Advance store by one epoch, fetch its signed delta, tamper with payload and
+	// verify ApplySignedDelta rejects it fail-closed without mutating state.
+	if _, err := env.store.RefreshLease(); err != nil {
+		t.Fatalf("RefreshLease(epoch 6) error: %v", err)
+	}
+	validDelta, ok := env.store.DeltaSince(5)
+	if !ok {
+		t.Fatal("store.DeltaSince(5) = false, want true")
+	}
+	tampered := proto.Clone(validDelta).(*rcnpb.SignedKeyTableDelta)
+	tampered.CanonicalPayload[len(tampered.CanonicalPayload)-1] ^= 0xff
+	if err := s.ApplySignedDelta(tampered); err == nil {
+		t.Fatal("ApplySignedDelta(tampered) = nil, want signature verification error")
+	}
+	if got := s.Status().Epoch; got != 5 {
+		t.Fatalf("Status().Epoch after tampered delta = %d, want unchanged 5", got)
+	}
+
+	// Advance past DefaultDeltaHistorySize so epoch 5 is evicted from coord's
+	// delta ring buffer; reconnecting Run must seamlessly fall back to FullTable.
+	for range store.DefaultDeltaHistorySize + 4 {
+		if _, err := env.store.RefreshLease(); err != nil {
+			t.Fatalf("RefreshLease(lag) error: %v", err)
+		}
+	}
+	wantEpoch := uint64(6 + store.DefaultDeltaHistorySize + 4)
+
+	runCtx2, runCancel2 := context.WithCancel(ctx)
+	runDone2 := make(chan struct{})
+	go func() {
+		defer close(runDone2)
+		_ = s.Run(runCtx2) // Exits with context.Canceled on runCancel2.
+	}()
+	defer func() {
+		runCancel2()
+		<-runDone2
+	}()
+
+	if err := s.WaitForEpoch(ctx, wantEpoch); err != nil {
+		t.Fatalf("WaitForEpoch(%d) after delta lag error: %v", wantEpoch, err)
+	}
+	st = s.Status()
+	if st.FullTablesApplied != 2 {
+		t.Errorf("Status().FullTablesApplied after lag fallback = %d, want 2", st.FullTablesApplied)
+	}
+}
+
+func TestSyncer_DebouncedPSKCoalescingAndImmediateRevocation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const leaseTTL = 30 * time.Minute
+	env := startTestCoord(t, leaseTTL)
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	const numPeers = 50
+	peerPubs := make([][32]byte, numPeers)
+	for i := range numPeers {
+		pub, genErr := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if genErr != nil {
+			t.Fatalf("EnsureKeyPair(peer %d) error: %v", i, genErr)
+		}
+		peerPubs[i] = pub
+		if _, err := env.store.EnrollNode(uint64(i+2), pub, keytable.IPv4(10, 253, 1, byte(i+1)), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(%d) error: %v", i+2, err)
+		}
+	}
+
+	s, err := syncer.New(syncer.Config{
+		Client:           env.client,
+		Verifier:         env.verifier,
+		Backend:          backend,
+		SelfPubKey:       selfPub,
+		Now:              env.clock.Now,
+		PSKApplyDebounce: 80 * time.Millisecond,
+		LazyKeepalive:    true,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("s.Close() error: %v", closeErr)
+		}
+	})
+
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce() error: %v", err)
+	}
+
+	// LazyKeepalive starts all peers idle (KeepaliveSeconds == 0) until MarkPeerActive.
+	if p0, ok := backend.PeerByKey(peerPubs[0]); !ok || p0.KeepaliveSeconds != 0 {
+		t.Fatalf("initial idle peer KeepaliveSeconds = (%d, %v), want (0, true)", p0.KeepaliveSeconds, ok)
+	}
+	s.MarkPeerActive(peerPubs[0])
+	if p0, ok := backend.PeerByKey(peerPubs[0]); !ok || p0.KeepaliveSeconds != wireguard.DefaultPersistentKeepaliveSeconds {
+		t.Fatalf("active peer KeepaliveSeconds = (%d, %v), want (%d, true)", p0.KeepaliveSeconds, ok, wireguard.DefaultPersistentKeepaliveSeconds)
+	}
+	if p1, ok := backend.PeerByKey(peerPubs[1]); !ok || p1.KeepaliveSeconds != 0 {
+		t.Fatalf("other idle peer KeepaliveSeconds = (%d, %v), want (0, true)", p1.KeepaliveSeconds, ok)
+	}
+
+	// Issue 50 rapid SetPeerPSK calls within < 50ms and confirm they coalesce
+	// into <= 2 ApplyPeers calls while applying every peer's PSK.
+	beforeApplies := backend.ApplyCount()
+	for i, pub := range peerPubs {
+		var psk [32]byte
+		psk[0] = byte(i + 1)
+		psk[31] = 0xAA
+		if err := s.SetPeerPSK(pub, psk); err != nil {
+			t.Fatalf("SetPeerPSK(%d) error: %v", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pLast, ok := backend.PeerByKey(peerPubs[numPeers-1]); ok && pLast.PresharedKey[0] == byte(numPeers) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	coalescedApplies := backend.ApplyCount() - beforeApplies
+	if coalescedApplies < 1 || coalescedApplies > 2 {
+		t.Fatalf("50 rapid SetPeerPSK calls produced %d ApplyPeers calls, want in [1, 2]", coalescedApplies)
+	}
+	for i, pub := range peerPubs {
+		pc, ok := backend.PeerByKey(pub)
+		if !ok || pc.PresharedKey[0] != byte(i+1) || pc.PresharedKey[31] != 0xAA {
+			t.Fatalf("peer %d PSK in backend = (%x, %v), want coalesced PSK", i, pc.PresharedKey, ok)
+		}
+	}
+
+	// Fail-closed revocation invariant: start a long debounce window via
+	// SetPeerPSK and immediately revoke peer 0 via ApplySignedTable. Revocation
+	// must apply IMMEDIATELY with zero debounce delay and cancel the stale timer.
+	sLong, err := syncer.New(syncer.Config{
+		Client:           env.client,
+		Verifier:         env.verifier,
+		Backend:          backend,
+		SelfPubKey:       selfPub,
+		Now:              env.clock.Now,
+		PSKApplyDebounce: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New(long) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := sLong.Close(); closeErr != nil {
+			t.Errorf("sLong.Close() error: %v", closeErr)
+		}
+	})
+	if err := sLong.SyncOnce(ctx); err != nil {
+		t.Fatalf("sLong.SyncOnce() error: %v", err)
+	}
+
+	var pskNew [32]byte
+	pskNew[0] = 0xEE
+	if err := sLong.SetPeerPSK(peerPubs[0], pskNew); err != nil {
+		t.Fatalf("sLong.SetPeerPSK(0) error: %v", err)
+	}
+
+	revokedSKT, err := env.store.RevokeNode(2)
+	if err != nil {
+		t.Fatalf("RevokeNode(2) error: %v", err)
+	}
+	start := time.Now()
+	if err := sLong.ApplySignedTable(revokedSKT); err != nil {
+		t.Fatalf("sLong.ApplySignedTable(revoked) error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Errorf("ApplySignedTable(revoked) took %v, want immediate (<200ms) with zero debounce delay", elapsed)
+	}
+	if _, ok := backend.PeerByKey(peerPubs[0]); ok {
+		t.Fatal("revoked peer 0 still present in backend after immediate ApplySignedTable")
+	}
+
+	// Fail-closed lease expiry invariant: queue another debounced PSK and verify
+	// CheckLease cancels the timer and purges immediately.
+	if err := sLong.SetPeerPSK(peerPubs[1], pskNew); err != nil {
+		t.Fatalf("sLong.SetPeerPSK(1) error: %v", err)
+	}
+	env.clock.Advance(leaseTTL + time.Second)
+	expired, err := sLong.CheckLease()
+	if err != nil || !expired {
+		t.Fatalf("sLong.CheckLease() = (%v, %v), want (true, nil)", expired, err)
+	}
+	if got := len(backend.Peers()); got != 0 {
+		t.Fatalf("backend peers after CheckLease = %d, want 0", got)
+	}
+}
+
+type flakyWatchClient struct {
+	rcnpb.CoordinationClient
+	mu        sync.Mutex
+	failCount int
+	calls     int
+	callTimes []time.Time
+	failErr   error
+}
+
+func (c *flakyWatchClient) WatchKeyTableUpdates(ctx context.Context, in *rcnpb.SyncRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[rcnpb.KeyTableUpdate], error) {
+	c.mu.Lock()
+	c.calls++
+	c.callTimes = append(c.callTimes, time.Now())
+	shouldFail := c.calls <= c.failCount
+	err := c.failErr
+	c.mu.Unlock()
+	if shouldFail {
+		return nil, err
+	}
+	return c.CoordinationClient.WatchKeyTableUpdates(ctx, in, opts...)
+}
+
+func TestSyncer_FullJitterBackoffBounds(t *testing.T) {
+	t.Parallel()
+
+	const (
+		base     = 200 * time.Millisecond
+		maxDelay = 30 * time.Second
+	)
+	for _, attempt := range []int{0, 1, 2, 5, 10, 30, 64, 1000} {
+		wantCap := base
+		for range attempt {
+			if wantCap >= maxDelay/2 {
+				wantCap = maxDelay
+				break
+			}
+			wantCap *= 2
+		}
+		var seenDiff bool
+		var first time.Duration
+		for i := range 200 {
+			d := syncer.FullJitterBackoff(base, maxDelay, attempt)
+			if d < 0 || d >= wantCap || d > maxDelay {
+				t.Fatalf("FullJitterBackoff(%v, %v, %d) = %v, want in [0, %v)", base, maxDelay, attempt, d, wantCap)
+			}
+			if i == 0 {
+				first = d
+			} else if d != first {
+				seenDiff = true
+			}
+		}
+		if !seenDiff {
+			t.Errorf("FullJitterBackoff(%v, %v, %d) returned constant %v across 200 samples", base, maxDelay, attempt, first)
+		}
+	}
+
+	// Verify Syncer.Run reconnect loop respects BackoffMax bounds and succeeds
+	// after transient WatchKeyTableUpdates failures.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	env := startTestCoord(t, time.Hour)
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair() error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+
+	flaky := &flakyWatchClient{
+		CoordinationClient: env.client,
+		failCount:          4,
+		failErr:            errors.New("transient coord unavailable"),
+	}
+	const testMaxBackoff = 30 * time.Millisecond
+	s, err := syncer.New(syncer.Config{
+		Client:       flaky,
+		Verifier:     env.verifier,
+		Backend:      backend,
+		SelfPubKey:   selfPub,
+		Now:          env.clock.Now,
+		UseDeltaSync: true,
+		BackoffBase:  5 * time.Millisecond,
+		BackoffMax:   testMaxBackoff,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = s.Run(runCtx) // Exits with context.Canceled on runCancel.
+	}()
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+
+	if err := s.WaitForEpoch(ctx, 1); err != nil {
+		t.Fatalf("WaitForEpoch(1) after flaky reconnects error: %v", err)
+	}
+
+	flaky.mu.Lock()
+	times := append([]time.Time(nil), flaky.callTimes...)
+	flaky.mu.Unlock()
+	if len(times) < 5 {
+		t.Fatalf("WatchKeyTableUpdates attempts = %d, want >= 5", len(times))
+	}
+	// Each inter-attempt gap should remain well bounded near testMaxBackoff
+	// (allowing generous scheduling slack under -race).
+	for i := 1; i < len(times); i++ {
+		gap := times[i].Sub(times[i-1])
+		if gap > 500*time.Millisecond {
+			t.Errorf("reconnect gap[%d] = %v, unexpectedly exceeded BackoffMax=%v", i, gap, testMaxBackoff)
+		}
+	}
 }

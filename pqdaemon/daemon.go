@@ -27,6 +27,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"net"
 	"slices"
 	"strconv"
@@ -52,17 +53,28 @@ const (
 	// handshakes when AddrResolver is not overridden.
 	DefaultPeerUDPPort uint16 = 51821
 
-	readDeadlineInterval  = 50 * time.Millisecond
-	maxInitialRetryPeriod = 100 * time.Millisecond
-	udpReadBufferSize     = MessageSize + 64
+	// DefaultActivePeerTTL is the default duration a peer stays active after
+	// MarkPeerActive when LazyRotation is enabled.
+	DefaultActivePeerTTL = 15 * time.Minute
+
+	// DefaultRotationJitterFraction is the default +/- fractional jitter applied
+	// when rescheduling per-peer staggered rotations.
+	DefaultRotationJitterFraction = 0.15
+
+	readDeadlineInterval   = 50 * time.Millisecond
+	maxInitialRetryPeriod  = 100 * time.Millisecond
+	staggeredAutoThreshold = time.Second
+	mlkemFetchTimeout      = 5 * time.Second
+	udpReadBufferSize      = MessageSize + 64
 )
 
 // Daemon sentinel errors.
 var (
-	ErrInvalidSelfWGPub = errors.New("pqdaemon: self WireGuard public key must be non-zero")
-	ErrUnknownPeer      = errors.New("pqdaemon: sender or target peer is not authorized")
-	ErrInvalidEpoch     = errors.New("pqdaemon: epoch must be non-zero")
-	ErrNoPendingSession = errors.New("pqdaemon: no matching unexpired pending session")
+	ErrInvalidSelfWGPub    = errors.New("pqdaemon: self WireGuard public key must be non-zero")
+	ErrUnknownPeer         = errors.New("pqdaemon: sender or target peer is not authorized")
+	ErrInvalidEpoch        = errors.New("pqdaemon: epoch must be non-zero")
+	ErrNoPendingSession    = errors.New("pqdaemon: no matching unexpired pending session")
+	ErrMLKEMKeyUnavailable = errors.New("pqdaemon: peer ML-KEM public key is unavailable")
 )
 
 // PeerTarget holds the verified ML-KEM-1024 material and resolved UDP address
@@ -77,15 +89,25 @@ type PeerTarget struct {
 
 // Config configures a Daemon instance.
 type Config struct {
-	SelfWGPub      [keytable.WGKeySize]byte
-	SelfMLKEM      *pqpsk.KeyPair
-	RotateInterval time.Duration
-	PendingTTL     time.Duration
-	PeerUDPPort    uint16
-	AddrResolver   func(peer *rcnpb.PeerRecord) string
-	SendPacket     func(peerWGPub [keytable.WGKeySize]byte, directAddr string, pkt []byte) error
-	OnPSKUpdated   func(peerWGPub [keytable.WGKeySize]byte, psk [pqpsk.PSKSize]byte)
-	Now            func() time.Time
+	SelfWGPub              [keytable.WGKeySize]byte
+	SelfMLKEM              *pqpsk.KeyPair
+	RotateInterval         time.Duration
+	PendingTTL             time.Duration
+	PeerUDPPort            uint16
+	AddrResolver           func(peer *rcnpb.PeerRecord) string
+	SendPacket             func(peerWGPub [keytable.WGKeySize]byte, directAddr string, pkt []byte) error
+	OnPSKUpdated           func(peerWGPub [keytable.WGKeySize]byte, psk [pqpsk.PSKSize]byte)
+	Now                    func() time.Time
+	FetchMLKEMKey          func(ctx context.Context, nodeID uint64, wgPub [32]byte) ([]byte, error)
+	LazyRotation           bool
+	ActivePeerTTL          time.Duration
+	StaggeredRotation      bool
+	RotationJitterFraction float64
+}
+
+type cachedMLKEMKey struct {
+	commitment [pqpsk.CommitmentSize]byte
+	ek         *mlkem.EncapsulationKey1024
 }
 
 // DaemonStats is a snapshot of packet and handshake counters observed by a Daemon.
@@ -109,16 +131,21 @@ type pendingSession struct {
 // handshakes over UDP for peers authorized by the latest verified KeyTable.
 // All exported methods are safe for concurrent use.
 type Daemon struct {
-	selfWGPub      [keytable.WGKeySize]byte
-	selfMLKEM      *pqpsk.KeyPair
-	selfCommit     [pqpsk.CommitmentSize]byte
-	rotateInterval time.Duration
-	pendingTTL     time.Duration
-	peerUDPPort    uint16
-	addrResolver   func(peer *rcnpb.PeerRecord) string
-	sendPacket     func(peerWGPub [keytable.WGKeySize]byte, directAddr string, pkt []byte) error
-	onPSKUpdated   func(peerWGPub [keytable.WGKeySize]byte, psk [pqpsk.PSKSize]byte)
-	now            func() time.Time
+	selfWGPub              [keytable.WGKeySize]byte
+	selfMLKEM              *pqpsk.KeyPair
+	selfCommit             [pqpsk.CommitmentSize]byte
+	rotateInterval         time.Duration
+	pendingTTL             time.Duration
+	peerUDPPort            uint16
+	addrResolver           func(peer *rcnpb.PeerRecord) string
+	sendPacket             func(peerWGPub [keytable.WGKeySize]byte, directAddr string, pkt []byte) error
+	onPSKUpdated           func(peerWGPub [keytable.WGKeySize]byte, psk [pqpsk.PSKSize]byte)
+	now                    func() time.Time
+	fetchMLKEMKey          func(ctx context.Context, nodeID uint64, wgPub [32]byte) ([]byte, error)
+	lazyRotation           bool
+	activePeerTTL          time.Duration
+	staggeredRotation      bool
+	rotationJitterFraction float64
 
 	rotateWake chan struct{}
 
@@ -127,6 +154,9 @@ type Daemon struct {
 	peers        map[[keytable.WGKeySize]byte]*PeerTarget
 	psks         map[[keytable.WGKeySize]byte][pqpsk.PSKSize]byte
 	pending      map[[keytable.WGKeySize]byte]*pendingSession
+	mlkemCache   map[[keytable.WGKeySize]byte]cachedMLKEMKey
+	activeUntil  map[[keytable.WGKeySize]byte]time.Time
+	nextRotateAt map[[keytable.WGKeySize]byte]time.Time
 
 	initsSent          atomic.Uint64
 	initsHandled       atomic.Uint64
@@ -143,6 +173,12 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	if cfg.SelfMLKEM == nil {
 		return nil, pqpsk.ErrNilKeyPair
+	}
+	if cfg.ActivePeerTTL < 0 {
+		return nil, fmt.Errorf("pqdaemon: active peer TTL must be non-negative, got %v", cfg.ActivePeerTTL)
+	}
+	if cfg.RotationJitterFraction < 0 || cfg.RotationJitterFraction >= 1 {
+		return nil, fmt.Errorf("pqdaemon: rotation jitter fraction must be in [0, 1), got %v", cfg.RotationJitterFraction)
 	}
 
 	rotateInterval := cfg.RotateInterval
@@ -165,22 +201,39 @@ func New(cfg Config) (*Daemon, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	activePeerTTL := cfg.ActivePeerTTL
+	if activePeerTTL == 0 {
+		activePeerTTL = DefaultActivePeerTTL
+	}
+	jitterFrac := cfg.RotationJitterFraction
+	if jitterFrac == 0 {
+		jitterFrac = DefaultRotationJitterFraction
+	}
+	staggered := cfg.StaggeredRotation || rotateInterval >= staggeredAutoThreshold
 
 	return &Daemon{
-		selfWGPub:      cfg.SelfWGPub,
-		selfMLKEM:      cfg.SelfMLKEM,
-		selfCommit:     cfg.SelfMLKEM.CommitmentSHA256(),
-		rotateInterval: rotateInterval,
-		pendingTTL:     pendingTTL,
-		peerUDPPort:    peerUDPPort,
-		addrResolver:   addrResolver,
-		sendPacket:     cfg.SendPacket,
-		onPSKUpdated:   cfg.OnPSKUpdated,
-		now:            nowFn,
-		rotateWake:     make(chan struct{}, 1),
-		peers:          make(map[[keytable.WGKeySize]byte]*PeerTarget),
-		psks:           make(map[[keytable.WGKeySize]byte][pqpsk.PSKSize]byte),
-		pending:        make(map[[keytable.WGKeySize]byte]*pendingSession),
+		selfWGPub:              cfg.SelfWGPub,
+		selfMLKEM:              cfg.SelfMLKEM,
+		selfCommit:             cfg.SelfMLKEM.CommitmentSHA256(),
+		rotateInterval:         rotateInterval,
+		pendingTTL:             pendingTTL,
+		peerUDPPort:            peerUDPPort,
+		addrResolver:           addrResolver,
+		sendPacket:             cfg.SendPacket,
+		onPSKUpdated:           cfg.OnPSKUpdated,
+		now:                    nowFn,
+		fetchMLKEMKey:          cfg.FetchMLKEMKey,
+		lazyRotation:           cfg.LazyRotation,
+		activePeerTTL:          activePeerTTL,
+		staggeredRotation:      staggered,
+		rotationJitterFraction: jitterFrac,
+		rotateWake:             make(chan struct{}, 1),
+		peers:                  make(map[[keytable.WGKeySize]byte]*PeerTarget),
+		psks:                   make(map[[keytable.WGKeySize]byte][pqpsk.PSKSize]byte),
+		pending:                make(map[[keytable.WGKeySize]byte]*pendingSession),
+		mlkemCache:             make(map[[keytable.WGKeySize]byte]cachedMLKEMKey),
+		activeUntil:            make(map[[keytable.WGKeySize]byte]time.Time),
+		nextRotateAt:           make(map[[keytable.WGKeySize]byte]time.Time),
 	}, nil
 }
 
@@ -203,9 +256,9 @@ func defaultAddrResolver(port uint16) func(peer *rcnpb.PeerRecord) string {
 }
 
 // UpdateKeyTable validates kt, updates the authorized peer map and current epoch,
-// immediately deletes and zeroes PSKs and pending handshakes for any peer no
-// longer authorized (or whose ML-KEM commitment changed), and wakes the rotation
-// loop when new peers become eligible for handshake.
+// immediately deletes and zeroes PSKs, cached ML-KEM keys, and pending handshakes
+// for any peer no longer authorized (or whose ML-KEM commitment changed), and
+// wakes the rotation loop when eligible peers need scheduling or handshake.
 func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 	if err := keytable.ValidateKeyTable(kt); err != nil {
 		return fmt.Errorf("validate key table: %w", err)
@@ -218,15 +271,26 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 		if wgPub == d.selfWGPub {
 			continue
 		}
-		if len(p.MlkemPublicKey) != pqpsk.MLKEM1024PublicKeySize || len(p.MlkemPubkeySha256) != pqpsk.CommitmentSize {
+		if len(p.MlkemPubkeySha256) != pqpsk.CommitmentSize {
 			continue
 		}
 		var commit [pqpsk.CommitmentSize]byte
 		copy(commit[:], p.MlkemPubkeySha256)
-		ek, err := pqpsk.VerifyCommitment(p.MlkemPublicKey, commit)
-		if err != nil {
+
+		var ek *mlkem.EncapsulationKey1024
+		switch {
+		case len(p.MlkemPublicKey) == pqpsk.MLKEM1024PublicKeySize:
+			verified, err := pqpsk.VerifyCommitment(p.MlkemPublicKey, commit)
+			if err != nil {
+				continue
+			}
+			ek = verified
+		case p.MlkemKeyRegistered && len(p.MlkemPublicKey) == 0:
+			// Compact broadcast peer: fetch and verify on demand via FetchMLKEMKey.
+		default:
 			continue
 		}
+
 		nextPeers[wgPub] = &PeerTarget{
 			NodeID:          p.NodeId,
 			WGPublicKey:     wgPub,
@@ -236,15 +300,37 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 		}
 	}
 
+	now := d.now()
 	shouldWake := false
 	d.mu.Lock()
-	for wgPub, next := range nextPeers {
-		prev, existed := d.peers[wgPub]
-		if !existed || prev.MLKEMCommitment != next.MLKEMCommitment || prev.UDPAddr != next.UDPAddr {
-			shouldWake = true
+	for wgPub, cached := range d.mlkemCache {
+		next, stillAuthorized := nextPeers[wgPub]
+		if !stillAuthorized || next.MLKEMCommitment != cached.commitment {
+			delete(d.mlkemCache, wgPub)
 		}
-		if _, hasPSK := d.psks[wgPub]; !hasPSK {
-			shouldWake = true
+	}
+
+	for wgPub, next := range nextPeers {
+		if next.MLKEMPubKey == nil {
+			if cached, ok := d.mlkemCache[wgPub]; ok && cached.commitment == next.MLKEMCommitment {
+				next.MLKEMPubKey = cached.ek
+			}
+		}
+
+		prev, existed := d.peers[wgPub]
+		changed := !existed || prev.MLKEMCommitment != next.MLKEMCommitment || prev.UDPAddr != next.UDPAddr
+		if d.staggeredRotation {
+			if !existed || prev.MLKEMCommitment != next.MLKEMCommitment {
+				d.nextRotateAt[wgPub] = now.Add(randomDurationIn(d.rotateInterval))
+			}
+		}
+		if d.isPeerActiveLocked(wgPub, now) {
+			if changed {
+				shouldWake = true
+			}
+			if _, hasPSK := d.psks[wgPub]; !hasPSK {
+				shouldWake = true
+			}
 		}
 	}
 
@@ -264,6 +350,16 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 			delete(d.pending, wgPub)
 		}
 	}
+	for wgPub := range d.activeUntil {
+		if _, stillAuthorized := nextPeers[wgPub]; !stillAuthorized {
+			delete(d.activeUntil, wgPub)
+		}
+	}
+	for wgPub := range d.nextRotateAt {
+		if _, stillAuthorized := nextPeers[wgPub]; !stillAuthorized {
+			delete(d.nextRotateAt, wgPub)
+		}
+	}
 
 	d.currentEpoch = kt.Epoch
 	d.peers = nextPeers
@@ -279,7 +375,8 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 }
 
 // PurgeAll immediately clears and zeroes all active PSKs, pending handshakes,
-// and authorized peers. Call this fail-closed when the active KeyTable lease expires.
+// cached ML-KEM keys, active peer leases, rotation schedules, and authorized
+// peers. Call this fail-closed when the active KeyTable lease expires.
 func (d *Daemon) PurgeAll() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -292,8 +389,105 @@ func (d *Daemon) PurgeAll() {
 		clear(sess.ss)
 		delete(d.pending, wgPub)
 	}
+	d.mlkemCache = make(map[[keytable.WGKeySize]byte]cachedMLKEMKey)
+	d.activeUntil = make(map[[keytable.WGKeySize]byte]time.Time)
+	d.nextRotateAt = make(map[[keytable.WGKeySize]byte]time.Time)
 	d.peers = make(map[[keytable.WGKeySize]byte]*PeerTarget)
 	d.currentEpoch = 0
+}
+
+// MarkPeerActive marks peerWGPub as active for ActivePeerTTL when LazyRotation
+// is enabled. If peerWGPub is already authorized and has no active PSK yet,
+// MarkPeerActive wakes the rotation loop so a handshake can start promptly.
+func (d *Daemon) MarkPeerActive(peerWGPub [keytable.WGKeySize]byte) {
+	now := d.now()
+	shouldWake := false
+
+	d.mu.Lock()
+	d.activeUntil[peerWGPub] = now.Add(d.activePeerTTL)
+	if _, authorized := d.peers[peerWGPub]; authorized {
+		if _, hasPSK := d.psks[peerWGPub]; !hasPSK {
+			if d.staggeredRotation {
+				d.nextRotateAt[peerWGPub] = now
+			}
+			shouldWake = true
+		}
+	}
+	d.mu.Unlock()
+
+	if shouldWake {
+		select {
+		case d.rotateWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// NextRotateAt returns the currently scheduled staggered rotation time for
+// peerWGPub, if one has been assigned.
+func (d *Daemon) NextRotateAt(peerWGPub [keytable.WGKeySize]byte) (time.Time, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	t, ok := d.nextRotateAt[peerWGPub]
+	return t, ok
+}
+
+func (d *Daemon) isPeerActiveLocked(wgPub [keytable.WGKeySize]byte, now time.Time) bool {
+	if !d.lazyRotation {
+		return true
+	}
+	exp, ok := d.activeUntil[wgPub]
+	return ok && !now.After(exp)
+}
+
+func (d *Daemon) resolvePeerMLKEMKey(
+	ctx context.Context,
+	peerWGPub [keytable.WGKeySize]byte,
+	nodeID uint64,
+	commit [pqpsk.CommitmentSize]byte,
+	existing *mlkem.EncapsulationKey1024,
+) (*mlkem.EncapsulationKey1024, error) {
+	if existing != nil {
+		return existing, nil
+	}
+
+	d.mu.RLock()
+	if cached, ok := d.mlkemCache[peerWGPub]; ok && cached.commitment == commit && cached.ek != nil {
+		d.mu.RUnlock()
+		return cached.ek, nil
+	}
+	d.mu.RUnlock()
+
+	if d.fetchMLKEMKey == nil {
+		return nil, ErrMLKEMKeyUnavailable
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, mlkemFetchTimeout)
+	defer cancel()
+
+	raw, err := d.fetchMLKEMKey(fetchCtx, nodeID, peerWGPub)
+	if err != nil {
+		return nil, fmt.Errorf("fetch ML-KEM key for node %d: %w", nodeID, err)
+	}
+	ek, err := pqpsk.VerifyCommitment(raw, commit)
+	if err != nil {
+		return nil, fmt.Errorf("verify fetched ML-KEM key for node %d: %w", nodeID, err)
+	}
+
+	d.mu.Lock()
+	curPeer, stillAuthorized := d.peers[peerWGPub]
+	if !stillAuthorized || curPeer.MLKEMCommitment != commit {
+		d.mu.Unlock()
+		return nil, ErrUnknownPeer
+	}
+	d.mlkemCache[peerWGPub] = cachedMLKEMKey{
+		commitment: commit,
+		ek:         ek,
+	}
+	curPeer.MLKEMPubKey = ek
+	d.mu.Unlock()
+	return ek, nil
 }
 
 // HandlePacket parses and processes a single incoming PQ PSK UDP datagram.
@@ -313,10 +507,12 @@ func (d *Daemon) HandlePacket(pkt []byte, _ net.Addr) ([]byte, error) {
 	d.mu.RLock()
 	peer, ok := d.peers[msg.SenderWGPub]
 	var (
+		peerNodeID uint64
 		peerEK     *mlkem.EncapsulationKey1024
 		peerCommit [pqpsk.CommitmentSize]byte
 	)
 	if ok {
+		peerNodeID = peer.NodeID
 		peerEK = peer.MLKEMPubKey
 		peerCommit = peer.MLKEMCommitment
 	}
@@ -338,6 +534,14 @@ func (d *Daemon) HandlePacket(pkt []byte, _ net.Addr) ([]byte, error) {
 
 	switch msg.Type {
 	case MsgTypeInit:
+		if peerEK == nil {
+			var resolveErr error
+			peerEK, resolveErr = d.resolvePeerMLKEMKey(context.Background(), msg.SenderWGPub, peerNodeID, peerCommit, nil)
+			if resolveErr != nil {
+				d.packetsDropped.Add(1)
+				return nil, resolveErr
+			}
+		}
 		return d.handleInit(msg, peerEK, selfID, peerID)
 	case MsgTypeResp:
 		return nil, d.handleResp(msg, selfID, peerID)
@@ -464,11 +668,13 @@ func (d *Daemon) InitiatePeer(peerWGPub [keytable.WGKeySize]byte) ([]byte, strin
 	peer, ok := d.peers[peerWGPub]
 	epoch := d.currentEpoch
 	var (
+		peerNodeID uint64
 		peerEK     *mlkem.EncapsulationKey1024
 		peerCommit [pqpsk.CommitmentSize]byte
 		dstAddr    string
 	)
 	if ok {
+		peerNodeID = peer.NodeID
 		peerEK = peer.MLKEMPubKey
 		peerCommit = peer.MLKEMCommitment
 		dstAddr = peer.UDPAddr
@@ -480,6 +686,14 @@ func (d *Daemon) InitiatePeer(peerWGPub [keytable.WGKeySize]byte) ([]byte, strin
 	}
 	if epoch == 0 {
 		return nil, "", ErrInvalidEpoch
+	}
+
+	if peerEK == nil {
+		var resolveErr error
+		peerEK, resolveErr = d.resolvePeerMLKEMKey(context.Background(), peerWGPub, peerNodeID, peerCommit, nil)
+		if resolveErr != nil {
+			return nil, "", resolveErr
+		}
 	}
 
 	var sidBuf [8]byte
@@ -533,13 +747,23 @@ func (d *Daemon) InitiatePeer(peerWGPub [keytable.WGKeySize]byte) ([]byte, strin
 }
 
 // RotateOnce initiates a fresh ML-KEM-1024 PSK handshake over conn for every
-// authorized peer where bytes.Compare(selfWGPub[:], peerWGPub[:]) < 0
+// eligible authorized peer where bytes.Compare(selfWGPub[:], peerWGPub[:]) < 0
 // (deterministic initiator tie-breaking), returning the number of datagrams sent.
+// When LazyRotation is enabled, only peers marked active within ActivePeerTTL
+// are initiated. RotateOnce ignores staggered nextRotateAt timers so unit tests
+// can drive rotations deterministically.
 func (d *Daemon) RotateOnce(conn net.PacketConn) int {
-	return d.rotatePeers(conn, false)
+	return d.rotatePeers(conn, false, false)
 }
 
-func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK bool) int {
+// RotateDue initiates a fresh ML-KEM-1024 PSK handshake over conn for every
+// eligible authorized peer whose staggered nextRotateAt timestamp has arrived,
+// rescheduling each due peer with +/-RotationJitterFraction jitter.
+func (d *Daemon) RotateDue(conn net.PacketConn) int {
+	return d.rotatePeers(conn, false, true)
+}
+
+func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK, onlyDue bool) int {
 	if conn == nil && d.sendPacket == nil {
 		return 0
 	}
@@ -547,11 +771,21 @@ func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK bool) int {
 	now := d.now()
 	retryCooldown := min(d.rotateInterval, maxInitialRetryPeriod)
 
-	d.mu.RLock()
+	d.mu.Lock()
 	targets := make([][keytable.WGKeySize]byte, 0, len(d.peers))
 	for wgPub := range d.peers {
 		if bytes.Compare(d.selfWGPub[:], wgPub[:]) >= 0 {
 			continue
+		}
+		if !d.isPeerActiveLocked(wgPub, now) {
+			continue
+		}
+		if onlyDue {
+			dueAt, hasDue := d.nextRotateAt[wgPub]
+			if hasDue && dueAt.After(now) {
+				continue
+			}
+			d.nextRotateAt[wgPub] = now.Add(jitteredDuration(d.rotateInterval, d.rotationJitterFraction))
 		}
 		if onlyMissingPSK {
 			if _, hasPSK := d.psks[wgPub]; hasPSK {
@@ -563,7 +797,7 @@ func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK bool) int {
 		}
 		targets = append(targets, wgPub)
 	}
-	d.mu.RUnlock()
+	d.mu.Unlock()
 
 	slices.SortFunc(targets, func(a, b [keytable.WGKeySize]byte) int {
 		return bytes.Compare(a[:], b[:])
@@ -645,6 +879,11 @@ func (d *Daemon) Serve(ctx context.Context, conn net.PacketConn) error {
 }
 
 func (d *Daemon) runRotator(ctx context.Context, conn net.PacketConn) {
+	if d.staggeredRotation {
+		d.runStaggeredRotator(ctx, conn)
+		return
+	}
+
 	rotateTicker := time.NewTicker(d.rotateInterval)
 	defer rotateTicker.Stop()
 
@@ -664,9 +903,80 @@ func (d *Daemon) runRotator(ctx context.Context, conn net.PacketConn) {
 		case <-d.rotateWake:
 			d.RotateOnce(conn)
 		case <-retryTicker.C:
-			d.rotatePeers(conn, true)
+			d.rotatePeers(conn, true, false)
 		}
 	}
+}
+
+func (d *Daemon) runStaggeredRotator(ctx context.Context, conn net.PacketConn) {
+	for ctx.Err() == nil {
+		d.RotateDue(conn)
+
+		wait := d.nextStaggerDelay()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-d.rotateWake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+func (d *Daemon) nextStaggerDelay() time.Duration {
+	now := d.now()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var (
+		hasEarliest bool
+		earliest    time.Time
+	)
+	for wgPub := range d.peers {
+		if bytes.Compare(d.selfWGPub[:], wgPub[:]) >= 0 {
+			continue
+		}
+		if !d.isPeerActiveLocked(wgPub, now) {
+			continue
+		}
+		dueAt, ok := d.nextRotateAt[wgPub]
+		if !ok {
+			return 0
+		}
+		if !hasEarliest || dueAt.Before(earliest) {
+			earliest = dueAt
+			hasEarliest = true
+		}
+	}
+	if !hasEarliest {
+		return min(d.rotateInterval, time.Second)
+	}
+	delay := earliest.Sub(now)
+	if delay < time.Millisecond {
+		return time.Millisecond
+	}
+	return delay
+}
+
+func randomDurationIn(maxDur time.Duration) time.Duration {
+	if maxDur <= 0 {
+		return 0
+	}
+	return time.Duration(mathrand.Int64N(int64(maxDur) + 1))
+}
+
+func jitteredDuration(base time.Duration, frac float64) time.Duration {
+	if base <= 0 || frac <= 0 {
+		return base
+	}
+	factor := (1.0 - frac) + 2.0*frac*mathrand.Float64()
+	d := time.Duration(float64(base) * factor)
+	if d < time.Millisecond {
+		return time.Millisecond
+	}
+	return d
 }
 
 // ListenAndServe binds a UDP socket at listenAddr and serves until ctx is canceled.
