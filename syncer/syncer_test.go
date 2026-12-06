@@ -1548,3 +1548,165 @@ func TestSyncer_OutOfBandCRDTRevocationCutsOffStaleEpochPeer(t *testing.T) {
 		t.Fatalf("len(backend.Peers()) = %d, want 0", len(backend.Peers()))
 	}
 }
+
+type testMonoClock struct {
+	mu      sync.RWMutex
+	elapsed time.Duration
+}
+
+func (c *testMonoClock) Now() time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.elapsed
+}
+
+func (c *testMonoClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.elapsed += d
+}
+
+func TestSyncer_MonotonicLeaseDefeatsPi1970ClockSkew(t *testing.T) {
+	t.Parallel()
+
+	const leaseTTL = 24 * time.Hour
+
+	type scenario struct {
+		name           string
+		initialWall    time.Time
+		postSyncWall   time.Time
+		advanceMono    time.Duration
+		wantValidAtTTL bool
+	}
+
+	coordNow := time.Unix(1_700_000_000, 0).UTC()
+	scenarios := []scenario{
+		{
+			name:           "wall_stuck_1970_mono_expires",
+			initialWall:    time.Unix(0, 0).UTC(),
+			postSyncWall:   time.Unix(0, 0).UTC(),
+			advanceMono:    leaseTTL + time.Second,
+			wantValidAtTTL: true,
+		},
+		{
+			name:           "wall_jumps_backwards_10_years_mono_expires",
+			initialWall:    coordNow,
+			postSyncWall:   coordNow.Add(-10 * 365 * 24 * time.Hour),
+			advanceMono:    leaseTTL + time.Second,
+			wantValidAtTTL: true,
+		},
+		{
+			name:           "fast_wall_clock_25h_ahead_fails_closed",
+			initialWall:    coordNow,
+			postSyncWall:   coordNow.Add(25 * time.Hour),
+			advanceMono:    0,
+			wantValidAtTTL: false,
+		},
+	}
+
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			env := startTestCoord(t, leaseTTL)
+			backend := wireguard.NewMemoryBackend()
+			selfPub, err := backend.EnsureKeyPair()
+			if err != nil {
+				t.Fatalf("EnsureKeyPair(self) error: %v", err)
+			}
+			peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+			if err != nil {
+				t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+			}
+
+			if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 9, 1), nil, "us-east"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			if _, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 9, 2), nil, "us-west"); err != nil {
+				t.Fatalf("EnrollNode(2) error: %v", err)
+			}
+
+			wallClk := &testClock{now: tc.initialWall}
+			monoClk := &testMonoClock{elapsed: 10 * time.Second}
+			var expiredCalls atomic.Int32
+
+			s, err := syncer.New(syncer.Config{
+				Client:     env.client,
+				Verifier:   env.verifier,
+				Backend:    backend,
+				SelfPubKey: selfPub,
+				Now:        wallClk.Now,
+				MonoNow:    monoClk.Now,
+				OnLeaseExpired: func() {
+					expiredCalls.Add(1)
+				},
+			})
+			if err != nil {
+				t.Fatalf("syncer.New() error: %v", err)
+			}
+
+			if err := s.SyncOnce(ctx); err != nil {
+				t.Fatalf("SyncOnce() error: %v", err)
+			}
+			if got := len(backend.Peers()); got != 1 {
+				t.Fatalf("len(backend.Peers()) after sync = %d, want 1", got)
+			}
+
+			var psk [32]byte
+			for i := range psk {
+				psk[i] = byte(0x50 + i)
+			}
+			if err := s.SetPeerPSK(peerPub, psk); err != nil {
+				t.Fatalf("SetPeerPSK(initial) error: %v", err)
+			}
+
+			// Simulate post-sync wall-clock behavior (stuck 1970, -10y jump, or +25h fast clock).
+			wallClk.mu.Lock()
+			wallClk.now = tc.postSyncWall
+			wallClk.mu.Unlock()
+
+			if tc.wantValidAtTTL {
+				// Right at the boundary (elapsed == leaseTTL) the lease is still valid.
+				monoClk.Advance(leaseTTL)
+				expired, checkErr := s.CheckLease()
+				if checkErr != nil || expired {
+					t.Fatalf("CheckLease(at boundary) = (%v, %v), want (false, nil)", expired, checkErr)
+				}
+				if got := len(backend.Peers()); got != 1 {
+					t.Fatalf("len(backend.Peers()) at boundary = %d, want 1", got)
+				}
+				monoClk.Advance(tc.advanceMono - leaseTTL)
+			} else if tc.advanceMono > 0 {
+				monoClk.Advance(tc.advanceMono)
+			}
+
+			// SetPeerPSK must fail closed even before CheckLease runs.
+			if err := s.SetPeerPSK(peerPub, psk); !errors.Is(err, keytable.ErrLeaseExpired) {
+				t.Errorf("SetPeerPSK(after expiry) error = %v, want %v", err, keytable.ErrLeaseExpired)
+			}
+
+			expired, err := s.CheckLease()
+			if err != nil {
+				t.Fatalf("CheckLease(after expiry) error: %v", err)
+			}
+			if !expired {
+				t.Fatal("CheckLease(after expiry) = false, want true")
+			}
+			if st := s.Status(); !st.LeaseExpired || st.PeerCount != 0 || st.PSKPeerCount != 0 {
+				t.Errorf("Status() after expiry = %+v, want LeaseExpired=true PeerCount=0 PSKPeerCount=0", st)
+			}
+			if got := len(backend.Peers()); got != 0 {
+				t.Errorf("len(backend.Peers()) after expiry = %d, want 0", got)
+			}
+			if got := backend.PurgeCount(); got < 1 {
+				t.Errorf("backend.PurgeCount() = %d, want >= 1", got)
+			}
+			if got := expiredCalls.Load(); got != 1 {
+				t.Errorf("OnLeaseExpired call count = %d, want 1", got)
+			}
+		})
+	}
+}

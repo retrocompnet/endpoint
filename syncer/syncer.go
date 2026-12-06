@@ -62,6 +62,11 @@ const (
 	// truncated exponential reconnect backoff.
 	DefaultBackoffMax = 30 * time.Second
 
+	// MaxLeaseDuration caps the nominal KeyTable lease duration enforced against
+	// the local monotonic clock so an RTC-less endpoint cannot accept an
+	// unbounded monotonic lease.
+	MaxLeaseDuration = 48 * time.Hour
+
 	mlkemRegisterTimeout = 5 * time.Second
 )
 
@@ -125,6 +130,7 @@ type Config struct {
 	SelfPubKey        [32]byte
 	SelfMLKEM         *pqpsk.KeyPair
 	Now               func() time.Time
+	MonoNow           func() time.Duration
 	WatchdogInterval  time.Duration
 	OnKeyTableApplied func(kt *rcnpb.KeyTable)
 	OnLeaseExpired    func()
@@ -147,6 +153,7 @@ type Syncer struct {
 	selfPubKey        [32]byte
 	selfMLKEM         *pqpsk.KeyPair
 	now               func() time.Time
+	monoNow           func() time.Duration
 	watchdogInterval  time.Duration
 	onKeyTableApplied func(kt *rcnpb.KeyTable)
 	onLeaseExpired    func()
@@ -176,6 +183,8 @@ type Syncer struct {
 	lastSeenEpoch       uint64
 	notifiedEpoch       uint64
 	expiresAt           time.Time
+	acceptedMono        time.Duration
+	leaseDuration       time.Duration
 	leaseExpired        bool
 	connected           bool
 	lastErr             string
@@ -215,6 +224,11 @@ func New(cfg Config) (*Syncer, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	monoNowFn := cfg.MonoNow
+	if monoNowFn == nil {
+		start := time.Now()
+		monoNowFn = func() time.Duration { return time.Since(start) }
+	}
 	watchdog := cfg.WatchdogInterval
 	if watchdog <= 0 {
 		watchdog = DefaultWatchdogInterval
@@ -251,6 +265,7 @@ func New(cfg Config) (*Syncer, error) {
 		selfPubKey:        cfg.SelfPubKey,
 		selfMLKEM:         cfg.SelfMLKEM,
 		now:               nowFn,
+		monoNow:           monoNowFn,
 		watchdogInterval:  watchdog,
 		onKeyTableApplied: cfg.OnKeyTableApplied,
 		onLeaseExpired:    cfg.OnLeaseExpired,
@@ -417,6 +432,9 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 		activeKeys[p.PublicKey] = struct{}{}
 	}
 
+	acceptedMono := s.monoNow()
+	leaseDuration := clampLeaseDuration(kt.IssuedAtUnix, kt.ExpiresAtUnix)
+
 	s.mu.Lock()
 	for pub := range s.peerPSKs {
 		if _, ok := activeKeys[pub]; !ok {
@@ -431,6 +449,8 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 	}
 	s.lastSeenEpoch = kt.Epoch
 	s.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
+	s.acceptedMono = acceptedMono
+	s.leaseDuration = leaseDuration
 	s.leaseExpired = false
 	s.lastErr = ""
 	s.basePeers = wireguard.ClonePeerConfigs(peers)
@@ -569,12 +589,11 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	defer s.applyMu.Unlock()
 
 	s.mu.RLock()
-	leaseExpired := s.leaseExpired
-	expiresAt := s.expiresAt
+	expired := s.leaseExpired || s.isLeaseExpiredLocked()
 	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
 	s.mu.RUnlock()
 
-	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+	if expired {
 		return keytable.ErrLeaseExpired
 	}
 
@@ -662,12 +681,11 @@ func (s *Syncer) flushDebouncedPSK(gen uint64) {
 	s.pskDirty = false
 
 	s.mu.RLock()
-	leaseExpired := s.leaseExpired
-	expiresAt := s.expiresAt
+	expired := s.leaseExpired || s.isLeaseExpiredLocked()
 	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
 	s.mu.RUnlock()
 
-	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+	if expired {
 		return
 	}
 
@@ -693,11 +711,10 @@ func (s *Syncer) stopAndFlushDebounce(markClosed bool) error {
 	var flushErr error
 	if wasDirty {
 		s.mu.RLock()
-		leaseExpired := s.leaseExpired
-		expiresAt := s.expiresAt
+		expired := s.leaseExpired || s.isLeaseExpiredLocked()
 		basePeers := wireguard.ClonePeerConfigs(s.basePeers)
 		s.mu.RUnlock()
-		if !leaseExpired && (expiresAt.IsZero() || s.now().Unix() <= expiresAt.Unix()) && len(basePeers) > 0 {
+		if !expired && len(basePeers) > 0 {
 			effectivePeers := s.applyEndpointOverrides(basePeers)
 			if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 				s.setLastError(err)
@@ -734,12 +751,11 @@ func (s *Syncer) MarkPeerActive(peerWGPub [32]byte) {
 	s.mu.Lock()
 	alreadyActive := s.activePeers[peerWGPub]
 	s.activePeers[peerWGPub] = true
-	leaseExpired := s.leaseExpired
-	expiresAt := s.expiresAt
+	expired := s.leaseExpired || s.isLeaseExpiredLocked()
 	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
 	s.mu.Unlock()
 
-	if !s.lazyKeepalive || alreadyActive || leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+	if !s.lazyKeepalive || alreadyActive || expired {
 		s.applyMu.Unlock()
 		return
 	}
@@ -786,12 +802,11 @@ func (s *Syncer) ReapplyPeers() error {
 	s.applyMu.Lock()
 
 	s.mu.RLock()
-	leaseExpired := s.leaseExpired
-	expiresAt := s.expiresAt
+	expired := s.leaseExpired || s.isLeaseExpiredLocked()
 	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
 	s.mu.RUnlock()
 
-	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+	if expired {
 		s.applyMu.Unlock()
 		return keytable.ErrLeaseExpired
 	}
@@ -973,25 +988,49 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, error) {
 	return cancelDone, nil
 }
 
-// CheckLease checks whether the active verified KeyTable lease has expired.
-// When local time exceeds expires_at_unix, it immediately purges all peers from
-// the backend fail-closed, zeroes and clears stored peer PSKs, clears active
-// peers, and marks LeaseExpired true.
+// clampLeaseDuration computes the nominal lease duration [issuedAtUnix, expiresAtUnix]
+// clamped to [0, MaxLeaseDuration] without risking int64 duration overflow.
+func clampLeaseDuration(issuedAtUnix, expiresAtUnix int64) time.Duration {
+	if expiresAtUnix <= issuedAtUnix {
+		return 0
+	}
+	deltaSec := expiresAtUnix - issuedAtUnix
+	maxSec := int64(MaxLeaseDuration / time.Second)
+	if deltaSec < 0 || deltaSec >= maxSec {
+		return MaxLeaseDuration
+	}
+	return time.Duration(deltaSec) * time.Second
+}
+
+// isLeaseExpiredLocked reports whether the installed KeyTable lease has expired
+// under either the wall clock (expires_at_unix) or the local monotonic uptime
+// clock (leaseDuration). Caller must hold s.mu (read or write lock).
+func (s *Syncer) isLeaseExpiredLocked() bool {
+	if s.expiresAt.IsZero() {
+		return false
+	}
+	if s.now().Unix() > s.expiresAt.Unix() {
+		return true
+	}
+	return s.leaseDuration > 0 && s.monoNow()-s.acceptedMono > s.leaseDuration
+}
+
+// CheckLease checks whether the active verified KeyTable lease has expired
+// under either wall-clock time (expires_at_unix) or monotonic uptime
+// (leaseDuration). When expired, it immediately purges all peers from the
+// backend fail-closed, zeroes and clears stored peer PSKs, clears active peers,
+// and marks LeaseExpired true.
 func (s *Syncer) CheckLease() (bool, error) {
 	s.applyMu.Lock()
 
 	s.mu.RLock()
-	expiresAt := s.expiresAt
+	expired := s.isLeaseExpiredLocked()
 	alreadyExpired := s.leaseExpired
 	hasPeers := len(s.peers) > 0
 	hasPSKs := len(s.peerPSKs) > 0
 	s.mu.RUnlock()
 
-	if expiresAt.IsZero() {
-		s.applyMu.Unlock()
-		return false, nil
-	}
-	if s.now().Unix() <= expiresAt.Unix() {
+	if !expired {
 		s.applyMu.Unlock()
 		return false, nil
 	}
@@ -1060,7 +1099,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		// unexpired lease simply means coord has no newer snapshot yet.
 		kt := &rcnpb.KeyTable{}
 		if unmarshalErr := proto.Unmarshal(skt.GetCanonicalPayload(), kt); unmarshalErr == nil && kt.Epoch == lastSeen {
-			if s.now().Unix() > kt.ExpiresAtUnix {
+			s.mu.RLock()
+			expired := s.leaseExpired || s.isLeaseExpiredLocked()
+			s.mu.RUnlock()
+			if s.now().Unix() > kt.ExpiresAtUnix || expired {
 				return keytable.ErrLeaseExpired
 			}
 			s.clearLastError()
