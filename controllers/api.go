@@ -38,7 +38,9 @@ import (
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
 	"retrocomp.network/endpoint/syncer"
+	"retrocomp.network/endpoint/traversal"
 	"retrocomp.network/endpoint/wireguard"
+	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -47,8 +49,13 @@ const (
 	// of active 1:1 overlay-to-LAN NAT mappings.
 	NATMappingsSettingKey = "nat.mappings_json"
 
+	// DNSRecordsSettingKey is the SQLite Settings key persisting the JSON array
+	// of subscriber-configured local DNS A records.
+	DNSRecordsSettingKey = "dns.records_json"
+
 	maxSettingsBodyBytes = 64 * 1024
 	maxNATBodyBytes      = 1024 * 1024
+	maxDNSBodyBytes      = 1024 * 1024
 )
 
 var allowedSettingsKeys = []string{
@@ -64,10 +71,23 @@ type NATMappingJSON struct {
 	LocalLANIP      string `json:"local_lan_ip"`
 }
 
+// DNSRecord is the JSON representation of a subscriber-configured local DNS A
+// record exchanged over `/api/v1/dns` and stored under DNSRecordsSettingKey.
+type DNSRecord struct {
+	Host    string `json:"host"`
+	Address string `json:"address"`
+}
+
 // SyncStatusProvider returns a live snapshot of coordination sync status and
 // active reconciled peers.
 type SyncStatusProvider interface {
 	Status() syncer.SyncStatus
+}
+
+// TraversalStatusProvider returns a live snapshot of STUN underlay discovery
+// and blind-relay fallback telemetry.
+type TraversalStatusProvider interface {
+	Status() traversal.Status
 }
 
 // ApiHandler serves the /api/v1 HTTP JSON endpoints.
@@ -79,9 +99,15 @@ type ApiHandler struct {
 	// nftables state and nat.mappings_json remain consistent under concurrency.
 	natMu sync.Mutex
 
-	mu           sync.RWMutex
-	syncProvider SyncStatusProvider
-	natBackend   wireguard.NATBackend
+	// dnsMu serializes SQLite persistence and live ZoneStore updates for /api/v1/dns.
+	dnsMu sync.Mutex
+
+	mu                sync.RWMutex
+	syncProvider      SyncStatusProvider
+	traversalProvider TraversalStatusProvider
+	natBackend        wireguard.NATBackend
+	dnsZone           *rcndns.ZoneStore
+	dnsDomain         string
 }
 
 // SetSyncStatusProvider attaches an optional SyncStatusProvider used to enrich
@@ -98,6 +124,20 @@ func (h *ApiHandler) syncStatusProvider() SyncStatusProvider {
 	return h.syncProvider
 }
 
+// SetTraversalStatusProvider attaches an optional TraversalStatusProvider used
+// to expose STUN underlay discovery and blind-relay telemetry in /api/v1/status.
+func (h *ApiHandler) SetTraversalStatusProvider(p TraversalStatusProvider) {
+	h.mu.Lock()
+	h.traversalProvider = p
+	h.mu.Unlock()
+}
+
+func (h *ApiHandler) traversalStatusProvider() TraversalStatusProvider {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.traversalProvider
+}
+
 // SetNATBackend attaches an optional wireguard.NATBackend invoked when applying
 // 1:1 NAT mappings via POST /api/v1/nat.
 func (h *ApiHandler) SetNATBackend(b wireguard.NATBackend) {
@@ -110,6 +150,25 @@ func (h *ApiHandler) natBackendRef() wireguard.NATBackend {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.natBackend
+}
+
+// SetDNSZone attaches an optional live DNS ZoneStore and authoritative domain
+// updated atomically whenever POST /api/v1/dns persists records.
+func (h *ApiHandler) SetDNSZone(zone *rcndns.ZoneStore, domain string) {
+	norm := rcndns.NormalizeName(domain)
+	if zone != nil && norm != "" {
+		zone.SetAuthoritativeZone(norm)
+	}
+	h.mu.Lock()
+	h.dnsZone = zone
+	h.dnsDomain = norm
+	h.mu.Unlock()
+}
+
+func (h *ApiHandler) dnsZoneRef() (*rcndns.ZoneStore, string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.dnsZone, h.dnsDomain
 }
 
 // ServeHTTP dispatches incoming /api/v1 requests to registered API routes.
@@ -176,6 +235,10 @@ func (h *ApiHandler) status(w http.ResponseWriter, r *http.Request) {
 		LeaseExpired       bool   `json:"lease_expired"`
 		LeaseExpiresAtUnix int64  `json:"lease_expires_at_unix"`
 		CoordConnected     bool   `json:"coord_connected"`
+		STUNUnderlay       string `json:"stun_underlay"`
+		RelayConnected     bool   `json:"relay_connected"`
+		RelayedPacketsSent uint64 `json:"relayed_packets_sent"`
+		RelayedPacketsRecv uint64 `json:"relayed_packets_recv"`
 	}
 
 	resp := StatusResponse{
@@ -194,6 +257,13 @@ func (h *ApiHandler) status(w http.ResponseWriter, r *http.Request) {
 		if !st.ExpiresAt.IsZero() {
 			resp.LeaseExpiresAtUnix = st.ExpiresAt.Unix()
 		}
+	}
+	if tp := h.traversalStatusProvider(); tp != nil {
+		ts := tp.Status()
+		resp.STUNUnderlay = ts.LastUnderlay
+		resp.RelayConnected = ts.RelayConnected
+		resp.RelayedPacketsSent = ts.RelayedPacketsSent
+		resp.RelayedPacketsRecv = ts.RelayedPacketsRecv
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -470,12 +540,171 @@ func (h *ApiHandler) natMappings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func validateDNSHostLabel(host string) error {
+	if len(host) == 0 || len(host) > rcndns.MaxLabelLen {
+		return fmt.Errorf("dns host label %q must be 1..%d characters", host, rcndns.MaxLabelLen)
+	}
+	if host[0] == '-' || host[len(host)-1] == '-' {
+		return fmt.Errorf("dns host label %q must not start or end with a hyphen", host)
+	}
+	for i := range len(host) {
+		c := host[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return fmt.Errorf("dns host label %q contains invalid character %q", host, c)
+		}
+	}
+	return nil
+}
+
+func parseDNSRecordAddress(raw string) (uint32, error) {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || !addr.Is4() {
+		return 0, fmt.Errorf("dns address %q must be a valid IPv4 address", raw)
+	}
+	b := addr.As4()
+	ip := keytable.IPv4(b[0], b[1], b[2], b[3])
+	if !keytable.IsClientIP(ip) {
+		return 0, fmt.Errorf("dns address %q must be within client subnet 10.128.0.0/10", raw)
+	}
+	return ip, nil
+}
+
+func validateDNSRecords(raw []DNSRecord) ([]DNSRecord, error) {
+	seen := make(map[DNSRecord]struct{}, len(raw))
+	out := make([]DNSRecord, 0, len(raw))
+	for _, entry := range raw {
+		if err := validateDNSHostLabel(entry.Host); err != nil {
+			return nil, err
+		}
+		ip, err := parseDNSRecordAddress(entry.Address)
+		if err != nil {
+			return nil, err
+		}
+		canon := DNSRecord{
+			Host:    entry.Host,
+			Address: keytable.FormatIPv4(ip),
+		}
+		if _, dup := seen[canon]; dup {
+			return nil, fmt.Errorf("duplicate dns record (%q, %q)", canon.Host, canon.Address)
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	slices.SortFunc(out, func(a, b DNSRecord) int {
+		if c := strings.Compare(a.Host, b.Host); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Address, b.Address)
+	})
+	return out, nil
+}
+
+// LoadDNSRecords loads and validates the persisted local DNS A records stored
+// in database under DNSRecordsSettingKey. It returns an empty slice when no
+// records have been configured yet.
+func LoadDNSRecords(database *db.Database) ([]DNSRecord, error) {
+	if database == nil {
+		return []DNSRecord{}, nil
+	}
+	rawStr := strings.TrimSpace(database.GetKeyString(DNSRecordsSettingKey))
+	if rawStr == "" {
+		return []DNSRecord{}, nil
+	}
+	var raw []DNSRecord
+	if err := json.Unmarshal([]byte(rawStr), &raw); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", DNSRecordsSettingKey, err)
+	}
+	return validateDNSRecords(raw)
+}
+
+// ApplyDNSRecordsToZone atomically replaces all A records in zone with
+// <host>.<domain> entries from records.
+func ApplyDNSRecordsToZone(zone *rcndns.ZoneStore, domain string, records []DNSRecord) {
+	normDomain := rcndns.NormalizeName(domain)
+	if zone == nil || normDomain == "" {
+		return
+	}
+	zoneRecords := make([]rcndns.Record, 0, len(records))
+	for _, rec := range records {
+		ip, err := parseDNSRecordAddress(rec.Address)
+		if err != nil {
+			continue
+		}
+		fqdn := rec.Host + "." + normDomain
+		zoneRecords = append(zoneRecords, rcndns.ARecord(fqdn, rcndns.DefaultServiceTTL, ip))
+	}
+	zone.ReplaceAllRecords(zoneRecords)
+}
+
+func (h *ApiHandler) dnsRecords(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		records, err := LoadDNSRecords(h.db)
+		if err != nil {
+			log.Printf("Failed to load persisted DNS records: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to load DNS records")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(records); err != nil {
+			log.Printf("Failed to encode DNS records response: %v", err)
+		}
+
+	case http.MethodPost:
+		var req []DNSRecord
+		if err := decodeStrictJSONBody(r, maxDNSBodyBytes, &req, true); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req == nil {
+			writeJSONError(w, http.StatusBadRequest, "DNS records payload must be a JSON array")
+			return
+		}
+
+		canonical, err := validateDNSRecords(req)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		encoded, err := json.Marshal(canonical)
+		if err != nil {
+			log.Printf("Failed to marshal canonical DNS records: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to encode DNS records")
+			return
+		}
+
+		h.dnsMu.Lock()
+		defer h.dnsMu.Unlock()
+
+		if err := h.db.PutKey(DNSRecordsSettingKey, string(encoded)); err != nil {
+			log.Printf("Failed to persist DNS records: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "failed to persist DNS records")
+			return
+		}
+		if zone, domain := h.dnsZoneRef(); zone != nil && domain != "" {
+			ApplyDNSRecordsToZone(zone, domain, canonical)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(canonical); err != nil {
+			log.Printf("Failed to encode updated DNS records response: %v", err)
+		}
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
 func (h *ApiHandler) registerApiPaths(r *mux.Router) {
 	r.HandleFunc("/api/v1/health", h.health)
 	r.HandleFunc("/api/v1/status", h.status)
 	r.HandleFunc("/api/v1/peers", h.peers)
 	r.HandleFunc("/api/v1/settings", h.settings)
 	r.HandleFunc("/api/v1/nat", h.natMappings)
+	r.HandleFunc("/api/v1/dns", h.dnsRecords)
 }
 
 // NewApiHandler creates an ApiHandler backed by database. If r is non-nil, the

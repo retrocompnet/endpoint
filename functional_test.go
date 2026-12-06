@@ -23,13 +23,16 @@ import (
 
 	"retrocomp.network/coord/server"
 	"retrocomp.network/coord/store"
+	"retrocomp.network/coord/stun"
 	"retrocomp.network/endpoint/controllers"
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
+	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
+	"retrocomp.network/relay"
 )
 
 func startFunctionalEndpoint(t *testing.T) (*httptest.Server, *db.Database, *nat.MemoryBackend) {
@@ -47,7 +50,7 @@ func startFunctionalEndpoint(t *testing.T) (*httptest.Server, *db.Database, *nat
 	})
 
 	natBackend := nat.NewMemoryBackend()
-	srv := httptest.NewServer(newRouter(database, nil, natBackend))
+	srv := httptest.NewServer(newRouter(database, nil, nil, natBackend, nil, ""))
 	t.Cleanup(srv.Close)
 	return srv, database, natBackend
 }
@@ -433,7 +436,7 @@ func TestEndpointLiveSyncAndPeersAPI(t *testing.T) {
 	}
 
 	natBackend := nat.NewMemoryBackend()
-	httpSrv := httptest.NewServer(newRouter(database, s, natBackend))
+	httpSrv := httptest.NewServer(newRouter(database, s, nil, natBackend, nil, ""))
 	t.Cleanup(httpSrv.Close)
 	httpClient := httpSrv.Client()
 
@@ -723,6 +726,337 @@ func TestEndpointRunWithCoordAndGracefulShutdown(t *testing.T) {
 	}
 
 	cancel()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("run() exited with error after graceful cancellation: %v", err)
+	}
+}
+
+func TestEndpointDNSAPIAndLiveUDP(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Start a central RCN DNS server to verify upstream forwarding as well.
+	centralConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.ListenPacket(central DNS) error: %v", err)
+	}
+	centralSrv := rcndns.NewServer(rcndns.Config{Zone: rcndns.NewCentralRCNZone()})
+	centralCtx, cancelCentral := context.WithCancel(ctx)
+	var centralWG sync.WaitGroup
+	centralWG.Add(1)
+	go func() {
+		defer centralWG.Done()
+		_ = centralSrv.Serve(centralCtx, centralConn) // Exits cleanly on cancelCentral.
+	}()
+	t.Cleanup(func() {
+		cancelCentral()
+		if closeErr := centralConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("centralConn.Close() error: %v", closeErr)
+		}
+		centralWG.Wait()
+	})
+
+	// Pick a free loopback port for the endpoint HTTP server.
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(probe) error: %v", err)
+	}
+	httpAddr := probeLis.Addr().String()
+	if err := probeLis.Close(); err != nil {
+		t.Fatalf("probeLis.Close() error: %v", err)
+	}
+
+	dnsReady := make(chan string, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- run(runCtx, logger, endpointConfig{
+			listen:          httpAddr,
+			dataPath:        t.TempDir(),
+			wgIface:         "wg0",
+			lanIface:        "eth0",
+			natTable:        "rcn_nat",
+			dnsListen:       "127.0.0.1:0",
+			dnsDomain:       "bob.user.i.retrocomp.network.",
+			upstreamDNS:     centralConn.LocalAddr().String(),
+			dnsReady:        dnsReady,
+			useMockBackends: true,
+		})
+	}()
+
+	var dnsAddr string
+	select {
+	case dnsAddr = <-dnsReady:
+	case err := <-runErrCh:
+		t.Fatalf("run() exited before DNS server started: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for endpoint DNS server")
+	}
+
+	// Wait for HTTP server readiness.
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, getErr := client.Get("http://" + httpAddr + "/api/v1/health")
+		if getErr == nil {
+			_ = resp.Body.Close() // Best-effort close during readiness poll.
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ready {
+		cancelRun()
+		t.Fatal("endpoint HTTP server failed to become ready within timeout")
+	}
+
+	// 1. GET /api/v1/dns initially returns empty JSON array.
+	code, _, body := httpGetBody(t, client, "http://"+httpAddr+"/api/v1/dns")
+	if code != http.StatusOK || strings.TrimSpace(string(body)) != "[]" {
+		t.Fatalf("GET /api/v1/dns (initial) = (%d, %q), want (200, \"[]\")", code, string(body))
+	}
+
+	// 2. Reject invalid host label and non-client IP.
+	code, _, _ = httpPostJSON(t, client, "http://"+httpAddr+"/api/v1/dns", `[{"host":"-bad","address":"10.128.0.2"}]`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/dns (bad host) status = %d, want 400", code)
+	}
+	code, _, _ = httpPostJSON(t, client, "http://"+httpAddr+"/api/v1/dns", `[{"host":"bbs","address":"10.253.0.2"}]`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/dns (non-client IP) status = %d, want 400", code)
+	}
+
+	// 3. POST valid local DNS A record and confirm GET returns it.
+	code, _, body = httpPostJSON(t, client, "http://"+httpAddr+"/api/v1/dns", `[{"host":"crystaldragon","address":"10.128.0.2"}]`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/v1/dns status = %d, want 200; body=%q", code, string(body))
+	}
+	code, _, body = httpGetBody(t, client, "http://"+httpAddr+"/api/v1/dns")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/dns status = %d, want 200", code)
+	}
+	var records []controllers.DNSRecord
+	if err := json.Unmarshal(body, &records); err != nil {
+		t.Fatalf("unmarshal GET /api/v1/dns: %v", err)
+	}
+	wantRecords := []controllers.DNSRecord{{Host: "crystaldragon", Address: "10.128.0.2"}}
+	if !slices.Equal(records, wantRecords) {
+		t.Fatalf("GET /api/v1/dns = %+v, want %+v", records, wantRecords)
+	}
+
+	// 4. Live UDP DNS query resolves the posted A record immediately.
+	ips, rcode, err := rcndns.QueryA(ctx, dnsAddr, "crystaldragon.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(crystaldragon) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{keytable.IPv4(10, 128, 0, 2)}) {
+		t.Fatalf("QueryA(crystaldragon) = (%v, %d), want ([10.128.0.2], NOERROR)", ips, rcode)
+	}
+
+	// 5. Non-local service query forwards upstream to central RCN DNS.
+	ips, rcode, err = rcndns.QueryA(ctx, dnsAddr, "mgmt.svc.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(mgmt) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{keytable.RPCServerIP}) {
+		t.Fatalf("QueryA(mgmt) = (%v, %d), want ([%s], NOERROR)", ips, rcode, keytable.FormatIPv4(keytable.RPCServerIP))
+	}
+
+	cancelRun()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("run() exited with error after graceful cancellation: %v", err)
+	}
+}
+
+func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Start a real loopback coord server.
+	signer, err := keytable.GenerateSignerV1("coord-traversal-func-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "coord-pub.json")
+	if err := keytable.SavePublicKeyV1(pubPath, signer.PublicKeyV1()); err != nil {
+		t.Fatalf("SavePublicKeyV1() error: %v", err)
+	}
+	coordStore, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	coordSrv, err := server.New(coordStore, functionalNoopAuth{})
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+	grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(grpc) error: %v", err)
+	}
+	grpcServer := grpc.NewServer()
+	coordSrv.Register(grpcServer)
+	grpcDone := make(chan struct{})
+	go func() {
+		defer close(grpcDone)
+		// Stops cleanly via GracefulStop in cleanup.
+		_ = grpcServer.Serve(grpcLis)
+	}()
+	t.Cleanup(func() {
+		grpcServer.GracefulStop()
+		<-grpcDone
+	})
+
+	// Start a real loopback STUN server.
+	stunPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(stun) error: %v", err)
+	}
+	stunUDP, ok := stunPC.(*net.UDPConn)
+	if !ok {
+		_ = stunPC.Close() // Non-UDP listener cannot serve STUN.
+		t.Fatal("ListenPacket(stun) did not return *net.UDPConn")
+	}
+	stunSrv := stun.NewServer()
+	stunCtx, cancelSTUN := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		_ = stunSrv.Serve(stunCtx, stunUDP) // Exits cleanly on cancelSTUN.
+	}()
+
+	// Start a real loopback blind relay server.
+	relayPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		cancelSTUN()
+		_ = stunUDP.Close()
+		bgWG.Wait()
+		t.Fatalf("ListenPacket(relay) error: %v", err)
+	}
+	relaySrv, err := relay.NewServer(relay.Config{PeerTTL: time.Minute})
+	if err != nil {
+		cancelSTUN()
+		_ = stunUDP.Close()
+		_ = relayPC.Close()
+		bgWG.Wait()
+		t.Fatalf("relay.NewServer() error: %v", err)
+	}
+	relayCtx, cancelRelay := context.WithCancel(ctx)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		_ = relaySrv.Serve(relayCtx, relayPC) // Exits cleanly on cancelRelay.
+	}()
+	t.Cleanup(func() {
+		cancelSTUN()
+		cancelRelay()
+		if closeErr := stunUDP.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("stunUDP.Close() error: %v", closeErr)
+		}
+		if closeErr := relayPC.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("relayPC.Close() error: %v", closeErr)
+		}
+		bgWG.Wait()
+	})
+
+	// Reserve an ephemeral loopback HTTP port for run().
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(probe) error: %v", err)
+	}
+	httpAddr := probeLis.Addr().String()
+	if err := probeLis.Close(); err != nil {
+		t.Fatalf("probeLis.Close() error: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- run(runCtx, logger, endpointConfig{
+			listen:           httpAddr,
+			dataPath:         t.TempDir(),
+			coordAddr:        grpcLis.Addr().String(),
+			coordPubFile:     pubPath,
+			wgIface:          "wg0",
+			lanIface:         "eth0",
+			natTable:         "rcn_nat",
+			pqListen:         "127.0.0.1:0",
+			pqRotateInterval: time.Minute,
+			stunAddr:         stunUDP.LocalAddr().String(),
+			stunInterval:     200 * time.Millisecond,
+			relayAddr:        relayPC.LocalAddr().String(),
+			useMockBackends:  true,
+		})
+	}()
+
+	// Poll /metrics until STUN discovery has completed and the blind relay is connected.
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	var lastMetrics string
+	for time.Now().Before(deadline) {
+		resp, getErr := client.Get("http://" + httpAddr + "/metrics")
+		if getErr == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close() // Best-effort close during readiness poll.
+			if readErr == nil && resp.StatusCode == http.StatusOK {
+				lastMetrics = string(body)
+				if strings.Contains(lastMetrics, "rcn_relay_connected 1\n") &&
+					strings.Contains(lastMetrics, "rcn_relayed_packets_total 0\n") &&
+					!strings.Contains(lastMetrics, "rcn_stun_discoveries 0\n") &&
+					strings.Contains(lastMetrics, "rcn_stun_discoveries ") {
+					ready = true
+					break
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		cancelRun()
+		t.Fatalf("endpoint traversal metrics did not become ready within timeout; last /metrics:\n%s", lastMetrics)
+	}
+
+	// Verify /api/v1/status exposes stun_underlay, relay_connected, and relayed packet counters.
+	code, _, body := httpGetBody(t, client, "http://"+httpAddr+"/api/v1/status")
+	if code != http.StatusOK {
+		cancelRun()
+		t.Fatalf("GET /api/v1/status status = %d, want 200", code)
+	}
+	var st struct {
+		STUNUnderlay       string `json:"stun_underlay"`
+		RelayConnected     bool   `json:"relay_connected"`
+		RelayedPacketsSent uint64 `json:"relayed_packets_sent"`
+		RelayedPacketsRecv uint64 `json:"relayed_packets_recv"`
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		cancelRun()
+		t.Fatalf("unmarshal /api/v1/status: %v", err)
+	}
+	if !strings.HasPrefix(st.STUNUnderlay, "127.0.0.1:") {
+		t.Errorf("GET /api/v1/status stun_underlay = %q, want 127.0.0.1:<port>", st.STUNUnderlay)
+	}
+	if !st.RelayConnected {
+		t.Errorf("GET /api/v1/status relay_connected = false, want true")
+	}
+	if st.RelayedPacketsSent != 0 || st.RelayedPacketsRecv != 0 {
+		t.Errorf("GET /api/v1/status relayed packets = (%d, %d), want (0, 0)", st.RelayedPacketsSent, st.RelayedPacketsRecv)
+	}
+
+	cancelRun()
 	if err := <-runErrCh; err != nil {
 		t.Fatalf("run() exited with error after graceful cancellation: %v", err)
 	}

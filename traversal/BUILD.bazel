@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "traversal",
+    srcs = ["traversal.go"],
+    importpath = "retrocomp.network/endpoint/traversal",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//coord/stun",
+        "//librcn-api:go",
+        "//relay",
+    ],
+)
+
+go_test(
+    name = "traversal_test",
+    srcs = ["traversal_test.go"],
+    deps = [
+        ":traversal",
+        "//coord/server",
+        "//coord/store",
+        "//coord/stun",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "//relay",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//test/bufconn",
+    ],
+)

@@ -21,6 +21,7 @@ package controllers
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -36,7 +37,9 @@ import (
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
 	"retrocomp.network/endpoint/syncer"
+	"retrocomp.network/endpoint/traversal"
 	"retrocomp.network/endpoint/wireguard"
+	rcndns "retrocomp.network/pkg/dns"
 	"retrocomp.network/pkg/keytable"
 )
 
@@ -181,6 +184,14 @@ func (s stubSyncStatusProvider) Status() syncer.SyncStatus {
 	return s.status
 }
 
+type stubTraversalStatusProvider struct {
+	status traversal.Status
+}
+
+func (s stubTraversalStatusProvider) Status() traversal.Status {
+	return s.status
+}
+
 func TestApiHandler_SyncStatusAndPeers(t *testing.T) {
 	t.Parallel()
 
@@ -219,6 +230,18 @@ func TestApiHandler_SyncStatusAndPeers(t *testing.T) {
 		},
 	})
 
+	handler.SetTraversalStatusProvider(stubTraversalStatusProvider{
+		status: traversal.Status{
+			LastUnderlay:       "203.0.113.10:41820",
+			STUNDiscoveries:    4,
+			UnderlayUpdates:    2,
+			RelayConnected:     true,
+			RelayedPacketsSent: 7,
+			RelayedPacketsRecv: 5,
+			RelayedPeersCount:  1,
+		},
+	})
+
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -232,12 +255,19 @@ func TestApiHandler_SyncStatusAndPeers(t *testing.T) {
 		LeaseExpired       bool   `json:"lease_expired"`
 		LeaseExpiresAtUnix int64  `json:"lease_expires_at_unix"`
 		CoordConnected     bool   `json:"coord_connected"`
+		STUNUnderlay       string `json:"stun_underlay"`
+		RelayConnected     bool   `json:"relay_connected"`
+		RelayedPacketsSent uint64 `json:"relayed_packets_sent"`
+		RelayedPacketsRecv uint64 `json:"relayed_packets_recv"`
 	}
 	if err := json.NewDecoder(rec.Body).Decode(&statusResp); err != nil {
 		t.Fatalf("decode /api/v1/status: %v", err)
 	}
 	if statusResp.SyncEpoch != 7 || statusResp.PeerCount != 1 || statusResp.PQPSKPeers != 1 || statusResp.LeaseExpired || statusResp.LeaseExpiresAtUnix != expiresAt.Unix() || !statusResp.CoordConnected {
 		t.Errorf("GET /api/v1/status = %+v, want epoch=7 peer_count=1 pq_psk_peers=1 lease_expired=false expires=%d connected=true", statusResp, expiresAt.Unix())
+	}
+	if statusResp.STUNUnderlay != "203.0.113.10:41820" || !statusResp.RelayConnected || statusResp.RelayedPacketsSent != 7 || statusResp.RelayedPacketsRecv != 5 {
+		t.Errorf("GET /api/v1/status traversal = %+v, want underlay=203.0.113.10:41820 relay_connected=true sent=7 recv=5", statusResp)
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/peers", nil)
@@ -549,6 +579,14 @@ func TestMetricsHandler(t *testing.T) {
 			Connected:    true,
 		},
 	})
+	h.SetTraversalStatusProvider(stubTraversalStatusProvider{
+		status: traversal.Status{
+			STUNDiscoveries:    3,
+			RelayConnected:     true,
+			RelayedPacketsSent: 11,
+			RelayedPacketsRecv: 9,
+		},
+	})
 
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	rec := httptest.NewRecorder()
@@ -569,6 +607,9 @@ func TestMetricsHandler(t *testing.T) {
 		"rcn_lease_expired 0",
 		"rcn_coord_connected 1",
 		"rcn_nat_mapping_count 2",
+		"rcn_stun_discoveries 3",
+		"rcn_relay_connected 1",
+		"rcn_relayed_packets_total 20",
 	}
 	for _, want := range wantLines {
 		if !strings.Contains(body, want+"\n") {
@@ -601,5 +642,102 @@ func TestMetricsHandler(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("POST /metrics status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func TestApiHandler_DNS(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	zone := rcndns.NewZoneStore()
+	h := NewApiHandler(database, nil)
+	h.SetDNSZone(zone, "bob.user.i.retrocomp.network.")
+
+	// 1. Initial GET returns empty JSON array.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/dns", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/dns status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "[]" {
+		t.Fatalf("GET /api/v1/dns = %q, want %q", got, "[]")
+	}
+
+	// 2. Reject invalid labels and non-client IPs with HTTP 400.
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{name: "null_payload", body: `null`},
+		{name: "empty_host", body: `[{"host":"","address":"10.128.0.2"}]`},
+		{name: "leading_hyphen", body: `[{"host":"-bad","address":"10.128.0.2"}]`},
+		{name: "trailing_hyphen", body: `[{"host":"bad-","address":"10.128.0.2"}]`},
+		{name: "dot_in_host", body: `[{"host":"a.b","address":"10.128.0.2"}]`},
+		{name: "uppercase_host", body: `[{"host":"Apple2","address":"10.128.0.2"}]`},
+		{name: "too_long_host", body: `[{"host":"` + strings.Repeat("a", 64) + `","address":"10.128.0.2"}]`},
+		{name: "non_client_mgmt_ip", body: `[{"host":"bbs","address":"10.253.0.2"}]`},
+		{name: "non_client_service_ip", body: `[{"host":"bbs","address":"10.254.254.254"}]`},
+		{name: "ipv6_address", body: `[{"host":"bbs","address":"::1"}]`},
+		{name: "duplicate_entry", body: `[{"host":"bbs","address":"10.128.0.2"},{"host":"bbs","address":"10.128.0.2"}]`},
+		{name: "unknown_field", body: `[{"host":"bbs","address":"10.128.0.2","extra":1}]`},
+	}
+	for _, tt := range badPayloads {
+		t.Run("reject_"+tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(tt.body))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("POST /api/v1/dns (%s) status = %d, want %d; body=%q", tt.name, rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+		})
+	}
+
+	// 3. POST valid records updates SQLite and live ZoneStore atomically.
+	payload := `[{"host":"crystaldragon","address":"10.128.0.2"},{"host":"apple-2","address":"10.128.0.10"}]`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(payload))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/dns status = %d, want %d; body=%q", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	var got []DNSRecord
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode POST /api/v1/dns: %v", err)
+	}
+	want := []DNSRecord{
+		{Host: "apple-2", Address: "10.128.0.10"},
+		{Host: "crystaldragon", Address: "10.128.0.2"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("POST /api/v1/dns = %+v, want %+v", got, want)
+	}
+
+	recs, found := zone.Lookup("crystaldragon.bob.user.i.retrocomp.network.", rcndns.TypeA)
+	if !found || len(recs) != 1 {
+		t.Fatalf("zone.Lookup(crystaldragon) = (%+v, %v), want 1 record", recs, found)
+	}
+	if ip := binary.BigEndian.Uint32(recs[0].RData); ip != keytable.IPv4(10, 128, 0, 2) {
+		t.Errorf("zone crystaldragon IP = %s, want 10.128.0.2", keytable.FormatIPv4(ip))
+	}
+
+	// 4. Replacing with empty array clears both SQLite and live ZoneStore.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(`[]`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/dns ([]) status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if _, found := zone.Lookup("crystaldragon.bob.user.i.retrocomp.network.", rcndns.TypeA); found {
+		t.Error("crystaldragon still in live ZoneStore after clearing /api/v1/dns")
+	}
+
+	// 5. Unsupported HTTP method returns 405.
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/dns", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("DELETE /api/v1/dns status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
 	}
 }

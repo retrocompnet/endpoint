@@ -83,6 +83,7 @@ type Config struct {
 	PendingTTL     time.Duration
 	PeerUDPPort    uint16
 	AddrResolver   func(peer *rcnpb.PeerRecord) string
+	SendPacket     func(peerWGPub [keytable.WGKeySize]byte, directAddr string, pkt []byte) error
 	OnPSKUpdated   func(peerWGPub [keytable.WGKeySize]byte, psk [pqpsk.PSKSize]byte)
 	Now            func() time.Time
 }
@@ -115,6 +116,7 @@ type Daemon struct {
 	pendingTTL     time.Duration
 	peerUDPPort    uint16
 	addrResolver   func(peer *rcnpb.PeerRecord) string
+	sendPacket     func(peerWGPub [keytable.WGKeySize]byte, directAddr string, pkt []byte) error
 	onPSKUpdated   func(peerWGPub [keytable.WGKeySize]byte, psk [pqpsk.PSKSize]byte)
 	now            func() time.Time
 
@@ -172,6 +174,7 @@ func New(cfg Config) (*Daemon, error) {
 		pendingTTL:     pendingTTL,
 		peerUDPPort:    peerUDPPort,
 		addrResolver:   addrResolver,
+		sendPacket:     cfg.SendPacket,
 		onPSKUpdated:   cfg.OnPSKUpdated,
 		now:            nowFn,
 		rotateWake:     make(chan struct{}, 1),
@@ -537,7 +540,7 @@ func (d *Daemon) RotateOnce(conn net.PacketConn) int {
 }
 
 func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK bool) int {
-	if conn == nil {
+	if conn == nil && d.sendPacket == nil {
 		return 0
 	}
 
@@ -569,7 +572,18 @@ func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK bool) int {
 	sent := 0
 	for _, wgPub := range targets {
 		pkt, dstAddr, err := d.InitiatePeer(wgPub)
-		if err != nil || dstAddr == "" {
+		if err != nil {
+			continue
+		}
+		if d.sendPacket != nil {
+			if sendErr := d.sendPacket(wgPub, dstAddr, pkt); sendErr != nil {
+				continue
+			}
+			d.initsSent.Add(1)
+			sent++
+			continue
+		}
+		if dstAddr == "" {
 			continue
 		}
 		udpAddr, err := net.ResolveUDPAddr("udp", dstAddr)

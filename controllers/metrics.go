@@ -39,8 +39,9 @@ const openMetricsContentType = "text/plain; version=0.0.4; charset=utf-8"
 type MetricsHandler struct {
 	db *db.Database
 
-	mu           sync.RWMutex
-	syncProvider SyncStatusProvider
+	mu                sync.RWMutex
+	syncProvider      SyncStatusProvider
+	traversalProvider TraversalStatusProvider
 }
 
 // NewMetricsHandler constructs a MetricsHandler reading persisted state from
@@ -65,6 +66,20 @@ func (h *MetricsHandler) syncStatusProvider() SyncStatusProvider {
 	return h.syncProvider
 }
 
+// SetTraversalStatusProvider updates the TraversalStatusProvider queried by
+// ServeHTTP for STUN and blind-relay metrics.
+func (h *MetricsHandler) SetTraversalStatusProvider(p TraversalStatusProvider) {
+	h.mu.Lock()
+	h.traversalProvider = p
+	h.mu.Unlock()
+}
+
+func (h *MetricsHandler) traversalStatusProvider() TraversalStatusProvider {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.traversalProvider
+}
+
 func boolMetric(v bool) int {
 	if v {
 		return 1
@@ -81,12 +96,15 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		syncEpoch      uint64
-		peerCount      int
-		pqPSKPeers     int
-		leaseExpired   int
-		coordConnected int
-		natCount       int
+		syncEpoch           uint64
+		peerCount           int
+		pqPSKPeers          int
+		leaseExpired        int
+		coordConnected      int
+		natCount            int
+		stunDiscoveries     uint64
+		relayConnected      int
+		relayedPacketsTotal uint64
 	)
 
 	if p := h.syncStatusProvider(); p != nil {
@@ -102,6 +120,13 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				syncEpoch = parsed
 			}
 		}
+	}
+
+	if tp := h.traversalStatusProvider(); tp != nil {
+		ts := tp.Status()
+		stunDiscoveries = ts.STUNDiscoveries
+		relayConnected = boolMetric(ts.RelayConnected)
+		relayedPacketsTotal = ts.RelayedPacketsSent + ts.RelayedPacketsRecv
 	}
 
 	if mappings, err := LoadNATMappings(h.db); err == nil {
@@ -133,6 +158,15 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(&buf, "# HELP rcn_nat_mapping_count Number of configured 1:1 NAT mappings.\n")
 	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_nat_mapping_count gauge\n")
 	_, _ = fmt.Fprintf(&buf, "rcn_nat_mapping_count %d\n", natCount)
+	_, _ = fmt.Fprintf(&buf, "# HELP rcn_stun_discoveries Total number of STUN underlay discoveries completed.\n")
+	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_stun_discoveries counter\n")
+	_, _ = fmt.Fprintf(&buf, "rcn_stun_discoveries %d\n", stunDiscoveries)
+	_, _ = fmt.Fprintf(&buf, "# HELP rcn_relay_connected Whether the blind UDP relay fallback client is currently connected (1 = connected, 0 = disconnected).\n")
+	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relay_connected gauge\n")
+	_, _ = fmt.Fprintf(&buf, "rcn_relay_connected %d\n", relayConnected)
+	_, _ = fmt.Fprintf(&buf, "# HELP rcn_relayed_packets_total Total number of opaque packets sent and received via the blind UDP relay.\n")
+	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relayed_packets_total counter\n")
+	_, _ = fmt.Fprintf(&buf, "rcn_relayed_packets_total %d\n", relayedPacketsTotal)
 
 	w.Header().Set("Content-Type", openMetricsContentType)
 	if r.Method == http.MethodHead {
