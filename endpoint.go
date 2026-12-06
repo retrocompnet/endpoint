@@ -35,6 +35,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -51,6 +52,7 @@ import (
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
 	"retrocomp.network/endpoint/pqdaemon"
+	"retrocomp.network/endpoint/probe"
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/traversal"
 	"retrocomp.network/endpoint/updater"
@@ -119,6 +121,10 @@ type endpointConfig struct {
 	tlsKey           string
 	tlsServerName    string
 	useMockBackends  bool
+	wgBackend        wireguard.Backend
+	probeInterval    time.Duration
+	probePingFn      func(ctx context.Context, lanIP string) bool
+	probeCounterFn   func(ctx context.Context) (map[uint32]uint64, error)
 }
 
 func buildCoordDialOption(cfg endpointConfig) (grpc.DialOption, error) {
@@ -162,13 +168,16 @@ func loggingMiddleware(next http.Handler) http.Handler {
 }
 
 type routerDeps struct {
-	database          *db.Database
-	syncProvider      controllers.SyncStatusProvider
-	traversalProvider controllers.TraversalStatusProvider
-	natBackend        wireguard.NATBackend
-	dnsZone           *rcndns.ZoneStore
-	dnsDomain         string
-	ipAllocClient     rcnpb.IPAllocationClient
+	database           *db.Database
+	syncProvider       controllers.SyncStatusProvider
+	traversalProvider  controllers.TraversalStatusProvider
+	allocStatsProvider controllers.AllocationStatsProvider
+	natBackend         wireguard.NATBackend
+	wgBackend          wireguard.Backend
+	dnsZone            *rcndns.ZoneStore
+	dnsDomain          string
+	ipAllocClient      rcnpb.IPAllocationClient
+	onSettingsChanged  func(mgmtIP, lanMode, dnsZone string)
 }
 
 func newRouter(deps routerDeps) *mux.Router {
@@ -211,9 +220,53 @@ func newRouter(deps routerDeps) *mux.Router {
 		apiHandler.SetDNSZone(deps.dnsZone, deps.dnsDomain)
 	}
 
+	var (
+		reloadMu          sync.Mutex
+		lastAppliedMgmtIP uint32
+	)
+	handleSettingsChanged := func(mgmtIP, lanMode, newDNSZone string) {
+		if deps.dnsZone != nil && newDNSZone != "" {
+			if norm := rcndns.NormalizeName(newDNSZone); norm != "" {
+				deps.dnsZone.SetAuthoritativeZone(norm)
+				dashboardHandler.SetDNSZone(deps.dnsZone, norm)
+				apiHandler.SetDNSZone(deps.dnsZone, norm)
+				if recs, loadErr := controllers.LoadDNSRecords(deps.database); loadErr != nil {
+					log.Printf("Failed to reload persisted DNS records for zone %q: %v", norm, loadErr)
+				} else {
+					controllers.ApplyDNSRecordsToZone(deps.dnsZone, norm, recs)
+				}
+			}
+		}
+		if deps.wgBackend != nil && mgmtIP != "" {
+			if addr, parseErr := netip.ParseAddr(mgmtIP); parseErr == nil && addr.Is4() {
+				b := addr.As4()
+				ip := keytable.IPv4(b[0], b[1], b[2], b[3])
+				if keytable.IsMgmtIP(ip) {
+					reloadMu.Lock()
+					if ip != lastAppliedMgmtIP {
+						if ensureErr := deps.wgBackend.EnsureInterface(ip); ensureErr != nil {
+							log.Printf("Failed to hot-reload WireGuard management IP %s: %v", mgmtIP, ensureErr)
+						} else {
+							lastAppliedMgmtIP = ip
+						}
+					}
+					reloadMu.Unlock()
+				}
+			}
+		}
+		if deps.onSettingsChanged != nil {
+			deps.onSettingsChanged(mgmtIP, lanMode, newDNSZone)
+		}
+	}
+	dashboardHandler.SetOnSettingsChanged(handleSettingsChanged)
+	apiHandler.SetOnSettingsChanged(handleSettingsChanged)
+
 	metricsHandler := controllers.NewMetricsHandler(deps.database, deps.syncProvider)
 	if deps.traversalProvider != nil {
 		metricsHandler.SetTraversalStatusProvider(deps.traversalProvider)
+	}
+	if deps.allocStatsProvider != nil {
+		metricsHandler.SetAllocationStatsProvider(deps.allocStatsProvider)
 	}
 
 	router.PathPrefix("/api/v1/").Handler(apiHandler)
@@ -260,9 +313,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	}
 
 	var wgBackend wireguard.Backend
-	if cfg.useMockBackends {
+	switch {
+	case cfg.wgBackend != nil:
+		wgBackend = cfg.wgBackend
+	case cfg.useMockBackends:
 		wgBackend = wireguard.NewMemoryBackend()
-	} else {
+	default:
 		cmdBackend, initErr := wireguard.NewWGCommandBackend(wgIface, database)
 		if initErr != nil {
 			return fmt.Errorf("initialize wireguard backend: %w", initErr)
@@ -275,7 +331,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	if err != nil {
 		return fmt.Errorf("ensure wireguard keypair: %w", err)
 	}
-	if cfg.useMockBackends {
+	if cfg.useMockBackends || cfg.wgBackend != nil {
 		pubB64 := base64.StdEncoding.EncodeToString(selfPub[:])
 		if err := database.PutKey(wireguard.PublicKeySettingKey, pubB64); err != nil {
 			return fmt.Errorf("persist mock public key: %w", err)
@@ -417,6 +473,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			Backend:    wgBackend,
 			DB:         database,
 			SelfPubKey: selfPub,
+			SelfMLKEM:  mlkemKP,
 		}
 
 		if cfg.relayAddr != "" {
@@ -604,6 +661,35 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		}
 	}
 
+	probePingFn := cfg.probePingFn
+	if probePingFn == nil && cfg.useMockBackends {
+		probePingFn = func(context.Context, string) bool { return true }
+	}
+	probeCounterFn := cfg.probeCounterFn
+	if probeCounterFn == nil && !cfg.useMockBackends && cfg.natTable != "" {
+		probeCounterFn = probe.NFTablesCounterFn(cfg.natTable)
+	}
+	allocProber := probe.New(probe.Config{
+		MappingsProvider: func() []wireguard.NATMapping {
+			mappings, loadErr := controllers.LoadNATMappings(database)
+			if loadErr != nil {
+				logger.Warn("load NAT mappings for allocation prober", "err", loadErr)
+				return nil
+			}
+			return mappings
+		},
+		PingFn:    probePingFn,
+		CounterFn: probeCounterFn,
+		Interval:  cfg.probeInterval,
+	})
+	syncWG.Add(1)
+	go func() {
+		defer syncWG.Done()
+		if probeErr := allocProber.Run(runCtx); probeErr != nil && !errors.Is(probeErr, context.Canceled) {
+			logger.Error("allocation prober exited with error", "err", probeErr)
+		}
+	}()
+
 	lis, err := net.Listen("tcp", cfg.listen)
 	if err != nil {
 		return fmt.Errorf("listen on %q: %w", cfg.listen, err)
@@ -611,13 +697,15 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 
 	server := &http.Server{
 		Handler: newRouter(routerDeps{
-			database:          database,
-			syncProvider:      syncProvider,
-			traversalProvider: traversalProvider,
-			natBackend:        natBackend,
-			dnsZone:           dnsZone,
-			dnsDomain:         dnsDomain,
-			ipAllocClient:     ipAllocClient,
+			database:           database,
+			syncProvider:       syncProvider,
+			traversalProvider:  traversalProvider,
+			allocStatsProvider: allocProber,
+			natBackend:         natBackend,
+			wgBackend:          wgBackend,
+			dnsZone:            dnsZone,
+			dnsDomain:          dnsDomain,
+			ipAllocClient:      ipAllocClient,
 		}),
 		Addr:         cfg.listen,
 		WriteTimeout: 15 * time.Second,

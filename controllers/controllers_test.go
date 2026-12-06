@@ -40,6 +40,7 @@ import (
 
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
+	"retrocomp.network/endpoint/probe"
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/traversal"
 	"retrocomp.network/endpoint/wireguard"
@@ -1302,5 +1303,125 @@ func TestDashboardHandler_HTMXSettingsAndIPRequest(t *testing.T) {
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("GET %s status = %d, want %d", path, rec.Code, http.StatusMethodNotAllowed)
 		}
+	}
+}
+
+type stubAllocationStatsProvider struct {
+	stats []probe.AllocationStats
+}
+
+func (s stubAllocationStatsProvider) Snapshot() []probe.AllocationStats {
+	return s.stats
+}
+
+func TestMetricsHandler_AllocationStats(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	h := NewMetricsHandler(database, nil)
+	h.SetAllocationStatsProvider(stubAllocationStatsProvider{
+		stats: []probe.AllocationStats{
+			{
+				OverlayIP:  keytable.IPv4(10, 128, 0, 5),
+				LocalLANIP: "192.168.1.5",
+				PingsOK:    7,
+				PingsTotal: 10,
+				RxPackets:  420,
+			},
+			{
+				OverlayIP:  keytable.IPv4(10, 128, 0, 9),
+				LocalLANIP: "192.168.1.9",
+				PingsOK:    0,
+				PingsTotal: 3,
+				RxPackets:  0,
+			},
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	body := rec.Body.String()
+	wantLines := []string{
+		`rcn_allocation_pings_ok{ip="10.128.0.5"} 7`,
+		`rcn_allocation_pings_ok{ip="10.128.0.9"} 0`,
+		`rcn_allocation_pings_total{ip="10.128.0.5"} 10`,
+		`rcn_allocation_pings_total{ip="10.128.0.9"} 3`,
+		`rcn_allocation_rx_packets{ip="10.128.0.5"} 420`,
+		`rcn_allocation_rx_packets{ip="10.128.0.9"} 0`,
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("GET /metrics missing line %q in:\n%s", want, body)
+		}
+	}
+}
+
+func TestSettingsChangedHooks(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+
+	var (
+		apiCalls                   int
+		apiMgmt, apiLAN, apiDNS    string
+		dashCalls                  int
+		dashMgmt, dashLAN, dashDNS string
+	)
+
+	apiHandler := NewApiHandler(database, nil)
+	apiHandler.SetOnSettingsChanged(func(mgmtIP, lanMode, dnsZone string) {
+		apiCalls++
+		apiMgmt, apiLAN, apiDNS = mgmtIP, lanMode, dnsZone
+	})
+
+	// Invalid API POST must NOT invoke hook.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(`{"mgmt_ip":"192.168.1.1"}`))
+	rec := httptest.NewRecorder()
+	apiHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || apiCalls != 0 {
+		t.Fatalf("invalid API settings POST = (code=%d, calls=%d), want (400, 0)", rec.Code, apiCalls)
+	}
+
+	// Valid API POST invokes hook with persisted settings.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(`{"mgmt_ip":"10.253.0.12","lan_mode":"nat","dns_zone":"alice.user.i.retrocomp.network."}`))
+	rec = httptest.NewRecorder()
+	apiHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid API settings POST status = %d, want 200", rec.Code)
+	}
+	if apiCalls != 1 || apiMgmt != "10.253.0.12" || apiLAN != "nat" || apiDNS != "alice.user.i.retrocomp.network." {
+		t.Errorf("API OnSettingsChanged = (calls=%d, mgmt=%q, lan=%q, dns=%q), want (1, 10.253.0.12, nat, alice.user.i.retrocomp.network.)", apiCalls, apiMgmt, apiLAN, apiDNS)
+	}
+
+	dh := NewDashboardHandler(database, os.DirFS(".."))
+	dh.SetOnSettingsChanged(func(mgmtIP, lanMode, dnsZone string) {
+		dashCalls++
+		dashMgmt, dashLAN, dashDNS = mgmtIP, lanMode, dnsZone
+	})
+	router := mux.NewRouter()
+	dh.RegisterPages(router)
+
+	// Invalid UI POST must NOT invoke hook.
+	rec = postFormRequest(router, "/ui/settings", url.Values{"mgmt_ip": {"10.128.0.1"}})
+	if rec.Code != http.StatusOK || dashCalls != 0 {
+		t.Fatalf("invalid UI settings POST = (code=%d, calls=%d), want (200, 0)", rec.Code, dashCalls)
+	}
+
+	// Valid UI POST invokes hook with updated persisted values.
+	rec = postFormRequest(router, "/ui/settings", url.Values{
+		"mgmt_ip":  {"10.253.0.13"},
+		"lan_mode": {"static"},
+		"dns_zone": {"carol.user.i.retrocomp.network."},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-success") {
+		t.Fatalf("valid UI settings POST = (code=%d, body=%q), want 200 alert-success", rec.Code, rec.Body.String())
+	}
+	if dashCalls != 1 || dashMgmt != "10.253.0.13" || dashLAN != "static" || dashDNS != "carol.user.i.retrocomp.network." {
+		t.Errorf("UI OnSettingsChanged = (calls=%d, mgmt=%q, lan=%q, dns=%q), want (1, 10.253.0.13, static, carol.user.i.retrocomp.network.)", dashCalls, dashMgmt, dashLAN, dashDNS)
 	}
 }

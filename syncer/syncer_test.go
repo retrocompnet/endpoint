@@ -20,12 +20,14 @@
 package syncer_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +42,7 @@ import (
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
+	"retrocomp.network/pkg/pqpsk"
 )
 
 type testClock struct {
@@ -721,4 +724,223 @@ func TestSyncer_EnsureInterfaceAndEndpointOverride(t *testing.T) {
 	if err := s.ReapplyPeers(); !errors.Is(err, keytable.ErrLeaseExpired) {
 		t.Errorf("ReapplyPeers(expired) error = %v, want %v", err, keytable.ErrLeaseExpired)
 	}
+}
+
+type staticNodeAuth struct {
+	nodeID uint64
+}
+
+func (a staticNodeAuth) AuthenticateNode(_ context.Context) (uint64, error) {
+	return a.nodeID, nil
+}
+
+type countingCoordClient struct {
+	rcnpb.CoordinationClient
+	registerCalls atomic.Int64
+}
+
+func (c *countingCoordClient) RegisterMLKEMKey(ctx context.Context, in *rcnpb.RegisterMLKEMKeyRequest, opts ...grpc.CallOption) (*rcnpb.RegisterMLKEMKeyResponse, error) {
+	c.registerCalls.Add(1)
+	return c.CoordinationClient.RegisterMLKEMKey(ctx, in, opts...)
+}
+
+func startTestCoordWithAuth(t *testing.T, leaseTTL time.Duration, nodeAuth server.NodeAuthenticator) *coordEnv {
+	t.Helper()
+
+	clk := newTestClock()
+	signer, err := keytable.GenerateSignerV1("coord-syncer-mlkem-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+	st, err := store.NewMemoryStore(signer, leaseTTL, clk.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+	srv, err := server.New(st, nodeAuth, server.WithClock(clk.Now))
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+
+	lis := bufconn.Listen(1024 * 1024)
+	grpcServer := grpc.NewServer()
+	srv.Register(grpcServer)
+
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		if serveErr := grpcServer.Serve(lis); serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
+			return
+		}
+	}()
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		grpcServer.Stop()
+		_ = lis.Close() // Best-effort cleanup on dial failure.
+		<-serveDone
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn.Close() error: %v", err)
+		}
+		grpcServer.GracefulStop()
+		if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("lis.Close() error: %v", err)
+		}
+		<-serveDone
+	})
+
+	return &coordEnv{
+		clock:    clk,
+		signer:   signer,
+		verifier: verifier,
+		store:    st,
+		client:   rcnpb.NewCoordinationClient(conn),
+	}
+}
+
+func TestSyncer_AutoRegisterMLKEMKey(t *testing.T) {
+	t.Parallel()
+
+	t.Run("matching_commitment_registers_automatically", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoordWithAuth(t, 30*time.Minute, staticNodeAuth{nodeID: 1})
+		countingClient := &countingCoordClient{CoordinationClient: env.client}
+
+		backend := wireguard.NewMemoryBackend()
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair() error: %v", err)
+		}
+		mlkemKP, err := pqpsk.GenerateKeyPair()
+		if err != nil {
+			t.Fatalf("pqpsk.GenerateKeyPair() error: %v", err)
+		}
+
+		// Enroll node 1 and record ONLY its in-person 32-byte SHA-256 commitment.
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.SetMLKEMCommitment(1, mlkemKP.CommitmentSHA256()); err != nil {
+			t.Fatalf("SetMLKEMCommitment(1) error: %v", err)
+		}
+
+		s, err := syncer.New(syncer.Config{
+			Client:     countingClient,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			SelfMLKEM:  mlkemKP,
+			Now:        env.clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		// First sync sees epoch 2 (commitment only) and automatically triggers RegisterMLKEMKey -> epoch 3.
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce() error: %v", err)
+		}
+		if err := s.WaitForEpoch(ctx, 3); err != nil {
+			t.Fatalf("WaitForEpoch(3) after auto-registration error: %v", err)
+		}
+
+		if got := countingClient.registerCalls.Load(); got != 1 {
+			t.Errorf("RegisterMLKEMKey call count = %d, want 1", got)
+		}
+
+		peers, err := env.store.ListPeers()
+		if err != nil {
+			t.Fatalf("store.ListPeers() error: %v", err)
+		}
+		if len(peers) != 1 {
+			t.Fatalf("len(ListPeers()) = %d, want 1", len(peers))
+		}
+		if len(peers[0].MlkemPublicKey) != pqpsk.MLKEM1024PublicKeySize {
+			t.Fatalf("registered MlkemPublicKey len = %d, want %d", len(peers[0].MlkemPublicKey), pqpsk.MLKEM1024PublicKeySize)
+		}
+		if !bytes.Equal(peers[0].MlkemPublicKey, mlkemKP.EncapsulationKeyBytes()) {
+			t.Error("registered MlkemPublicKey bytes do not match local ML-KEM-1024 key")
+		}
+
+		// Subsequent epochs must not redundantly re-call RegisterMLKEMKey.
+		if _, err := env.store.RefreshLease(); err != nil {
+			t.Fatalf("RefreshLease() error: %v", err)
+		}
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce(epoch 4) error: %v", err)
+		}
+		if got := countingClient.registerCalls.Load(); got != 1 {
+			t.Errorf("RegisterMLKEMKey call count after subsequent epoch = %d, want 1", got)
+		}
+	})
+
+	t.Run("mismatched_commitment_does_not_call_rpc", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoordWithAuth(t, 30*time.Minute, staticNodeAuth{nodeID: 1})
+		countingClient := &countingCoordClient{CoordinationClient: env.client}
+
+		backend := wireguard.NewMemoryBackend()
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair() error: %v", err)
+		}
+		localKP, err := pqpsk.GenerateKeyPair()
+		if err != nil {
+			t.Fatalf("pqpsk.GenerateKeyPair(local) error: %v", err)
+		}
+		differentKP, err := pqpsk.GenerateKeyPair()
+		if err != nil {
+			t.Fatalf("pqpsk.GenerateKeyPair(different) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.SetMLKEMCommitment(1, differentKP.CommitmentSHA256()); err != nil {
+			t.Fatalf("SetMLKEMCommitment(different) error: %v", err)
+		}
+
+		s, err := syncer.New(syncer.Config{
+			Client:     countingClient,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			SelfMLKEM:  localKP,
+			Now:        env.clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce() error: %v", err)
+		}
+		if got := s.Status().Epoch; got != 2 {
+			t.Fatalf("Status().Epoch = %d, want 2", got)
+		}
+		if got := countingClient.registerCalls.Load(); got != 0 {
+			t.Errorf("RegisterMLKEMKey call count with mismatched commitment = %d, want 0", got)
+		}
+	})
 }

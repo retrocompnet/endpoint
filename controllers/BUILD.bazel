@@ -9,10 +9,14 @@ go_library(
         "metrics.go",
     ],
     importpath = "retrocomp.network/endpoint/controllers",
-    visibility = ["//endpoint:__pkg__"],
+    visibility = [
+        "//endpoint:__pkg__",
+        "//testing/mockmesh:__pkg__",
+    ],
     deps = [
         "//endpoint/db",
         "//endpoint/nat",
+        "//endpoint/probe",
         "//endpoint/syncer",
         "//endpoint/traversal",
         "//endpoint/wireguard",
@@ -31,6 +35,7 @@ go_test(
     deps = [
         "//endpoint/db",
         "//endpoint/nat",
+        "//endpoint/probe",
         "//endpoint/syncer",
         "//endpoint/traversal",
         "//endpoint/wireguard",

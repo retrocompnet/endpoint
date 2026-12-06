@@ -10,6 +10,7 @@ go_library(
         "//endpoint/wireguard",
         "//librcn-api:go",
         "//pkg/keytable",
+        "//pkg/pqpsk",
         "@org_golang_google_protobuf//proto",
     ],
 )
@@ -28,6 +29,7 @@ go_test(
         "//endpoint/wireguard",
         "//librcn-api:go",
         "//pkg/keytable",
+        "//pkg/pqpsk",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_grpc//test/bufconn",

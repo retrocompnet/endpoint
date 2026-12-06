@@ -1591,3 +1591,171 @@ func TestEndpointHTMXEndToEndWorkflow(t *testing.T) {
 		t.Errorf("GET /api/v1/settings = %+v, want persisted HTMX settings", gotSettings)
 	}
 }
+
+func TestEndpointLiveSettingsHotReloadAndAllocationMetrics(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(probe) error: %v", err)
+	}
+	httpAddr := probeLis.Addr().String()
+	if err := probeLis.Close(); err != nil {
+		t.Fatalf("probeLis.Close() error: %v", err)
+	}
+
+	wgBackend := wireguard.NewMemoryBackend()
+	dnsReady := make(chan string, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	const (
+		allocIPStr = "10.128.0.77"
+		lanIPStr   = "192.168.77.10"
+	)
+	allocIP := keytable.IPv4(10, 128, 0, 77)
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- run(runCtx, logger, endpointConfig{
+			listen:          httpAddr,
+			dataPath:        t.TempDir(),
+			wgIface:         "wg0",
+			lanIface:        "eth0",
+			natTable:        "rcn_nat",
+			dnsListen:       "127.0.0.1:0",
+			dnsDomain:       "bob.user.i.retrocomp.network.",
+			dnsReady:        dnsReady,
+			useMockBackends: true,
+			wgBackend:       wgBackend,
+			probeInterval:   25 * time.Millisecond,
+			probePingFn: func(_ context.Context, ip string) bool {
+				return ip == lanIPStr
+			},
+			probeCounterFn: func(_ context.Context) (map[uint32]uint64, error) {
+				return map[uint32]uint64{allocIP: 123}, nil
+			},
+		})
+	}()
+
+	var dnsAddr string
+	select {
+	case dnsAddr = <-dnsReady:
+	case err := <-runErrCh:
+		t.Fatalf("run() exited before DNS server started: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for endpoint DNS server")
+	}
+
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, getErr := client.Get("http://" + httpAddr + "/api/v1/health")
+		if getErr == nil {
+			_ = resp.Body.Close() // Best-effort close during readiness poll.
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ready {
+		cancelRun()
+		t.Fatal("endpoint HTTP server failed to become ready within timeout")
+	}
+
+	// 1. Add a local DNS A record under initial zone and verify live UDP resolution.
+	code, _, body := httpPostJSON(t, client, "http://"+httpAddr+"/api/v1/dns", `[{"host":"bbs","address":"10.128.0.77"}]`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/v1/dns status = %d, want 200; body=%q", code, string(body))
+	}
+	ips, rcode, err := rcndns.QueryA(ctx, dnsAddr, "bbs.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(initial zone) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{allocIP}) {
+		t.Fatalf("QueryA(initial zone) = (%v, %d), want ([%s], NOERROR)", ips, rcode, allocIPStr)
+	}
+
+	// 2. Hot-reload dns_zone and mgmt_ip via POST /api/v1/settings without restart.
+	code, _, body = httpPostJSON(t, client, "http://"+httpAddr+"/api/v1/settings", `{"mgmt_ip":"10.253.0.44","dns_zone":"alice.user.i.retrocomp.network."}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/v1/settings status = %d, want 200; body=%q", code, string(body))
+	}
+
+	// Live UDP query resolves the record under the new dns_zone immediately!
+	ips, rcode, err = rcndns.QueryA(ctx, dnsAddr, "bbs.alice.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(reloaded zone) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{allocIP}) {
+		t.Fatalf("QueryA(reloaded zone) = (%v, %d), want ([%s], NOERROR)", ips, rcode, allocIPStr)
+	}
+	// Old zone FQDN no longer resolves.
+	_, oldRcode, err := rcndns.QueryA(ctx, dnsAddr, "bbs.bob.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(old zone) error: %v", err)
+	}
+	if oldRcode != rcndns.RcodeNXDomain {
+		t.Errorf("QueryA(old zone) rcode = %d, want NXDOMAIN (%d)", oldRcode, rcndns.RcodeNXDomain)
+	}
+
+	// WireGuard backend management IP updated immediately.
+	if got, want := wgBackend.InterfaceMgmtIP(), keytable.IPv4(10, 253, 0, 44); got != want {
+		t.Errorf("wgBackend.InterfaceMgmtIP() = %s, want %s", keytable.FormatIPv4(got), keytable.FormatIPv4(want))
+	}
+
+	// 3. Hot-reload via HTMX POST /ui/settings also updates live DNS zone and mgmt_ip.
+	code, _, body = httpPostForm(t, client, "http://"+httpAddr+"/ui/settings", url.Values{
+		"mgmt_ip":  {"10.253.0.55"},
+		"dns_zone": {"carol.user.i.retrocomp.network."},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), "alert-success") {
+		t.Fatalf("POST /ui/settings = (%d, %q), want 200 alert-success", code, string(body))
+	}
+	ips, rcode, err = rcndns.QueryA(ctx, dnsAddr, "bbs.carol.user.i.retrocomp.network.")
+	if err != nil {
+		t.Fatalf("QueryA(ui reloaded zone) error: %v", err)
+	}
+	if rcode != rcndns.RcodeNoError || !slices.Equal(ips, []uint32{allocIP}) {
+		t.Fatalf("QueryA(ui reloaded zone) = (%v, %d), want ([%s], NOERROR)", ips, rcode, allocIPStr)
+	}
+	if got, want := wgBackend.InterfaceMgmtIP(), keytable.IPv4(10, 253, 0, 55); got != want {
+		t.Errorf("wgBackend.InterfaceMgmtIP() after /ui/settings = %s, want %s", keytable.FormatIPv4(got), keytable.FormatIPv4(want))
+	}
+
+	// 4. Configure a 1:1 NAT mapping and verify allocation metrics appear on GET /metrics.
+	code, _, body = httpPostJSON(t, client, "http://"+httpAddr+"/api/v1/nat", `[{"overlay_client_ip":"10.128.0.77","local_lan_ip":"192.168.77.10"}]`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/v1/nat status = %d, want 200; body=%q", code, string(body))
+	}
+
+	var lastMetrics string
+	metricsReady := false
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _, mBody := httpGetBody(t, client, "http://"+httpAddr+"/metrics")
+		lastMetrics = string(mBody)
+		if strings.Contains(lastMetrics, `rcn_allocation_pings_ok{ip="10.128.0.77"} `) &&
+			strings.Contains(lastMetrics, `rcn_allocation_pings_total{ip="10.128.0.77"} `) &&
+			strings.Contains(lastMetrics, `rcn_allocation_rx_packets{ip="10.128.0.77"} 123`+"\n") {
+			metricsReady = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !metricsReady {
+		t.Errorf("GET /metrics missing expected allocation metrics:\n%s", lastMetrics)
+	}
+
+	cancelRun()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("run() exited with error after graceful cancellation: %v", err)
+	}
+}

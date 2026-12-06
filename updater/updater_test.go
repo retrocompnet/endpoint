@@ -20,11 +20,58 @@
 package updater
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
+
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/keytable"
 )
+
+func genSeed(t *testing.T) uint64 {
+	t.Helper()
+	var seed uint64
+	if raw := os.Getenv("RCN_GEN_SEED"); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 0, 64)
+		if err != nil {
+			t.Fatalf("parse RCN_GEN_SEED=%q: %v", raw, err)
+		}
+		seed = parsed
+	} else {
+		seed = uint64(time.Now().UnixNano())
+	}
+	t.Logf("generative seed=%d (reproduce with RCN_GEN_SEED=%d)", seed, seed)
+	return seed
+}
+
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		t.Fatalf("os.ReadDir(%q) error: %v", dir, err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("stagingDir %q must remain empty on verification failure, found %v", dir, names)
+	}
+}
 
 func TestCheckOnce(t *testing.T) {
 	t.Parallel()
@@ -91,4 +138,443 @@ func TestCheckOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDownloadAndStage_ValidAndAttackRejections(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("ota-authority-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	rogueSigner, err := keytable.GenerateSignerV1("ota-rogue-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1(rogue) error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	artifact := []byte("#!/bin/sh\necho rcn-endpoint-v1.2.3\n")
+	validManifest, err := SignReleaseManifest(signer, "v1.2.3", "endpoint-linux-arm64", artifact)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+	validManifestJSON, err := json.Marshal(validManifest)
+	if err != nil {
+		t.Fatalf("json.Marshal(manifest) error: %v", err)
+	}
+
+	t.Run("valid_signed_manifest_stages_atomically", func(t *testing.T) {
+		t.Parallel()
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(validManifestJSON) // Test fixture response writer.
+		})
+		mux.HandleFunc("/endpoint.bin", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(artifact) // Test fixture response writer.
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+		gotManifest, stagedPath, err := DownloadAndStage(
+			t.Context(),
+			srv.Client(),
+			verifier,
+			srv.URL+"/manifest.json",
+			srv.URL+"/endpoint.bin",
+			stagingDir,
+		)
+		if err != nil {
+			t.Fatalf("DownloadAndStage(valid) unexpected error: %v", err)
+		}
+
+		wantPath := filepath.Join(stagingDir, StagedArtifactFilename)
+		if stagedPath != wantPath {
+			t.Errorf("stagedPath = %q, want %q", stagedPath, wantPath)
+		}
+		if gotManifest.Version != "v1.2.3" || gotManifest.ArtifactName != "endpoint-linux-arm64" {
+			t.Errorf("gotManifest = %+v, want v1.2.3 / endpoint-linux-arm64", gotManifest)
+		}
+
+		stagedBytes, err := os.ReadFile(stagedPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error: %v", stagedPath, err)
+		}
+		if !bytes.Equal(stagedBytes, artifact) {
+			t.Errorf("staged artifact bytes mismatch: got %q, want %q", stagedBytes, artifact)
+		}
+		info, err := os.Stat(stagedPath)
+		if err != nil {
+			t.Fatalf("Stat(%q) error: %v", stagedPath, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o755 {
+			t.Errorf("staged file mode = %o, want 0755", perm)
+		}
+
+		// Verify CheckAndStageRelease integrates cleanly with GitHub-style release metadata.
+		var releaseSrv *httptest.Server
+		releaseMux := http.NewServeMux()
+		releaseMux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+			resp := GithubReleaseResult{
+				Name:    "v1.2.3",
+				TagName: "v1.2.3",
+				Assets: []GithubAsset{
+					{Name: "release-manifest.json", BrowserDownloadUrl: releaseSrv.URL + "/manifest.json"},
+					{Name: "endpoint-linux-arm64", BrowserDownloadUrl: releaseSrv.URL + "/endpoint.bin"},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp) // Test fixture response writer.
+		})
+		releaseMux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(validManifestJSON) // Test fixture response writer.
+		})
+		releaseMux.HandleFunc("/endpoint.bin", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(artifact) // Test fixture response writer.
+		})
+		releaseSrv = httptest.NewServer(releaseMux)
+		defer releaseSrv.Close()
+
+		relStaging := filepath.Join(t.TempDir(), "rel-staging")
+		var onStagedCalled bool
+		_, relPath, err := CheckAndStageRelease(t.Context(), Config{
+			ReleaseURL:   releaseSrv.URL + "/releases/latest",
+			ArtifactName: "endpoint-linux-arm64",
+			StagingDir:   relStaging,
+			Verifier:     verifier,
+			Client:       releaseSrv.Client(),
+			OnStaged: func(m *ReleaseManifest, path string) {
+				onStagedCalled = (m.Version == "v1.2.3" && path == filepath.Join(relStaging, StagedArtifactFilename))
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckAndStageRelease() error: %v", err)
+		}
+		if !onStagedCalled || relPath != filepath.Join(relStaging, StagedArtifactFilename) {
+			t.Errorf("CheckAndStageRelease() = (called=%v, path=%q)", onStagedCalled, relPath)
+		}
+	})
+
+	// Build a cross-domain manifest signed under KeyTable's V1DomainContext ("rcn-keytable-v1").
+	crossDomainManifest := *validManifest
+	crossPayload, _, err := canonicalManifestPayload(&crossDomainManifest)
+	if err != nil {
+		t.Fatalf("canonicalManifestPayload() error: %v", err)
+	}
+	ktECDSA, ktMLDSA, err := signer.SignPayloadV1(keytable.V1DomainContext, crossPayload)
+	if err != nil {
+		t.Fatalf("SignPayloadV1(keytable domain) error: %v", err)
+	}
+	crossDomainManifest.ECDSASigB64 = base64.StdEncoding.EncodeToString(ktECDSA)
+	crossDomainManifest.MLDSASigB64 = base64.StdEncoding.EncodeToString(ktMLDSA)
+
+	rogueManifest, err := SignReleaseManifest(rogueSigner, "v1.2.3", "endpoint-linux-arm64", artifact)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest(rogue) error: %v", err)
+	}
+
+	attackCases := []struct {
+		name           string
+		mutateManifest func(m ReleaseManifest) ReleaseManifest
+		mutateArtifact func(a []byte) []byte
+		wantErr        error
+	}{
+		{
+			name:           "tampered_artifact_same_size",
+			mutateManifest: func(m ReleaseManifest) ReleaseManifest { return m },
+			mutateArtifact: func(a []byte) []byte {
+				cp := append([]byte(nil), a...)
+				cp[len(cp)-1] ^= 0x01
+				return cp
+			},
+			wantErr: ErrHashMismatch,
+		},
+		{
+			name:           "tampered_artifact_different_size",
+			mutateManifest: func(m ReleaseManifest) ReleaseManifest { return m },
+			mutateArtifact: func(a []byte) []byte { return append(append([]byte(nil), a...), '!') },
+			wantErr:        ErrSizeMismatch,
+		},
+		{
+			name: "tampered_manifest_version",
+			mutateManifest: func(m ReleaseManifest) ReleaseManifest {
+				m.Version = "v9.9.9"
+				return m
+			},
+			mutateArtifact: func(a []byte) []byte { return a },
+			wantErr:        keytable.ErrInvalidSignature,
+		},
+		{
+			name: "tampered_manifest_artifact_name",
+			mutateManifest: func(m ReleaseManifest) ReleaseManifest {
+				m.ArtifactName = "endpoint-evil"
+				return m
+			},
+			mutateArtifact: func(a []byte) []byte { return a },
+			wantErr:        keytable.ErrInvalidSignature,
+		},
+		{
+			name: "stripped_ecdsa_signature",
+			mutateManifest: func(m ReleaseManifest) ReleaseManifest {
+				m.ECDSASigB64 = ""
+				return m
+			},
+			mutateArtifact: func(a []byte) []byte { return a },
+			wantErr:        keytable.ErrInvalidSignature,
+		},
+		{
+			name: "stripped_mldsa_signature",
+			mutateManifest: func(m ReleaseManifest) ReleaseManifest {
+				m.MLDSASigB64 = ""
+				return m
+			},
+			mutateArtifact: func(a []byte) []byte { return a },
+			wantErr:        keytable.ErrInvalidSignature,
+		},
+		{
+			name: "cross_domain_keytable_signature",
+			mutateManifest: func(ReleaseManifest) ReleaseManifest {
+				return crossDomainManifest
+			},
+			mutateArtifact: func(a []byte) []byte { return a },
+			wantErr:        keytable.ErrInvalidSignature,
+		},
+		{
+			name: "wrong_suite_version",
+			mutateManifest: func(m ReleaseManifest) ReleaseManifest {
+				m.SuiteVersion = int32(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_UNSPECIFIED)
+				return m
+			},
+			mutateArtifact: func(a []byte) []byte { return a },
+			wantErr:        ErrInvalidSuiteVersion,
+		},
+		{
+			name: "unknown_key_id",
+			mutateManifest: func(ReleaseManifest) ReleaseManifest {
+				return *rogueManifest
+			},
+			mutateArtifact: func(a []byte) []byte { return a },
+			wantErr:        keytable.ErrUnknownKeyID,
+		},
+	}
+
+	for _, tc := range attackCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			badManifest := tc.mutateManifest(*validManifest)
+			badManifestJSON, err := json.Marshal(&badManifest)
+			if err != nil {
+				t.Fatalf("json.Marshal(badManifest) error: %v", err)
+			}
+			servedArtifact := tc.mutateArtifact(artifact)
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(badManifestJSON) // Test fixture response writer.
+			})
+			mux.HandleFunc("/endpoint.bin", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(servedArtifact) // Test fixture response writer.
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			stagingDir := filepath.Join(t.TempDir(), "staging")
+			_, _, err = DownloadAndStage(
+				t.Context(),
+				srv.Client(),
+				verifier,
+				srv.URL+"/manifest.json",
+				srv.URL+"/endpoint.bin",
+				stagingDir,
+			)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("DownloadAndStage(%s) error = %v, want %v", tc.name, err, tc.wantErr)
+			}
+			assertEmptyDir(t, stagingDir)
+		})
+	}
+
+	t.Run("reject_oversize_artifact_zero_files_written", func(t *testing.T) {
+		t.Parallel()
+
+		chunk := make([]byte, 64<<10)
+		mux := http.NewServeMux()
+		mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(validManifestJSON) // Test fixture response writer.
+		})
+		mux.HandleFunc("/oversize.bin", func(w http.ResponseWriter, r *http.Request) {
+			// Stream MaxArtifactBytes + 64 KiB without Content-Length so io.LimitReader enforces the cap.
+			flusher, _ := w.(http.Flusher)
+			total := int64(0)
+			for total <= MaxArtifactBytes {
+				n, writeErr := w.Write(chunk)
+				if writeErr != nil {
+					return
+				}
+				total += int64(n)
+				if flusher != nil && total == int64(len(chunk)) {
+					flusher.Flush()
+				}
+			}
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+		_, _, err := DownloadAndStage(
+			t.Context(),
+			srv.Client(),
+			verifier,
+			srv.URL+"/manifest.json",
+			srv.URL+"/oversize.bin",
+			stagingDir,
+		)
+		if !errors.Is(err, ErrArtifactTooLarge) {
+			t.Errorf("DownloadAndStage(oversize) error = %v, want %v", err, ErrArtifactTooLarge)
+		}
+		assertEmptyDir(t, stagingDir)
+	})
+}
+
+func TestGenerativeOTATamperRejection(t *testing.T) {
+	t.Parallel()
+
+	seed := genSeed(t)
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+
+	signer, err := keytable.GenerateSignerV1("ota-gen-authority-v1")
+	if err != nil {
+		t.Fatalf("seed=%d GenerateSignerV1() error: %v", seed, err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("seed=%d NewVerifier() error: %v", seed, err)
+	}
+
+	const iterations = 60
+	for iter := range iterations {
+		size := 1 + rng.IntN(4096)
+		artifact := make([]byte, size)
+		for i := range artifact {
+			artifact[i] = byte(rng.Uint32())
+		}
+		version := fmt.Sprintf("v%d.%d.%d", rng.IntN(5), rng.IntN(20), iter)
+		artifactName := fmt.Sprintf("endpoint-gen-%d.bin", iter)
+
+		manifest, err := SignReleaseManifest(signer, version, artifactName, artifact)
+		if err != nil {
+			t.Fatalf("seed=%d iter=%d SignReleaseManifest() error: %v", seed, iter, err)
+		}
+		if err := VerifyReleaseManifest(verifier, manifest, artifact); err != nil {
+			t.Fatalf("seed=%d iter=%d VerifyReleaseManifest(valid) error: %v", seed, iter, err)
+		}
+
+		// Randomly choose a tamper mutation; EVERY mutation must fail closed.
+		tamperManifest := *manifest
+		tamperArtifact := append([]byte(nil), artifact...)
+		mode := rng.IntN(7)
+		switch mode {
+		case 0: // Flip random bit in artifact
+			idx := rng.IntN(len(tamperArtifact))
+			tamperArtifact[idx] ^= byte(1 << uint(rng.IntN(8)))
+		case 1: // Truncate or extend artifact
+			if len(tamperArtifact) > 1 && rng.IntN(2) == 0 {
+				tamperArtifact = tamperArtifact[:len(tamperArtifact)-1]
+			} else {
+				tamperArtifact = append(tamperArtifact, byte(rng.Uint32()))
+			}
+		case 2: // Flip random bit in ECDSA signature
+			raw, decErr := base64.StdEncoding.DecodeString(tamperManifest.ECDSASigB64)
+			if decErr != nil {
+				t.Fatalf("decode ECDSA sig: %v", decErr)
+			}
+			raw[rng.IntN(len(raw))] ^= byte(1 << uint(rng.IntN(8)))
+			tamperManifest.ECDSASigB64 = base64.StdEncoding.EncodeToString(raw)
+		case 3: // Flip random bit in ML-DSA signature
+			raw, decErr := base64.StdEncoding.DecodeString(tamperManifest.MLDSASigB64)
+			if decErr != nil {
+				t.Fatalf("decode ML-DSA sig: %v", decErr)
+			}
+			raw[rng.IntN(len(raw))] ^= byte(1 << uint(rng.IntN(8)))
+			tamperManifest.MLDSASigB64 = base64.StdEncoding.EncodeToString(raw)
+		case 4: // Tamper manifest Version
+			tamperManifest.Version += "-tampered"
+		case 5: // Tamper manifest ArtifactName
+			tamperManifest.ArtifactName += ".evil"
+		case 6: // Tamper manifest SuiteVersion
+			tamperManifest.SuiteVersion = int32(2 + rng.IntN(10))
+		}
+
+		if err := VerifyReleaseManifest(verifier, &tamperManifest, tamperArtifact); err == nil {
+			t.Fatalf("seed=%d iter=%d mode=%d VerifyReleaseManifest(tampered) = nil, want error", seed, iter, mode)
+		}
+	}
+}
+
+var (
+	fuzzOTASetupOnce sync.Once
+	fuzzOTASigner    *keytable.SignerV1
+	fuzzOTAVerifier  *keytable.Verifier
+	fuzzOTASetupErr  error
+)
+
+func initFuzzOTACrypto() (*keytable.SignerV1, *keytable.Verifier, error) {
+	fuzzOTASetupOnce.Do(func() {
+		fuzzOTASigner, fuzzOTASetupErr = keytable.GenerateSignerV1("ota-fuzz-v1")
+		if fuzzOTASetupErr != nil {
+			return
+		}
+		fuzzOTAVerifier, fuzzOTASetupErr = keytable.NewVerifier(
+			rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			fuzzOTASigner.PublicKeyV1(),
+		)
+	})
+	return fuzzOTASigner, fuzzOTAVerifier, fuzzOTASetupErr
+}
+
+func FuzzVerifyReleaseManifest(f *testing.F) {
+	signer, verifier, err := initFuzzOTACrypto()
+	if err != nil {
+		f.Fatalf("initFuzzOTACrypto() error: %v", err)
+	}
+	validArtifact := []byte("rcn-endpoint-fuzz-binary")
+	validManifest, err := SignReleaseManifest(signer, "v1.0.0", "endpoint-linux-arm64", validArtifact)
+	if err != nil {
+		f.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+	validJSON, err := json.Marshal(validManifest)
+	if err != nil {
+		f.Fatalf("json.Marshal() error: %v", err)
+	}
+
+	f.Add(validJSON, validArtifact)
+	f.Add([]byte(`{}`), []byte{})
+	f.Add([]byte(`{"version":"v1","suite_version":1,"key_id":"ota-fuzz-v1"}`), []byte("abc"))
+	f.Add([]byte(`not json`), []byte("payload"))
+
+	f.Fuzz(func(t *testing.T, manifestJSON []byte, artifact []byte) {
+		m, decErr := decodeStrictManifestJSON(manifestJSON)
+		if decErr != nil {
+			return
+		}
+		verifyErr := VerifyReleaseManifest(verifier, m, artifact)
+		if verifyErr != nil {
+			return
+		}
+		// Any manifest+artifact accepted by VerifyReleaseManifest MUST satisfy
+		// suite V1, exact size match, and identical re-verification.
+		if m.SuiteVersion != int32(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1) {
+			t.Fatalf("accepted non-V1 suite version %d", m.SuiteVersion)
+		}
+		if int64(len(artifact)) != m.SizeBytes {
+			t.Fatalf("accepted artifact len %d != SizeBytes %d", len(artifact), m.SizeBytes)
+		}
+		if err := VerifyReleaseManifest(verifier, m, artifact); err != nil {
+			t.Fatalf("non-deterministic VerifyReleaseManifest result: %v", err)
+		}
+	})
 }

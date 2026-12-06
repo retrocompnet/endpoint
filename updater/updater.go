@@ -17,21 +17,29 @@
 // along with this program. If not, see
 // <https://www.gnu.org/licenses/>.
 
-// Package updater periodically checks for new rcn-os releases.
+// Package updater periodically checks for new rcn-os releases and verifies
+// CRYPTO_SUITE_VERSION_V1 signed OTA artifacts before staging them atomically.
 package updater
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
+
+	"retrocomp.network/pkg/keytable"
 )
 
 const (
-	httpClientTimeout = 30 * time.Second
-	pollInterval      = time.Hour
+	httpClientTimeout  = 30 * time.Second
+	pollInterval       = time.Hour
+	maxReleaseMetaSize = 1 << 20 // 1 MiB cap for GitHub release API responses
 )
 
 // GithubAsset represents a downloadable release asset returned by the GitHub API.
@@ -55,12 +63,35 @@ type GithubReleaseResult struct {
 	Assets    []GithubAsset `json:"assets"`
 }
 
+// Config configures a signed OTA polling updater loop.
+type Config struct {
+	ReleaseURL   string
+	ManifestName string
+	ArtifactName string
+	StagingDir   string
+	Verifier     *keytable.Verifier
+	Client       *http.Client
+	PollInterval time.Duration
+	OnStaged     func(manifest *ReleaseManifest, stagedPath string)
+}
+
 var (
 	Flag_UpdateUrl = flag.String("update-url", "https://api.github.com/repos/retrocompnet/rcn-os/releases/latest", "The URL to query for operating system updates")
 )
 
 func checkOnce(client *http.Client, url string) (GithubReleaseResult, error) {
-	resp, err := client.Get(url)
+	return checkOnceContext(context.Background(), client, url)
+}
+
+func checkOnceContext(ctx context.Context, client *http.Client, url string) (GithubReleaseResult, error) {
+	if client == nil {
+		client = &http.Client{Timeout: httpClientTimeout}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return GithubReleaseResult{}, fmt.Errorf("create release request: %w", err)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return GithubReleaseResult{}, fmt.Errorf("fetch latest release: %w", err)
 	}
@@ -75,11 +106,95 @@ func checkOnce(client *http.Client, url string) (GithubReleaseResult, error) {
 	}
 
 	var release GithubReleaseResult
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+	limited := io.LimitReader(resp.Body, maxReleaseMetaSize)
+	if err := json.NewDecoder(limited).Decode(&release); err != nil {
 		return GithubReleaseResult{}, fmt.Errorf("decode release body: %w", err)
 	}
 
 	return release, nil
+}
+
+// CheckAndStageRelease queries cfg.ReleaseURL, locates the signed manifest and
+// binary artifact assets, and verifies and stages the artifact atomically via
+// DownloadAndStage.
+func CheckAndStageRelease(ctx context.Context, cfg Config) (*ReleaseManifest, string, error) {
+	if cfg.Verifier == nil {
+		return nil, "", ErrNilVerifier
+	}
+	if cfg.ReleaseURL == "" || cfg.StagingDir == "" {
+		return nil, "", fmt.Errorf("%w: release URL and staging directory are required", ErrInvalidManifest)
+	}
+	client := cfg.Client
+	if client == nil {
+		client = &http.Client{Timeout: httpClientTimeout}
+	}
+
+	release, err := checkOnceContext(ctx, client, cfg.ReleaseURL)
+	if err != nil {
+		return nil, "", err
+	}
+
+	manifestName := cfg.ManifestName
+	if manifestName == "" {
+		manifestName = "release-manifest.json"
+	}
+
+	var manifestURL, artifactURL string
+	for _, a := range release.Assets {
+		switch {
+		case a.Name == manifestName:
+			manifestURL = a.BrowserDownloadUrl
+		case cfg.ArtifactName != "" && a.Name == cfg.ArtifactName:
+			artifactURL = a.BrowserDownloadUrl
+		case cfg.ArtifactName == "" && artifactURL == "" && a.Name != manifestName && !strings.HasSuffix(a.Name, ".json"):
+			artifactURL = a.BrowserDownloadUrl
+		}
+	}
+	if manifestURL == "" {
+		return nil, "", fmt.Errorf("%w: release %q missing manifest asset %q", ErrInvalidManifest, release.TagName, manifestName)
+	}
+	if artifactURL == "" {
+		return nil, "", fmt.Errorf("%w: release %q missing artifact asset", ErrInvalidManifest, release.TagName)
+	}
+
+	manifest, stagedPath, err := DownloadAndStage(ctx, client, cfg.Verifier, manifestURL, artifactURL, cfg.StagingDir)
+	if err != nil {
+		return nil, "", err
+	}
+	if cfg.OnStaged != nil {
+		cfg.OnStaged(manifest, stagedPath)
+	}
+	return manifest, stagedPath, nil
+}
+
+// Run polls cfg.ReleaseURL on cfg.PollInterval until ctx is canceled, verifying
+// and atomically staging signed OTA releases via CheckAndStageRelease.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Verifier == nil {
+		return ErrNilVerifier
+	}
+	interval := cfg.PollInterval
+	if interval <= 0 {
+		interval = pollInterval
+	}
+
+	if _, _, err := CheckAndStageRelease(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("OTA check failed: %v", err)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if _, _, err := CheckAndStageRelease(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("OTA check failed: %v", err)
+			}
+		}
+	}
 }
 
 // Updater polls Flag_UpdateUrl hourly for the latest OS release, logging

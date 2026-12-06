@@ -65,6 +65,7 @@ type DashboardHandler struct {
 	dnsZone           *rcndns.ZoneStore
 	dnsDomain         string
 	ipAllocClient     rcnpb.IPAllocationClient
+	onSettingsChanged func(mgmtIP, lanMode, dnsZone string)
 }
 
 // SetSyncStatusProvider attaches an optional SyncStatusProvider used to display
@@ -140,6 +141,20 @@ func (dh *DashboardHandler) ipAllocationClient() rcnpb.IPAllocationClient {
 	dh.mu.RLock()
 	defer dh.mu.RUnlock()
 	return dh.ipAllocClient
+}
+
+// SetOnSettingsChanged registers an optional callback invoked after a valid
+// POST /ui/settings form submission is persisted to SQLite.
+func (dh *DashboardHandler) SetOnSettingsChanged(fn func(mgmtIP, lanMode, dnsZone string)) {
+	dh.mu.Lock()
+	dh.onSettingsChanged = fn
+	dh.mu.Unlock()
+}
+
+func (dh *DashboardHandler) onSettingsChangedFn() func(mgmtIP, lanMode, dnsZone string) {
+	dh.mu.RLock()
+	defer dh.mu.RUnlock()
+	return dh.onSettingsChanged
 }
 
 func (dh *DashboardHandler) render(w http.ResponseWriter, tmplName string, data any) {

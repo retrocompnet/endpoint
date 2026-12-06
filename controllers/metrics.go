@@ -29,19 +29,28 @@ import (
 	"sync"
 
 	"retrocomp.network/endpoint/db"
+	"retrocomp.network/endpoint/probe"
 	"retrocomp.network/endpoint/syncer"
+	"retrocomp.network/pkg/keytable"
 )
 
 const openMetricsContentType = "text/plain; version=0.0.4; charset=utf-8"
+
+// AllocationStatsProvider returns a deterministically sorted snapshot of
+// per-allocation LAN ping and inbound overlay packet counters.
+type AllocationStatsProvider interface {
+	Snapshot() []probe.AllocationStats
+}
 
 // MetricsHandler exposes endpoint health, coordination sync, lease, and NAT
 // metrics in Prometheus/OpenMetrics text format at `/metrics`.
 type MetricsHandler struct {
 	db *db.Database
 
-	mu                sync.RWMutex
-	syncProvider      SyncStatusProvider
-	traversalProvider TraversalStatusProvider
+	mu                 sync.RWMutex
+	syncProvider       SyncStatusProvider
+	traversalProvider  TraversalStatusProvider
+	allocStatsProvider AllocationStatsProvider
 }
 
 // NewMetricsHandler constructs a MetricsHandler reading persisted state from
@@ -78,6 +87,20 @@ func (h *MetricsHandler) traversalStatusProvider() TraversalStatusProvider {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.traversalProvider
+}
+
+// SetAllocationStatsProvider updates the optional AllocationStatsProvider
+// queried by ServeHTTP for per-allocation liveness metrics.
+func (h *MetricsHandler) SetAllocationStatsProvider(p AllocationStatsProvider) {
+	h.mu.Lock()
+	h.allocStatsProvider = p
+	h.mu.Unlock()
+}
+
+func (h *MetricsHandler) allocationStatsProvider() AllocationStatsProvider {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.allocStatsProvider
 }
 
 func boolMetric(v bool) int {
@@ -167,6 +190,26 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(&buf, "# HELP rcn_relayed_packets_total Total number of opaque packets sent and received via the blind UDP relay.\n")
 	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_relayed_packets_total counter\n")
 	_, _ = fmt.Fprintf(&buf, "rcn_relayed_packets_total %d\n", relayedPacketsTotal)
+
+	if ap := h.allocationStatsProvider(); ap != nil {
+		if stats := ap.Snapshot(); len(stats) > 0 {
+			_, _ = fmt.Fprintf(&buf, "# HELP rcn_allocation_pings_ok Successful local LAN ping probes per allocated client overlay IP.\n")
+			_, _ = fmt.Fprintf(&buf, "# TYPE rcn_allocation_pings_ok counter\n")
+			for _, s := range stats {
+				_, _ = fmt.Fprintf(&buf, "rcn_allocation_pings_ok{ip=%q} %d\n", keytable.FormatIPv4(s.OverlayIP), s.PingsOK)
+			}
+			_, _ = fmt.Fprintf(&buf, "# HELP rcn_allocation_pings_total Total local LAN ping probes attempted per allocated client overlay IP.\n")
+			_, _ = fmt.Fprintf(&buf, "# TYPE rcn_allocation_pings_total counter\n")
+			for _, s := range stats {
+				_, _ = fmt.Fprintf(&buf, "rcn_allocation_pings_total{ip=%q} %d\n", keytable.FormatIPv4(s.OverlayIP), s.PingsTotal)
+			}
+			_, _ = fmt.Fprintf(&buf, "# HELP rcn_allocation_rx_packets Inbound overlay packets observed per allocated client overlay IP.\n")
+			_, _ = fmt.Fprintf(&buf, "# TYPE rcn_allocation_rx_packets counter\n")
+			for _, s := range stats {
+				_, _ = fmt.Fprintf(&buf, "rcn_allocation_rx_packets{ip=%q} %d\n", keytable.FormatIPv4(s.OverlayIP), s.RxPackets)
+			}
+		}
+	}
 
 	w.Header().Set("Content-Type", openMetricsContentType)
 	if r.Method == http.MethodHead {

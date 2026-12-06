@@ -550,6 +550,10 @@ func (dh *DashboardHandler) HandleSettingsUpdate(w http.ResponseWriter, r *http.
 		return
 	}
 
+	if fn := dh.onSettingsChangedFn(); fn != nil {
+		fn(dh.db.GetKeyString("mgmt_ip"), dh.db.GetKeyString("lan_mode"), dh.db.GetKeyString("dns_zone"))
+	}
+
 	msg := "Settings saved."
 	if len(updates) == 1 && updates["mgmt_ip"] != "" {
 		msg = fmt.Sprintf("Management IP %s saved.", updates["mgmt_ip"])

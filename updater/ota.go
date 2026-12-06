@@ -1,0 +1,365 @@
+// Copyright 2026, Retrocomp Networks Foundation, Inc.
+//
+// This file is part of RCN endpoint, a user-facing program to make
+// management of an RCN endpoint easy.
+//
+// librcn-api is free software: you can redistribute it and/or
+// modify it under the terms of the GNU General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+package updater
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha512"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/keytable"
+)
+
+const (
+	// OTADomainContext is the fixed domain-separation context for
+	// CRYPTO_SUITE_VERSION_V1 hybrid signatures over OTA ReleaseManifests.
+	OTADomainContext = "rcn-ota-v1"
+
+	// MaxManifestBytes caps downloaded OTA manifest JSON payloads (64 KiB).
+	MaxManifestBytes int64 = 64 << 10
+
+	// MaxArtifactBytes caps downloaded OTA release artifacts (64 MiB).
+	MaxArtifactBytes int64 = 64 << 20
+
+	// StagedArtifactFilename is the fixed filename written atomically inside
+	// stagingDir after full signature and SHA-384 verification succeeds.
+	StagedArtifactFilename = "endpoint.staged"
+
+	maxVersionLen      = 128
+	maxArtifactNameLen = 255
+)
+
+// OTA manifest signing, verification, and staging sentinel errors.
+var (
+	ErrNilSigner           = errors.New("updater: signer is required")
+	ErrNilVerifier         = errors.New("updater: verifier is required")
+	ErrNilManifest         = errors.New("updater: release manifest is nil")
+	ErrInvalidManifest     = errors.New("updater: invalid release manifest")
+	ErrInvalidSuiteVersion = errors.New("updater: unsupported crypto suite version")
+	ErrSizeMismatch        = errors.New("updater: artifact size does not match manifest")
+	ErrHashMismatch        = errors.New("updater: artifact SHA-384 digest does not match manifest")
+	ErrManifestTooLarge    = errors.New("updater: release manifest exceeds size limit")
+	ErrArtifactTooLarge    = errors.New("updater: release artifact exceeds size limit")
+)
+
+// ReleaseManifest describes a signed CRYPTO_SUITE_VERSION_V1 OTA release
+// artifact authenticated by both ECDSA-P384-SHA384 and ML-DSA-65 under
+// OTADomainContext.
+type ReleaseManifest struct {
+	Version      string `json:"version"`
+	SuiteVersion int32  `json:"suite_version"`
+	KeyID        string `json:"key_id"`
+	ArtifactName string `json:"artifact_name"`
+	SHA384Hex    string `json:"sha384_hex"`
+	SizeBytes    int64  `json:"size_bytes"`
+	ECDSASigB64  string `json:"ecdsa_sig_b64"`
+	MLDSASigB64  string `json:"mldsa_sig_b64"`
+}
+
+func hasControlChars(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateManifestFields(m *ReleaseManifest) ([]byte, error) {
+	if m == nil {
+		return nil, ErrNilManifest
+	}
+	if m.SuiteVersion != int32(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1) {
+		return nil, fmt.Errorf("%w: got %d, want %d", ErrInvalidSuiteVersion, m.SuiteVersion, rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1)
+	}
+	if m.Version == "" || len(m.Version) > maxVersionLen || hasControlChars(m.Version) {
+		return nil, fmt.Errorf("%w: invalid version %q", ErrInvalidManifest, m.Version)
+	}
+	if m.KeyID == "" || hasControlChars(m.KeyID) {
+		return nil, fmt.Errorf("%w: invalid key_id %q", ErrInvalidManifest, m.KeyID)
+	}
+	if m.ArtifactName == "" || len(m.ArtifactName) > maxArtifactNameLen || hasControlChars(m.ArtifactName) ||
+		strings.ContainsAny(m.ArtifactName, `/\`) || strings.Contains(m.ArtifactName, "..") {
+		return nil, fmt.Errorf("%w: invalid artifact_name %q", ErrInvalidManifest, m.ArtifactName)
+	}
+	if m.SizeBytes < 0 || m.SizeBytes > MaxArtifactBytes {
+		return nil, fmt.Errorf("%w: invalid size_bytes %d", ErrInvalidManifest, m.SizeBytes)
+	}
+	if len(m.SHA384Hex) != sha512.Size384*2 {
+		return nil, fmt.Errorf("%w: sha384_hex must be %d hex characters", ErrInvalidManifest, sha512.Size384*2)
+	}
+	digest, err := hex.DecodeString(m.SHA384Hex)
+	if err != nil || len(digest) != sha512.Size384 || hex.EncodeToString(digest) != m.SHA384Hex {
+		return nil, fmt.Errorf("%w: sha384_hex must be canonical lowercase hex", ErrInvalidManifest)
+	}
+	return digest, nil
+}
+
+// canonicalManifestPayload builds an unambiguous, injective text representation
+// of all authenticated manifest metadata fields. Because every string field is
+// validated to reject ASCII control characters (including CR, LF, and NUL),
+// line-delimited key=value pairs cannot collide across distinct manifests.
+func canonicalManifestPayload(m *ReleaseManifest) ([]byte, []byte, error) {
+	digest, err := validateManifestFields(m)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sb strings.Builder
+	// strings.Builder writes never fail.
+	_, _ = fmt.Fprintf(&sb, "version=%s\n", m.Version)
+	_, _ = fmt.Fprintf(&sb, "suite_version=%d\n", m.SuiteVersion)
+	_, _ = fmt.Fprintf(&sb, "key_id=%s\n", m.KeyID)
+	_, _ = fmt.Fprintf(&sb, "artifact_name=%s\n", m.ArtifactName)
+	_, _ = fmt.Fprintf(&sb, "size_bytes=%d\n", m.SizeBytes)
+	_, _ = fmt.Fprintf(&sb, "sha384_hex=%s\n", m.SHA384Hex)
+	return []byte(sb.String()), digest, nil
+}
+
+// SignReleaseManifest computes the SHA-384 digest of artifact, constructs a
+// CRYPTO_SUITE_VERSION_V1 ReleaseManifest, and signs its canonical payload
+// under OTADomainContext with both ECDSA-P384-SHA384 and ML-DSA-65.
+func SignReleaseManifest(signer *keytable.SignerV1, version, artifactName string, artifact []byte) (*ReleaseManifest, error) {
+	if signer == nil {
+		return nil, ErrNilSigner
+	}
+	if int64(len(artifact)) > MaxArtifactBytes {
+		return nil, fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, len(artifact), MaxArtifactBytes)
+	}
+
+	sum := sha512.Sum384(artifact)
+	manifest := &ReleaseManifest{
+		Version:      version,
+		SuiteVersion: int32(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1),
+		KeyID:        signer.KeyID(),
+		ArtifactName: artifactName,
+		SHA384Hex:    hex.EncodeToString(sum[:]),
+		SizeBytes:    int64(len(artifact)),
+	}
+
+	payload, _, err := canonicalManifestPayload(manifest)
+	if err != nil {
+		return nil, err
+	}
+
+	ecdsaSig, mldsaSig, err := signer.SignPayloadV1(OTADomainContext, payload)
+	if err != nil {
+		return nil, fmt.Errorf("sign release manifest: %w", err)
+	}
+	manifest.ECDSASigB64 = base64.StdEncoding.EncodeToString(ecdsaSig)
+	manifest.MLDSASigB64 = base64.StdEncoding.EncodeToString(mldsaSig)
+	return manifest, nil
+}
+
+// VerifyReleaseManifest performs fail-closed verification of manifest and
+// artifact:
+//  1. Enforces CRYPTO_SUITE_VERSION_V1 and strict manifest metadata validation.
+//  2. Decodes and verifies BOTH ECDSA-P384-SHA384 and ML-DSA-65 signatures
+//     against verifier under OTADomainContext ("rcn-ota-v1").
+//  3. Verifies exact artifact byte length and constant-time SHA-384 digest match.
+func VerifyReleaseManifest(verifier *keytable.Verifier, manifest *ReleaseManifest, artifact []byte) error {
+	if verifier == nil {
+		return ErrNilVerifier
+	}
+	payload, wantDigest, err := canonicalManifestPayload(manifest)
+	if err != nil {
+		return err
+	}
+	if manifest.ECDSASigB64 == "" || manifest.MLDSASigB64 == "" {
+		return fmt.Errorf("%w: both ECDSA and ML-DSA signatures are required", keytable.ErrInvalidSignature)
+	}
+	ecdsaSig, err := base64.StdEncoding.DecodeString(manifest.ECDSASigB64)
+	if err != nil {
+		return fmt.Errorf("%w: decode ecdsa_sig_b64: %v", keytable.ErrInvalidSignature, err)
+	}
+	mldsaSig, err := base64.StdEncoding.DecodeString(manifest.MLDSASigB64)
+	if err != nil {
+		return fmt.Errorf("%w: decode mldsa_sig_b64: %v", keytable.ErrInvalidSignature, err)
+	}
+
+	if err := verifier.VerifyPayloadV1(OTADomainContext, manifest.KeyID, payload, ecdsaSig, mldsaSig); err != nil {
+		return err
+	}
+
+	if int64(len(artifact)) > MaxArtifactBytes {
+		return fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, len(artifact), MaxArtifactBytes)
+	}
+	if int64(len(artifact)) != manifest.SizeBytes {
+		return fmt.Errorf("%w: got %d bytes, manifest expects %d", ErrSizeMismatch, len(artifact), manifest.SizeBytes)
+	}
+
+	gotDigest := sha512.Sum384(artifact)
+	if subtle.ConstantTimeCompare(gotDigest[:], wantDigest) != 1 {
+		return ErrHashMismatch
+	}
+	return nil
+}
+
+func fetchCapped(ctx context.Context, client *http.Client, targetURL string, maxBytes int64, tooLargeErr error) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create request for %q: %w", targetURL, err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch %q: %w", targetURL, err)
+	}
+	defer func() {
+		// Best-effort close on HTTP response body after read/error.
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch %q: unexpected HTTP status %d", targetURL, resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("%w: content length %d > %d", tooLargeErr, resp.ContentLength, maxBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %q: %w", targetURL, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: response exceeded %d bytes", tooLargeErr, maxBytes)
+	}
+	return data, nil
+}
+
+func decodeStrictManifestJSON(raw []byte) (*ReleaseManifest, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var manifest ReleaseManifest
+	if err := dec.Decode(&manifest); err != nil {
+		return nil, fmt.Errorf("%w: decode manifest json: %v", ErrInvalidManifest, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: unexpected trailing json data", ErrInvalidManifest)
+	}
+	return &manifest, nil
+}
+
+// DownloadAndStage downloads the OTA ReleaseManifest (capped at MaxManifestBytes)
+// and binary artifact (capped at MaxArtifactBytes), verifies the hybrid
+// CRYPTO_SUITE_VERSION_V1 signatures and SHA-384 digest strictly in memory
+// BEFORE touching stagingDir, and then atomically stages the verified binary to
+// <stagingDir>/endpoint.staged (temp file + chmod 0755 + fsync + rename).
+// On any download or verification failure, no file is written to stagingDir.
+func DownloadAndStage(
+	ctx context.Context,
+	client *http.Client,
+	verifier *keytable.Verifier,
+	manifestURL, artifactURL, stagingDir string,
+) (*ReleaseManifest, string, error) {
+	if verifier == nil {
+		return nil, "", ErrNilVerifier
+	}
+	if manifestURL == "" || artifactURL == "" || stagingDir == "" {
+		return nil, "", fmt.Errorf("%w: manifestURL, artifactURL, and stagingDir are required", ErrInvalidManifest)
+	}
+	if client == nil {
+		client = &http.Client{Timeout: httpClientTimeout}
+	}
+
+	rawManifest, err := fetchCapped(ctx, client, manifestURL, MaxManifestBytes, ErrManifestTooLarge)
+	if err != nil {
+		return nil, "", err
+	}
+	manifest, err := decodeStrictManifestJSON(rawManifest)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := validateManifestFields(manifest); err != nil {
+		return nil, "", err
+	}
+
+	artifact, err := fetchCapped(ctx, client, artifactURL, MaxArtifactBytes, ErrArtifactTooLarge)
+	if err != nil {
+		return nil, "", err
+	}
+
+	// Verify both hybrid signatures, byte length, and constant-time SHA-384
+	// strictly before touching stagingDir.
+	if err := VerifyReleaseManifest(verifier, manifest, artifact); err != nil {
+		return nil, "", err
+	}
+
+	stagedPath, err := writeStagedAtomically(stagingDir, artifact)
+	if err != nil {
+		return nil, "", err
+	}
+	return manifest, stagedPath, nil
+}
+
+func writeStagedAtomically(stagingDir string, artifact []byte) (string, error) {
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		return "", fmt.Errorf("create staging directory %q: %w", stagingDir, err)
+	}
+
+	tmpFile, err := os.CreateTemp(stagingDir, ".endpoint.staged.*")
+	if err != nil {
+		return "", fmt.Errorf("create temp staged file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		// Best-effort removal of incomplete temp file on failure.
+		_ = os.Remove(tmpPath)
+	}
+
+	if _, err := tmpFile.Write(artifact); err != nil {
+		_ = tmpFile.Close() // Best-effort close before unlink.
+		cleanupTmp()
+		return "", fmt.Errorf("write temp staged file: %w", err)
+	}
+	if err := tmpFile.Chmod(0o755); err != nil {
+		_ = tmpFile.Close() // Best-effort close before unlink.
+		cleanupTmp()
+		return "", fmt.Errorf("chmod temp staged file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close() // Best-effort close before unlink.
+		cleanupTmp()
+		return "", fmt.Errorf("fsync temp staged file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("close temp staged file: %w", err)
+	}
+
+	stagedPath := filepath.Join(stagingDir, StagedArtifactFilename)
+	if err := os.Rename(tmpPath, stagedPath); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("rename staged file to %q: %w", stagedPath, err)
+	}
+	return stagedPath, nil
+}

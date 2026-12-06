@@ -24,6 +24,7 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ import (
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
+	"retrocomp.network/pkg/pqpsk"
 )
 
 const (
@@ -52,6 +54,7 @@ const (
 
 	initialReconnectBackoff = 50 * time.Millisecond
 	maxReconnectBackoff     = 2 * time.Second
+	mlkemRegisterTimeout    = 5 * time.Second
 )
 
 // Sentinel errors returned by package syncer.
@@ -80,6 +83,7 @@ type Config struct {
 	Backend           wireguard.Backend
 	DB                *db.Database
 	SelfPubKey        [32]byte
+	SelfMLKEM         *pqpsk.KeyPair
 	Now               func() time.Time
 	WatchdogInterval  time.Duration
 	OnKeyTableApplied func(kt *rcnpb.KeyTable)
@@ -96,6 +100,7 @@ type Syncer struct {
 	backend           wireguard.Backend
 	db                *db.Database
 	selfPubKey        [32]byte
+	selfMLKEM         *pqpsk.KeyPair
 	now               func() time.Time
 	watchdogInterval  time.Duration
 	onKeyTableApplied func(kt *rcnpb.KeyTable)
@@ -108,18 +113,23 @@ type Syncer struct {
 	applyMu       sync.Mutex
 	ensuredMgmtIP uint32
 
-	// mu protects the in-memory status snapshot fields, peerPSKs, and epochNotify channel.
-	mu            sync.RWMutex
-	lastSeenEpoch uint64
-	notifiedEpoch uint64
-	expiresAt     time.Time
-	leaseExpired  bool
-	connected     bool
-	lastErr       string
-	basePeers     []wireguard.PeerConfig
-	peers         []wireguard.PeerConfig
-	peerPSKs      map[[32]byte][32]byte
-	epochNotify   chan struct{}
+	// mu protects the in-memory status snapshot fields, peerPSKs, epochNotify,
+	// and ML-KEM auto-registration state.
+	mu                  sync.RWMutex
+	lastSeenEpoch       uint64
+	notifiedEpoch       uint64
+	expiresAt           time.Time
+	leaseExpired        bool
+	connected           bool
+	lastErr             string
+	basePeers           []wireguard.PeerConfig
+	peers               []wireguard.PeerConfig
+	peerPSKs            map[[32]byte][32]byte
+	epochNotify         chan struct{}
+	mlkemRegistered     bool
+	mlkemRegistering    bool
+	mlkemLastCommitment [pqpsk.CommitmentSize]byte
+	mlkemRegDone        chan struct{}
 }
 
 // New constructs a Syncer from cfg. If cfg.DB is non-nil, the previously
@@ -159,6 +169,7 @@ func New(cfg Config) (*Syncer, error) {
 		backend:           cfg.Backend,
 		db:                cfg.DB,
 		selfPubKey:        cfg.SelfPubKey,
+		selfMLKEM:         cfg.SelfMLKEM,
 		now:               nowFn,
 		watchdogInterval:  watchdog,
 		onKeyTableApplied: cfg.OnKeyTableApplied,
@@ -176,6 +187,10 @@ func New(cfg Config) (*Syncer, error) {
 // PresharedKeys, applies them to the backend, and durably persists last_seen_epoch
 // when a database is configured.
 func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
+	return s.applySignedTable(context.Background(), skt)
+}
+
+func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable) error {
 	s.applyMu.Lock()
 
 	lastSeen := s.lastSeen()
@@ -252,6 +267,8 @@ func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 		s.onKeyTableApplied(kt)
 	}
 
+	s.maybeAutoRegisterMLKEM(ctx, kt)
+
 	s.mu.Lock()
 	if kt.Epoch > s.notifiedEpoch {
 		s.notifiedEpoch = kt.Epoch
@@ -260,6 +277,101 @@ func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+func findSelfPeer(kt *rcnpb.KeyTable, selfPubKey [32]byte) *rcnpb.PeerRecord {
+	if kt == nil || selfPubKey == ([32]byte{}) {
+		return nil
+	}
+	for _, p := range kt.Peers {
+		if p == nil || len(p.WgPublicKey) != keytable.WGKeySize {
+			continue
+		}
+		if bytes.Equal(p.WgPublicKey, selfPubKey[:]) {
+			return p
+		}
+	}
+	return nil
+}
+
+func (s *Syncer) maybeAutoRegisterMLKEM(ctx context.Context, kt *rcnpb.KeyTable) {
+	selfPeer := findSelfPeer(kt, s.selfPubKey)
+	if selfPeer == nil {
+		return
+	}
+
+	var commitment [pqpsk.CommitmentSize]byte
+	hasCommitment := len(selfPeer.MlkemPubkeySha256) == pqpsk.CommitmentSize
+	if hasCommitment {
+		copy(commitment[:], selfPeer.MlkemPubkeySha256)
+	}
+
+	var done chan struct{}
+	s.mu.Lock()
+	if !hasCommitment {
+		s.mlkemLastCommitment = [pqpsk.CommitmentSize]byte{}
+		s.mlkemRegistered = false
+	} else if commitment != s.mlkemLastCommitment {
+		s.mlkemLastCommitment = commitment
+		s.mlkemRegistered = false
+	}
+
+	if len(selfPeer.MlkemPublicKey) > 0 {
+		s.mlkemRegistered = true
+	} else if hasCommitment && s.selfMLKEM != nil && s.client != nil && !s.mlkemRegistered && !s.mlkemRegistering {
+		expected := s.selfMLKEM.CommitmentSHA256()
+		if bytes.Equal(commitment[:], expected[:]) {
+			done = make(chan struct{})
+			s.mlkemRegistering = true
+			s.mlkemRegDone = done
+		}
+	}
+	s.mu.Unlock()
+
+	if done == nil {
+		return
+	}
+
+	ekBytes := s.selfMLKEM.EncapsulationKeyBytes()
+	go s.registerMLKEMKey(ctx, ekBytes, commitment, done)
+}
+
+func (s *Syncer) registerMLKEMKey(parentCtx context.Context, ekBytes []byte, commitment [pqpsk.CommitmentSize]byte, done chan struct{}) {
+	defer func() {
+		s.mu.Lock()
+		s.mlkemRegistering = false
+		if s.mlkemRegDone == done {
+			s.mlkemRegDone = nil
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
+
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	regCtx, cancel := context.WithTimeout(parentCtx, mlkemRegisterTimeout)
+	defer cancel()
+
+	resp, err := s.client.RegisterMLKEMKey(regCtx, &rcnpb.RegisterMLKEMKeyRequest{
+		MlkemPublicKey: ekBytes,
+	})
+	if err != nil {
+		s.setLastError(fmt.Errorf("register ML-KEM key: %w", err))
+		return
+	}
+
+	s.mu.Lock()
+	if s.mlkemLastCommitment == commitment {
+		s.mlkemRegistered = true
+	}
+	s.mu.Unlock()
+
+	if resp != nil && resp.GetLatestTable() != nil {
+		if applyErr := s.applySignedTable(parentCtx, resp.GetLatestTable()); applyErr != nil && !errors.Is(applyErr, keytable.ErrEpochRollback) {
+			s.setLastError(fmt.Errorf("apply key table after ML-KEM registration: %w", applyErr))
+		}
+	}
 }
 
 // SetPeerPSK installs a negotiated 32-byte WireGuard PresharedKey for peerWGPub
@@ -423,7 +535,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		return fmt.Errorf("get key table: %w", err)
 	}
 
-	err = s.ApplySignedTable(skt)
+	err = s.applySignedTable(ctx, skt)
 	if err == nil {
 		return nil
 	}
@@ -481,6 +593,12 @@ func (s *Syncer) Run(ctx context.Context) error {
 
 	s.setConnected(false)
 	wg.Wait()
+	s.mu.RLock()
+	regDone := s.mlkemRegDone
+	s.mu.RUnlock()
+	if regDone != nil {
+		<-regDone
+	}
 	return ctx.Err()
 }
 
@@ -501,7 +619,7 @@ func (s *Syncer) watchOnce(ctx context.Context) (bool, error) {
 		if err != nil {
 			return progressed, err
 		}
-		if err := s.ApplySignedTable(skt); err != nil {
+		if err := s.applySignedTable(ctx, skt); err != nil {
 			// Keep listening on the open stream so a subsequent valid epoch
 			// (for example after RefreshLease) can still be received.
 			continue

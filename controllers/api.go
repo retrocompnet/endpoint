@@ -108,6 +108,7 @@ type ApiHandler struct {
 	natBackend        wireguard.NATBackend
 	dnsZone           *rcndns.ZoneStore
 	dnsDomain         string
+	onSettingsChanged func(mgmtIP, lanMode, dnsZone string)
 }
 
 // SetSyncStatusProvider attaches an optional SyncStatusProvider used to enrich
@@ -169,6 +170,20 @@ func (h *ApiHandler) dnsZoneRef() (*rcndns.ZoneStore, string) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.dnsZone, h.dnsDomain
+}
+
+// SetOnSettingsChanged registers an optional callback invoked after a valid
+// POST /api/v1/settings update is persisted to SQLite.
+func (h *ApiHandler) SetOnSettingsChanged(fn func(mgmtIP, lanMode, dnsZone string)) {
+	h.mu.Lock()
+	h.onSettingsChanged = fn
+	h.mu.Unlock()
+}
+
+func (h *ApiHandler) onSettingsChangedFn() func(mgmtIP, lanMode, dnsZone string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.onSettingsChanged
 }
 
 // ServeHTTP dispatches incoming /api/v1 requests to registered API routes.
@@ -426,8 +441,13 @@ func (h *ApiHandler) settings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		cur := h.currentSettings()
+		if fn := h.onSettingsChangedFn(); fn != nil {
+			fn(cur["mgmt_ip"], cur["lan_mode"], cur["dns_zone"])
+		}
+
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(h.currentSettings()); err != nil {
+		if err := json.NewEncoder(w).Encode(cur); err != nil {
 			log.Printf("Failed to encode updated settings response: %v", err)
 		}
 
