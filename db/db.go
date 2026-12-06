@@ -85,13 +85,77 @@ func getSchemaVersion(sqlDB *sql.DB) int {
 	return version
 }
 
-// New opens the SQLite database at dbfile, applies any pending migrations in
-// order, and returns the ready Database handle.
+func configureSQLite(sqlDB *sql.DB) error {
+	// Single connection eliminates SQLITE_BUSY write-lock contention on the
+	// single-file SD-card database.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		// Flush every commit directly into endpoint.db and delete the rollback
+		// journal immediately so no dirty -wal/-shm sidecar state lingers on SD.
+		"PRAGMA journal_mode = DELETE;",
+		// Full fsync barrier on every commit for power-loss durability.
+		"PRAGMA synchronous = FULL;",
+		// Keep temporary tables and sort buffers in RAM to avoid SD wear.
+		"PRAGMA temp_store = MEMORY;",
+		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA foreign_keys = ON;",
+	}
+	for _, stmt := range pragmas {
+		if _, err := sqlDB.Exec(stmt); err != nil {
+			return fmt.Errorf("exec %q: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+func checkIntegrity(sqlDB *sql.DB) error {
+	rows, err := sqlDB.Query("PRAGMA integrity_check;")
+	if err != nil {
+		return fmt.Errorf("sqlite integrity_check: %w", err)
+	}
+	defer func() {
+		// Read-only pragma result set; close error cannot affect scanned status.
+		_ = rows.Close()
+	}()
+
+	var issues []string
+	for rows.Next() {
+		var result string
+		if err := rows.Scan(&result); err != nil {
+			return fmt.Errorf("scan sqlite integrity_check: %w", err)
+		}
+		if !strings.EqualFold(result, "ok") {
+			issues = append(issues, result)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate sqlite integrity_check: %w", err)
+	}
+	if len(issues) > 0 {
+		return fmt.Errorf("sqlite integrity_check failed: %s", strings.Join(issues, "; "))
+	}
+	return nil
+}
+
+// New opens the SQLite database at dbfile, configures crash-safe pragmas,
+// verifies database integrity, applies any pending migrations in order, and
+// returns the ready Database handle.
 func New(dbfile string) (*Database, error) {
 	log.Print("Opening sqlite db ", dbfile)
 	sqlDB, err := sql.Open("sqlite", dbfile)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", dbfile, err)
+	}
+
+	if err := configureSQLite(sqlDB); err != nil {
+		_ = sqlDB.Close() // Best-effort cleanup on initialization error.
+		return nil, fmt.Errorf("configure sqlite %q: %w", dbfile, err)
+	}
+	if err := checkIntegrity(sqlDB); err != nil {
+		_ = sqlDB.Close() // Best-effort cleanup on initialization error.
+		return nil, fmt.Errorf("verify sqlite %q: %w", dbfile, err)
 	}
 
 	initialVersion := getSchemaVersion(sqlDB)
@@ -139,6 +203,12 @@ func New(dbfile string) (*Database, error) {
 // Close closes the underlying SQLite database connection.
 func (d *Database) Close() error {
 	return d.db.Close()
+}
+
+// IntegrityCheck runs SQLite's PRAGMA integrity_check and returns an error if
+// any corruption is detected.
+func (d *Database) IntegrityCheck() error {
+	return checkIntegrity(d.db)
 }
 
 // GetKeyString returns the string value stored for key, or "" if absent.

@@ -99,6 +99,7 @@ go_test(
         "//endpoint/nat",
         "//endpoint/probe",
         "//endpoint/syncer",
+        "//endpoint/updater",
         "//endpoint/wireguard",
         "//librcn-api:go",
         "//pkg/dns",

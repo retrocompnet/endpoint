@@ -34,6 +34,7 @@ import (
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
 	"retrocomp.network/endpoint/syncer"
+	"retrocomp.network/endpoint/updater"
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
 	rcndns "retrocomp.network/pkg/dns"
@@ -1758,4 +1759,156 @@ func TestEndpointLiveSettingsHotReloadAndAllocationMetrics(t *testing.T) {
 	if err := <-runErrCh; err != nil {
 		t.Fatalf("run() exited with error after graceful cancellation: %v", err)
 	}
+}
+
+func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("does_not_confirm_when_listener_bind_fails", func(t *testing.T) {
+		t.Parallel()
+
+		ubootPath := filepath.Join(t.TempDir(), "uboot.dat")
+		initState := updater.UbootState{
+			Version:     updater.UbootDatVersion,
+			BootCounter: 2,
+			ActiveSlot:  updater.SlotB,
+		}
+		if err := updater.WriteUbootDatAtomic(ubootPath, initState); err != nil {
+			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+		}
+
+		// Hold a port open so endpoint's net.Listen fails.
+		blocker, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(blocker) error: %v", err)
+		}
+		defer func() {
+			_ = blocker.Close()
+		}()
+
+		remounted := false
+		err = run(t.Context(), logger, endpointConfig{
+			listen:          blocker.Addr().String(),
+			dataPath:        t.TempDir(),
+			ubootDatPath:    ubootPath,
+			confirmBoot:     true,
+			remountBootRW:   func() error { remounted = true; return nil },
+			remountBootRO:   func() error { remounted = true; return nil },
+			useMockBackends: true,
+		})
+		if err == nil {
+			t.Fatalf("run() on occupied port = nil, want listen error")
+		}
+		if remounted {
+			t.Errorf("remount hook was called despite listener bind failure")
+		}
+
+		gotState, err := updater.ReadUbootDat(ubootPath)
+		if err != nil {
+			t.Fatalf("ReadUbootDat() error: %v", err)
+		}
+		if gotState != initState {
+			t.Fatalf("uboot.dat state = %+v, want unchanged %+v", gotState, initState)
+		}
+	})
+
+	t.Run("resets_boot_counter_after_http_listener_binds", func(t *testing.T) {
+		t.Parallel()
+
+		ubootPath := filepath.Join(t.TempDir(), "uboot.dat")
+		initState := updater.UbootState{
+			Version:     updater.UbootDatVersion,
+			BootCounter: 2,
+			ActiveSlot:  updater.SlotB,
+		}
+		if err := updater.WriteUbootDatAtomic(ubootPath, initState); err != nil {
+			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+		}
+
+		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(probe) error: %v", err)
+		}
+		httpAddr := probeLis.Addr().String()
+		if err := probeLis.Close(); err != nil {
+			t.Fatalf("probeLis.Close() error: %v", err)
+		}
+
+		var (
+			remountMu     sync.Mutex
+			remountEvents []string
+		)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		defer cancelRun()
+
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- run(runCtx, logger, endpointConfig{
+				listen:       httpAddr,
+				dataPath:     t.TempDir(),
+				ubootDatPath: ubootPath,
+				confirmBoot:  true,
+				remountBootRW: func() error {
+					remountMu.Lock()
+					remountEvents = append(remountEvents, "rw")
+					remountMu.Unlock()
+					return nil
+				},
+				remountBootRO: func() error {
+					remountMu.Lock()
+					remountEvents = append(remountEvents, "ro")
+					remountMu.Unlock()
+					return nil
+				},
+				useMockBackends: true,
+			})
+		}()
+
+		client := &http.Client{Timeout: time.Second}
+		deadline := time.Now().Add(5 * time.Second)
+		ready := false
+		for time.Now().Before(deadline) {
+			resp, reqErr := client.Get("http://" + httpAddr + "/api/v1/health")
+			if reqErr == nil {
+				_ = resp.Body.Close() // Best-effort close during readiness poll.
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !ready {
+			cancelRun()
+			t.Fatalf("endpoint HTTP server did not become ready within timeout")
+		}
+
+		gotState, err := updater.ReadUbootDat(ubootPath)
+		if err != nil {
+			cancelRun()
+			t.Fatalf("ReadUbootDat() error: %v", err)
+		}
+		wantState := updater.UbootState{
+			Version:     updater.UbootDatVersion,
+			BootCounter: 0,
+			ActiveSlot:  updater.SlotB,
+		}
+		if gotState != wantState {
+			t.Errorf("uboot.dat after healthy start = %+v, want %+v", gotState, wantState)
+		}
+
+		remountMu.Lock()
+		gotEvents := slices.Clone(remountEvents)
+		remountMu.Unlock()
+		if !slices.Equal(gotEvents, []string{"rw", "ro"}) {
+			t.Errorf("remount events = %v, want [rw ro]", gotEvents)
+		}
+
+		cancelRun()
+		if err := <-runErrCh; err != nil {
+			t.Fatalf("run() exited with error after graceful cancellation: %v", err)
+		}
+	})
 }

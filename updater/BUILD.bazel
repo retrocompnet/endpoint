@@ -3,7 +3,9 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "updater",
     srcs = [
+        "ab.go",
         "ota.go",
+        "uboot.go",
         "updater.go",
     ],
     importpath = "retrocomp.network/endpoint/updater",
@@ -16,7 +18,10 @@ go_library(
 
 go_test(
     name = "updater_test",
-    srcs = ["updater_test.go"],
+    srcs = [
+        "ab_test.go",
+        "updater_test.go",
+    ],
     embed = [":updater"],
     deps = [
         "//librcn-api:go",

@@ -1,0 +1,269 @@
+// Copyright 2026, Retrocomp Networks Foundation, Inc.
+//
+// This file is part of RCN endpoint, a user-facing program to make
+// management of an RCN endpoint easy.
+//
+// librcn-api is free software: you can redistribute it and/or
+// modify it under the terms of the GNU General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+package updater
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha512"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+
+	"retrocomp.network/pkg/keytable"
+)
+
+const (
+	// DefaultMaxRootfsBytes caps decompressed A/B rootfs images (512 MiB) when
+	// ABFlashConfig.MaxImageBytes is not explicitly set.
+	DefaultMaxRootfsBytes int64 = 512 << 20
+
+	abCopyBufSize = 32 << 10
+)
+
+// Sentinel errors returned by ApplySignedABUpdate.
+var (
+	ErrInvalidABConfig  = errors.New("updater: invalid A/B flash configuration")
+	ErrImageTooLarge    = errors.New("updater: decompressed rootfs image exceeds size limit")
+	ErrReadBackMismatch = errors.New("updater: flashed slot read-back SHA-384 digest mismatch")
+)
+
+// ABFlashConfig configures a verified A/B rootfs partition flash and uboot.dat
+// slot switch.
+type ABFlashConfig struct {
+	Verifier      *keytable.Verifier
+	ActiveSlot    Slot
+	SlotAPath     string
+	SlotBPath     string
+	UbootDatPath  string
+	RemountBootRW func() error
+	RemountBootRO func() error
+	MaxImageBytes int64
+}
+
+// ApplySignedABUpdate verifies a CRYPTO_SUITE_VERSION_V1 signed ReleaseManifest
+// over gzippedRootfs, streams the decompressed ext4 rootfs strictly to the
+// inactive A/B slot, verifies full read-back SHA-384 integrity from the target
+// slot, and only then atomically switches uboot.dat to boot the new slot with
+// BootCounter = 0.
+//
+// On any verification, decompression, I/O, or read-back failure, neither the
+// active slot nor uboot.dat is modified.
+func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *ReleaseManifest, gzippedRootfs []byte) (Slot, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if cfg.Verifier == nil {
+		return 0, ErrNilVerifier
+	}
+	if !cfg.ActiveSlot.Valid() {
+		return 0, fmt.Errorf("%w: active slot %d", ErrInvalidSlot, uint8(cfg.ActiveSlot))
+	}
+	if cfg.SlotAPath == "" || cfg.SlotBPath == "" || cfg.UbootDatPath == "" {
+		return 0, fmt.Errorf("%w: slot paths and uboot.dat path are required", ErrInvalidABConfig)
+	}
+	if cfg.SlotAPath == cfg.SlotBPath {
+		return 0, fmt.Errorf("%w: slot A and slot B paths must be distinct", ErrInvalidABConfig)
+	}
+
+	// Step 1: Fail-closed CRYPTO_SUITE_VERSION_V1 signature + SHA-384 verification
+	// BEFORE touching any block device or uboot.dat.
+	if err := VerifyReleaseManifest(cfg.Verifier, manifest, gzippedRootfs); err != nil {
+		return 0, err
+	}
+
+	// Step 2: Always target the inactive slot; never write to ActiveSlot.
+	targetSlot := cfg.ActiveSlot.Other()
+	targetPath := cfg.SlotBPath
+	if targetSlot == SlotA {
+		targetPath = cfg.SlotAPath
+	}
+
+	maxImageBytes := cfg.MaxImageBytes
+	if maxImageBytes <= 0 {
+		maxImageBytes = DefaultMaxRootfsBytes
+	}
+
+	// Step 3: Decompress gzippedRootfs with a strict size cap, stream to target,
+	// compute SHA-384 while writing, and fsync.
+	written, writtenDigest, err := flashAndVerifySlot(ctx, targetPath, gzippedRootfs, maxImageBytes)
+	if err != nil {
+		return 0, err
+	}
+	if written == 0 {
+		return 0, fmt.Errorf("%w: decompressed rootfs image is empty", ErrInvalidManifest)
+	}
+
+	// Step 4: Read back written bytes and confirm SHA-384 matches before switching.
+	if err := verifySlotReadBack(ctx, targetPath, written, writtenDigest); err != nil {
+		return 0, err
+	}
+
+	// Step 5: Atomically flip uboot.dat to targetSlot with BootCounter = 0.
+	if cfg.RemountBootRW != nil {
+		if err := cfg.RemountBootRW(); err != nil {
+			return 0, fmt.Errorf("remount boot rw: %w", err)
+		}
+	}
+
+	writeErr := WriteUbootDatAtomic(cfg.UbootDatPath, UbootState{
+		Version:     UbootDatVersion,
+		BootCounter: 0,
+		ActiveSlot:  targetSlot,
+	})
+
+	var roErr error
+	if cfg.RemountBootRO != nil {
+		roErr = cfg.RemountBootRO()
+	}
+
+	if writeErr != nil {
+		if roErr != nil {
+			return 0, fmt.Errorf("%w (remount boot ro: %v)", writeErr, roErr)
+		}
+		return 0, writeErr
+	}
+	if roErr != nil {
+		return 0, fmt.Errorf("remount boot ro: %w", roErr)
+	}
+	return targetSlot, nil
+}
+
+func flashAndVerifySlot(ctx context.Context, targetPath string, gzippedRootfs []byte, maxImageBytes int64) (int64, []byte, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(gzippedRootfs))
+	if err != nil {
+		return 0, nil, fmt.Errorf("open gzip rootfs: %w", err)
+	}
+	gzClosed := false
+	defer func() {
+		if !gzClosed {
+			// Best-effort close on error path; happy path checks gz.Close() explicitly.
+			_ = gz.Close()
+		}
+	}()
+
+	targetFile, err := os.OpenFile(targetPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return 0, nil, fmt.Errorf("open target slot: %w", err)
+	}
+	targetClosed := false
+	defer func() {
+		if !targetClosed {
+			// Best-effort close on error path; happy path checks targetFile.Close() explicitly.
+			_ = targetFile.Close()
+		}
+	}()
+
+	stat, err := targetFile.Stat()
+	if err != nil {
+		return 0, nil, fmt.Errorf("stat target slot: %w", err)
+	}
+
+	limited := io.LimitReader(gz, maxImageBytes+1)
+	hasher := sha512.New384()
+	buf := make([]byte, abCopyBufSize)
+	var written int64
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		n, readErr := limited.Read(buf)
+		if n > 0 {
+			written += int64(n)
+			if written > maxImageBytes {
+				return 0, nil, fmt.Errorf("%w: exceeded %d bytes", ErrImageTooLarge, maxImageBytes)
+			}
+			chunk := buf[:n]
+			if _, writeErr := targetFile.Write(chunk); writeErr != nil {
+				return 0, nil, fmt.Errorf("write target slot: %w", writeErr)
+			}
+			// hash.Hash.Write never returns an error.
+			_, _ = hasher.Write(chunk)
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return 0, nil, fmt.Errorf("decompress gzip rootfs: %w", readErr)
+		}
+	}
+
+	gzClosed = true
+	if err := gz.Close(); err != nil {
+		return 0, nil, fmt.Errorf("verify gzip trailer: %w", err)
+	}
+
+	if stat.Mode().IsRegular() {
+		if err := targetFile.Truncate(written); err != nil {
+			return 0, nil, fmt.Errorf("truncate target slot image: %w", err)
+		}
+	}
+
+	if err := targetFile.Sync(); err != nil {
+		return 0, nil, fmt.Errorf("fsync target slot: %w", err)
+	}
+
+	targetClosed = true
+	if err := targetFile.Close(); err != nil {
+		return 0, nil, fmt.Errorf("close target slot: %w", err)
+	}
+	return written, hasher.Sum(nil), nil
+}
+
+func verifySlotReadBack(ctx context.Context, targetPath string, written int64, wantDigest []byte) error {
+	f, err := os.Open(targetPath)
+	if err != nil {
+		return fmt.Errorf("reopen target slot for read-back: %w", err)
+	}
+	defer func() {
+		// Read-only handle; close error cannot affect verified digest.
+		_ = f.Close()
+	}()
+
+	hasher := sha512.New384()
+	buf := make([]byte, abCopyBufSize)
+	remaining := written
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		toRead := int64(len(buf))
+		if remaining < toRead {
+			toRead = remaining
+		}
+		n, readErr := io.ReadFull(f, buf[:toRead])
+		if readErr != nil {
+			return fmt.Errorf("%w: read-back failed after %d/%d bytes: %v", ErrReadBackMismatch, written-remaining+int64(n), written, readErr)
+		}
+		// hash.Hash.Write never returns an error.
+		_, _ = hasher.Write(buf[:n])
+		remaining -= int64(n)
+	}
+
+	gotDigest := hasher.Sum(nil)
+	if subtle.ConstantTimeCompare(gotDigest, wantDigest) != 1 {
+		return ErrReadBackMismatch
+	}
+	return nil
+}

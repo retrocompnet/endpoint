@@ -37,8 +37,10 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -92,6 +94,8 @@ var (
 	flagTLSCert          = flag.String("tls-cert", "", "Path to optional client TLS certificate PEM for mTLS to coordination server")
 	flagTLSKey           = flag.String("tls-key", "", "Path to optional client TLS private key PEM for mTLS to coordination server")
 	flagTLSServerName    = flag.String("tls-server-name", "", "Optional TLS SNI server name override for coordination server")
+	flagUbootDat         = flag.String("uboot-dat", "", "Path to U-Boot A/B boot state file (e.g. /uboot/uboot.dat)")
+	flagConfirmBoot      = flag.Bool("confirm-boot", false, "Reset U-Boot A/B boot counter after startup checks and HTTP listener bind succeed")
 	flagUseMockBackends  = flag.Bool("use-mock-backends", false, "Use in-memory WireGuard and NAT backends for non-root local testing")
 )
 
@@ -128,6 +132,10 @@ type endpointConfig struct {
 	tlsCert          string
 	tlsKey           string
 	tlsServerName    string
+	ubootDatPath     string
+	confirmBoot      bool
+	remountBootRW    func() error
+	remountBootRO    func() error
 	useMockBackends  bool
 	wgBackend        wireguard.Backend
 	probeInterval    time.Duration
@@ -722,6 +730,15 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		return fmt.Errorf("listen on %q: %w", cfg.listen, err)
 	}
 
+	if cfg.confirmBoot && cfg.ubootDatPath != "" {
+		remountRW, remountRO := bootRemountFuncs(cfg)
+		if confirmErr := updater.ConfirmBoot(cfg.ubootDatPath, remountRW, remountRO); confirmErr != nil {
+			logger.Error("confirm A/B boot failed", "uboot_dat", cfg.ubootDatPath, "err", confirmErr)
+		} else {
+			logger.Info("confirmed A/B boot", "uboot_dat", cfg.ubootDatPath)
+		}
+	}
+
 	server := &http.Server{
 		Handler: newRouter(routerDeps{
 			database:           database,
@@ -777,6 +794,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	return nil
 }
 
+func remountUboot(mode string) error {
+	out, err := exec.Command("mount", "-o", "remount,"+mode, "/uboot").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("mount -o remount,%s /uboot: %w (%s)", mode, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func bootRemountFuncs(cfg endpointConfig) (func() error, func() error) {
+	if cfg.remountBootRW != nil || cfg.remountBootRO != nil {
+		return cfg.remountBootRW, cfg.remountBootRO
+	}
+	clean := filepath.Clean(cfg.ubootDatPath)
+	if clean == "/uboot/uboot.dat" || strings.HasPrefix(clean, "/uboot/") {
+		return func() error { return remountUboot("rw") }, func() error { return remountUboot("ro") }
+	}
+	return nil, nil
+}
+
 func main() {
 	flag.Parse()
 
@@ -813,6 +849,8 @@ func main() {
 		tlsCert:          *flagTLSCert,
 		tlsKey:           *flagTLSKey,
 		tlsServerName:    *flagTLSServerName,
+		ubootDatPath:     *flagUbootDat,
+		confirmBoot:      *flagConfirmBoot,
 		useMockBackends:  *flagUseMockBackends,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
