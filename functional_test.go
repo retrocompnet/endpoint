@@ -665,14 +665,16 @@ func TestEndpointRunWithCoordAndGracefulShutdown(t *testing.T) {
 	runErrCh := make(chan error, 1)
 	go func() {
 		runErrCh <- run(runCtx, logger, endpointConfig{
-			listen:          httpAddr,
-			dataPath:        t.TempDir(),
-			coordAddr:       grpcLis.Addr().String(),
-			coordPubFile:    pubPath,
-			wgIface:         "wg0",
-			lanIface:        "eth0",
-			natTable:        "rcn_nat",
-			useMockBackends: true,
+			listen:           httpAddr,
+			dataPath:         t.TempDir(),
+			coordAddr:        grpcLis.Addr().String(),
+			coordPubFile:     pubPath,
+			wgIface:          "wg0",
+			lanIface:         "eth0",
+			natTable:         "rcn_nat",
+			pqListen:         "127.0.0.1:0",
+			pqRotateInterval: time.Minute,
+			useMockBackends:  true,
 		})
 	}()
 
@@ -685,7 +687,9 @@ func TestEndpointRunWithCoordAndGracefulShutdown(t *testing.T) {
 		if err == nil {
 			body, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close() // Best-effort close during readiness poll.
-			if readErr == nil && resp.StatusCode == http.StatusOK && strings.Contains(string(body), "rcn_coord_connected 1\n") {
+			if readErr == nil && resp.StatusCode == http.StatusOK &&
+				strings.Contains(string(body), "rcn_coord_connected 1\n") &&
+				strings.Contains(string(body), "rcn_pq_psk_peers 0\n") {
 				ready = true
 				break
 			}
@@ -695,6 +699,27 @@ func TestEndpointRunWithCoordAndGracefulShutdown(t *testing.T) {
 	if !ready {
 		cancel()
 		t.Fatalf("endpoint failed to become ready and connect to coord within timeout")
+	}
+
+	// Verify /api/v1/status immediately exposes the ML-KEM-1024 fingerprint and pq_psk_peers.
+	statusCode, _, statusBody := httpGetBody(t, client, "http://"+httpAddr+"/api/v1/status")
+	if statusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("GET /api/v1/status status = %d, want %d", statusCode, http.StatusOK)
+	}
+	var statusResp struct {
+		MLKEMFingerprint string `json:"mlkem_fingerprint"`
+		PQPSKPeers       int    `json:"pq_psk_peers"`
+	}
+	if err := json.Unmarshal(statusBody, &statusResp); err != nil {
+		cancel()
+		t.Fatalf("unmarshal /api/v1/status: %v", err)
+	}
+	if len(statusResp.MLKEMFingerprint) != 44 {
+		t.Errorf("GET /api/v1/status mlkem_fingerprint len = %d (%q), want 44", len(statusResp.MLKEMFingerprint), statusResp.MLKEMFingerprint)
+	}
+	if statusResp.PQPSKPeers != 0 {
+		t.Errorf("GET /api/v1/status pq_psk_peers = %d, want 0", statusResp.PQPSKPeers)
 	}
 
 	cancel()

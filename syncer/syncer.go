@@ -54,10 +54,18 @@ const (
 	maxReconnectBackoff     = 2 * time.Second
 )
 
+// Sentinel errors returned by package syncer.
+var (
+	// ErrPeerNotActive is returned by SetPeerPSK when the target peer is not
+	// present in the currently reconciled active peer set.
+	ErrPeerNotActive = errors.New("syncer: peer is not active in current key table")
+)
+
 // SyncStatus is an immutable snapshot of a Syncer's live synchronization state.
 type SyncStatus struct {
 	Epoch        uint64
 	PeerCount    int
+	PSKPeerCount int
 	ExpiresAt    time.Time
 	LeaseExpired bool
 	Connected    bool
@@ -67,39 +75,45 @@ type SyncStatus struct {
 
 // Config configures a Syncer instance.
 type Config struct {
-	Client           rcnpb.CoordinationClient
-	Verifier         *keytable.Verifier
-	Backend          wireguard.Backend
-	DB               *db.Database
-	SelfPubKey       [32]byte
-	Now              func() time.Time
-	WatchdogInterval time.Duration
+	Client            rcnpb.CoordinationClient
+	Verifier          *keytable.Verifier
+	Backend           wireguard.Backend
+	DB                *db.Database
+	SelfPubKey        [32]byte
+	Now               func() time.Time
+	WatchdogInterval  time.Duration
+	OnKeyTableApplied func(kt *rcnpb.KeyTable)
+	OnLeaseExpired    func()
 }
 
 // Syncer maintains fail-closed KeyTable synchronization between a Coordination
 // gRPC service and a local wireguard.Backend. All exported methods are safe for
 // concurrent use.
 type Syncer struct {
-	client           rcnpb.CoordinationClient
-	verifier         *keytable.Verifier
-	backend          wireguard.Backend
-	db               *db.Database
-	selfPubKey       [32]byte
-	now              func() time.Time
-	watchdogInterval time.Duration
+	client            rcnpb.CoordinationClient
+	verifier          *keytable.Verifier
+	backend           wireguard.Backend
+	db                *db.Database
+	selfPubKey        [32]byte
+	now               func() time.Time
+	watchdogInterval  time.Duration
+	onKeyTableApplied func(kt *rcnpb.KeyTable)
+	onLeaseExpired    func()
 
-	// applyMu serializes table verification/application, persistence, and lease
-	// expiry purges so backend and database updates are strictly ordered.
+	// applyMu serializes table verification/application, PSK updates, persistence,
+	// and lease expiry purges so backend and database updates are strictly ordered.
 	applyMu sync.Mutex
 
-	// mu protects the in-memory status snapshot fields and epochNotify channel.
+	// mu protects the in-memory status snapshot fields, peerPSKs, and epochNotify channel.
 	mu            sync.RWMutex
 	lastSeenEpoch uint64
+	notifiedEpoch uint64
 	expiresAt     time.Time
 	leaseExpired  bool
 	connected     bool
 	lastErr       string
 	peers         []wireguard.PeerConfig
+	peerPSKs      map[[32]byte][32]byte
 	epochNotify   chan struct{}
 }
 
@@ -135,94 +149,195 @@ func New(cfg Config) (*Syncer, error) {
 	}
 
 	return &Syncer{
-		client:           cfg.Client,
-		verifier:         cfg.Verifier,
-		backend:          cfg.Backend,
-		db:               cfg.DB,
-		selfPubKey:       cfg.SelfPubKey,
-		now:              nowFn,
-		watchdogInterval: watchdog,
-		lastSeenEpoch:    initialEpoch,
-		epochNotify:      make(chan struct{}),
+		client:            cfg.Client,
+		verifier:          cfg.Verifier,
+		backend:           cfg.Backend,
+		db:                cfg.DB,
+		selfPubKey:        cfg.SelfPubKey,
+		now:               nowFn,
+		watchdogInterval:  watchdog,
+		onKeyTableApplied: cfg.OnKeyTableApplied,
+		onLeaseExpired:    cfg.OnLeaseExpired,
+		lastSeenEpoch:     initialEpoch,
+		notifiedEpoch:     initialEpoch,
+		peerPSKs:          make(map[[32]byte][32]byte),
+		epochNotify:       make(chan struct{}),
 	}, nil
 }
 
 // ApplySignedTable verifies skt fail-closed against the pinned verifier, current
-// clock, and highest seen epoch, reconciles remote peers, applies them to the
-// backend, and durably persists last_seen_epoch when a database is configured.
+// clock, and highest seen epoch, reconciles remote peers, overlays negotiated
+// PresharedKeys, applies them to the backend, and durably persists last_seen_epoch
+// when a database is configured.
 func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
 	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
 
 	lastSeen := s.lastSeen()
 	kt, err := s.verifier.VerifySignedKeyTable(skt, s.now(), lastSeen)
 	if err != nil {
 		s.setLastError(err)
+		s.applyMu.Unlock()
 		return err
 	}
 
 	peers, err := wireguard.Reconcile(kt, s.selfPubKey)
 	if err != nil {
 		s.setLastError(err)
+		s.applyMu.Unlock()
 		return fmt.Errorf("reconcile key table: %w", err)
 	}
 
+	s.mu.RLock()
+	for i := range peers {
+		if psk, ok := s.peerPSKs[peers[i].PublicKey]; ok {
+			peers[i].PresharedKey = psk
+		}
+	}
+	s.mu.RUnlock()
+
 	if err := s.backend.ApplyPeers(peers); err != nil {
 		s.setLastError(err)
+		s.applyMu.Unlock()
 		return fmt.Errorf("apply wireguard peers: %w", err)
 	}
 
 	if s.db != nil {
 		if err := s.db.PutKey(LastSeenEpochSettingKey, strconv.FormatUint(kt.Epoch, 10)); err != nil {
 			s.setLastError(err)
+			s.applyMu.Unlock()
 			return fmt.Errorf("persist %s: %w", LastSeenEpochSettingKey, err)
 		}
 	}
 
+	activeKeys := make(map[[32]byte]struct{}, len(peers))
+	for _, p := range peers {
+		activeKeys[p.PublicKey] = struct{}{}
+	}
+
 	s.mu.Lock()
+	for pub := range s.peerPSKs {
+		if _, ok := activeKeys[pub]; !ok {
+			s.peerPSKs[pub] = [32]byte{}
+			delete(s.peerPSKs, pub)
+		}
+	}
 	s.lastSeenEpoch = kt.Epoch
 	s.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
 	s.leaseExpired = false
 	s.lastErr = ""
 	s.peers = wireguard.ClonePeerConfigs(peers)
-	close(s.epochNotify)
-	s.epochNotify = make(chan struct{})
+	s.mu.Unlock()
+
+	s.applyMu.Unlock()
+
+	if s.onKeyTableApplied != nil {
+		s.onKeyTableApplied(kt)
+	}
+
+	s.mu.Lock()
+	if kt.Epoch > s.notifiedEpoch {
+		s.notifiedEpoch = kt.Epoch
+		close(s.epochNotify)
+		s.epochNotify = make(chan struct{})
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// SetPeerPSK installs a negotiated 32-byte WireGuard PresharedKey for peerWGPub
+// and re-applies the active peer set to the backend. It fails closed with
+// keytable.ErrLeaseExpired when the lease has expired or ErrPeerNotActive when
+// peerWGPub is unknown or revoked.
+func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	s.mu.RLock()
+	leaseExpired := s.leaseExpired
+	expiresAt := s.expiresAt
+	peersCopy := wireguard.ClonePeerConfigs(s.peers)
+	s.mu.RUnlock()
+
+	if leaseExpired || (!expiresAt.IsZero() && s.now().Unix() > expiresAt.Unix()) {
+		return keytable.ErrLeaseExpired
+	}
+
+	found := false
+	for i := range peersCopy {
+		if peersCopy[i].PublicKey == peerWGPub {
+			peersCopy[i].PresharedKey = psk
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ErrPeerNotActive
+	}
+
+	if err := s.backend.ApplyPeers(peersCopy); err != nil {
+		s.setLastError(err)
+		return fmt.Errorf("apply wireguard peer PSK: %w", err)
+	}
+
+	s.mu.Lock()
+	if psk == ([32]byte{}) {
+		s.peerPSKs[peerWGPub] = [32]byte{}
+		delete(s.peerPSKs, peerWGPub)
+	} else {
+		s.peerPSKs[peerWGPub] = psk
+	}
+	s.peers = wireguard.ClonePeerConfigs(peersCopy)
 	s.mu.Unlock()
 	return nil
 }
 
 // CheckLease checks whether the active verified KeyTable lease has expired.
 // When local time exceeds expires_at_unix, it immediately purges all peers from
-// the backend fail-closed, clears active peers, and marks LeaseExpired true.
+// the backend fail-closed, zeroes and clears stored peer PSKs, clears active
+// peers, and marks LeaseExpired true.
 func (s *Syncer) CheckLease() (bool, error) {
 	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
 
 	s.mu.RLock()
 	expiresAt := s.expiresAt
 	alreadyExpired := s.leaseExpired
 	hasPeers := len(s.peers) > 0
+	hasPSKs := len(s.peerPSKs) > 0
 	s.mu.RUnlock()
 
 	if expiresAt.IsZero() {
+		s.applyMu.Unlock()
 		return false, nil
 	}
 	if s.now().Unix() <= expiresAt.Unix() {
+		s.applyMu.Unlock()
 		return false, nil
 	}
 
-	if !alreadyExpired || hasPeers {
+	shouldPurge := !alreadyExpired || hasPeers || hasPSKs
+	if shouldPurge {
 		if err := s.backend.PurgeAllPeers(); err != nil {
 			s.setLastError(err)
+			s.applyMu.Unlock()
 			return true, fmt.Errorf("purge expired peers: %w", err)
 		}
 	}
 
 	s.mu.Lock()
+	for pub := range s.peerPSKs {
+		s.peerPSKs[pub] = [32]byte{}
+		delete(s.peerPSKs, pub)
+	}
 	s.peers = nil
 	s.leaseExpired = true
 	s.lastErr = keytable.ErrLeaseExpired.Error()
 	s.mu.Unlock()
+
+	s.applyMu.Unlock()
+
+	if shouldPurge && s.onLeaseExpired != nil {
+		s.onLeaseExpired()
+	}
 	return true, nil
 }
 
@@ -348,9 +463,17 @@ func (s *Syncer) Status() SyncStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	pskCount := 0
+	for _, p := range s.peers {
+		if p.HasPresharedKey() {
+			pskCount++
+		}
+	}
+
 	return SyncStatus{
 		Epoch:        s.lastSeenEpoch,
 		PeerCount:    len(s.peers),
+		PSKPeerCount: pskCount,
 		ExpiresAt:    s.expiresAt,
 		LeaseExpired: s.leaseExpired,
 		Connected:    s.connected,
@@ -364,7 +487,7 @@ func (s *Syncer) Status() SyncStatus {
 func (s *Syncer) WaitForEpoch(ctx context.Context, targetEpoch uint64) error {
 	for {
 		s.mu.RLock()
-		if s.lastSeenEpoch >= targetEpoch {
+		if s.notifiedEpoch >= targetEpoch {
 			s.mu.RUnlock()
 			return nil
 		}

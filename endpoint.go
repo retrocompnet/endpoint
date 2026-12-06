@@ -47,6 +47,7 @@ import (
 	"retrocomp.network/endpoint/controllers"
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
+	"retrocomp.network/endpoint/pqdaemon"
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/updater"
 	"retrocomp.network/endpoint/wireguard"
@@ -60,14 +61,16 @@ var (
 	//go:embed tmpl
 	templates embed.FS
 
-	flagListen          = flag.String("listen", ":80", "HTTP listen address")
-	flagDataPath        = flag.String("data-path", "/data/user", "Path to persistent user data storage")
-	flagCoordAddr       = flag.String("coord-addr", "", "Optional gRPC address of the coordination server")
-	flagCoordPubFile    = flag.String("coord-pub-file", "", "Path to pinned coordination PublicKeyV1 JSON file")
-	flagWGIface         = flag.String("wg-iface", "wg0", "WireGuard interface name")
-	flagLANIface        = flag.String("lan-iface", "eth0", "Local retro LAN interface name")
-	flagNATTable        = flag.String("nat-table", "rcn_nat", "nftables IPv4 NAT table name")
-	flagUseMockBackends = flag.Bool("use-mock-backends", false, "Use in-memory WireGuard and NAT backends for non-root local testing")
+	flagListen           = flag.String("listen", ":80", "HTTP listen address")
+	flagDataPath         = flag.String("data-path", "/data/user", "Path to persistent user data storage")
+	flagCoordAddr        = flag.String("coord-addr", "", "Optional gRPC address of the coordination server")
+	flagCoordPubFile     = flag.String("coord-pub-file", "", "Path to pinned coordination PublicKeyV1 JSON file")
+	flagWGIface          = flag.String("wg-iface", "wg0", "WireGuard interface name")
+	flagLANIface         = flag.String("lan-iface", "eth0", "Local retro LAN interface name")
+	flagNATTable         = flag.String("nat-table", "rcn_nat", "nftables IPv4 NAT table name")
+	flagPQListen         = flag.String("pq-listen", ":51821", "UDP listen address for live ML-KEM-1024 PSK daemon (empty disables)")
+	flagPQRotateInterval = flag.Duration("pq-rotate-interval", pqdaemon.DefaultRotateInterval, "Interval between pairwise ML-KEM-1024 PSK rotations")
+	flagUseMockBackends  = flag.Bool("use-mock-backends", false, "Use in-memory WireGuard and NAT backends for non-root local testing")
 )
 
 const (
@@ -78,14 +81,16 @@ const (
 )
 
 type endpointConfig struct {
-	listen          string
-	dataPath        string
-	coordAddr       string
-	coordPubFile    string
-	wgIface         string
-	lanIface        string
-	natTable        string
-	useMockBackends bool
+	listen           string
+	dataPath         string
+	coordAddr        string
+	coordPubFile     string
+	wgIface          string
+	lanIface         string
+	natTable         string
+	pqListen         string
+	pqRotateInterval time.Duration
+	useMockBackends  bool
 }
 
 func loggingMiddleware(next http.Handler) http.Handler {
@@ -143,6 +148,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			logger.Warn("close database", "err", closeErr)
 		}
 	}()
+
+	mlkemKP, err := wireguard.EnsureMLKEMKeyPair(database)
+	if err != nil {
+		return fmt.Errorf("ensure ML-KEM-1024 keypair: %w", err)
+	}
 
 	var natBackend wireguard.NATBackend
 	if cfg.useMockBackends {
@@ -212,13 +222,43 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			}
 		}()
 
-		s, err := syncer.New(syncer.Config{
+		syncerCfg := syncer.Config{
 			Client:     rcnpb.NewCoordinationClient(coordConn),
 			Verifier:   verifier,
 			Backend:    wgBackend,
 			DB:         database,
 			SelfPubKey: selfPub,
-		})
+		}
+
+		var (
+			s   *syncer.Syncer
+			pqd *pqdaemon.Daemon
+		)
+		if cfg.pqListen != "" {
+			pqd, err = pqdaemon.New(pqdaemon.Config{
+				SelfWGPub:      selfPub,
+				SelfMLKEM:      mlkemKP,
+				RotateInterval: cfg.pqRotateInterval,
+				OnPSKUpdated: func(peerWGPub [32]byte, psk [32]byte) {
+					if setErr := s.SetPeerPSK(peerWGPub, psk); setErr != nil {
+						logger.Warn("apply negotiated PQ PSK", "err", setErr)
+					}
+				},
+			})
+			if err != nil {
+				return fmt.Errorf("initialize PQ PSK daemon: %w", err)
+			}
+			syncerCfg.OnKeyTableApplied = func(kt *rcnpb.KeyTable) {
+				if updErr := pqd.UpdateKeyTable(kt); updErr != nil {
+					logger.Warn("update PQ PSK daemon key table", "err", updErr)
+				}
+			}
+			syncerCfg.OnLeaseExpired = func() {
+				pqd.PurgeAll()
+			}
+		}
+
+		s, err = syncer.New(syncerCfg)
 		if err != nil {
 			return fmt.Errorf("initialize keytable syncer: %w", err)
 		}
@@ -231,6 +271,22 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 				logger.Error("keytable syncer exited with error", "err", runErr)
 			}
 		}()
+
+		if pqd != nil {
+			syncWG.Add(1)
+			go func() {
+				defer syncWG.Done()
+				if pqErr := pqd.ListenAndServe(ctx, cfg.pqListen); pqErr != nil && !errors.Is(pqErr, context.Canceled) {
+					logger.Error("PQ PSK daemon exited with error", "err", pqErr)
+				}
+			}()
+			logger.Info("started PQ PSK UDP daemon",
+				"pq_listen", cfg.pqListen,
+				"pq_rotate_interval", cfg.pqRotateInterval,
+				"mlkem_fingerprint", mlkemKP.FingerprintBase64(),
+			)
+		}
+
 		logger.Info("started coordination keytable syncer",
 			"coord_addr", cfg.coordAddr,
 			"coord_key_id", pubKey.KeyID,
@@ -293,14 +349,16 @@ func main() {
 	defer stop()
 
 	cfg := endpointConfig{
-		listen:          *flagListen,
-		dataPath:        *flagDataPath,
-		coordAddr:       *flagCoordAddr,
-		coordPubFile:    *flagCoordPubFile,
-		wgIface:         *flagWGIface,
-		lanIface:        *flagLANIface,
-		natTable:        *flagNATTable,
-		useMockBackends: *flagUseMockBackends,
+		listen:           *flagListen,
+		dataPath:         *flagDataPath,
+		coordAddr:        *flagCoordAddr,
+		coordPubFile:     *flagCoordPubFile,
+		wgIface:          *flagWGIface,
+		lanIface:         *flagLANIface,
+		natTable:         *flagNATTable,
+		pqListen:         *flagPQListen,
+		pqRotateInterval: *flagPQRotateInterval,
+		useMockBackends:  *flagUseMockBackends,
 	}
 	if err := run(ctx, logger, cfg); err != nil {
 		logger.Error("RCN Endpoint exited with error", "err", err)

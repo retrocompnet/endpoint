@@ -461,3 +461,153 @@ func TestSyncer_FailClosedLeaseWatchdog(t *testing.T) {
 		t.Fatalf("background watchdog did not purge expired peers: status=%+v backendPeers=%d", s.Status(), len(backend.Peers()))
 	}
 }
+
+func TestSyncer_PeerPSKOverlayRevocationAndLeaseExpiry(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const leaseTTL = 30 * time.Minute
+	env := startTestCoord(t, leaseTTL)
+
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+	}
+	unknownPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(unknown) error: %v", err)
+	}
+
+	var (
+		hookMu       sync.Mutex
+		appliedEpoch uint64
+		expiredCalls int
+	)
+
+	s, err := syncer.New(syncer.Config{
+		Client:     env.client,
+		Verifier:   env.verifier,
+		Backend:    backend,
+		SelfPubKey: selfPub,
+		Now:        env.clock.Now,
+		OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+			hookMu.Lock()
+			appliedEpoch = kt.Epoch
+			hookMu.Unlock()
+		},
+		OnLeaseExpired: func() {
+			hookMu.Lock()
+			expiredCalls++
+			hookMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(epoch 2) error: %v", err)
+	}
+
+	hookMu.Lock()
+	gotApplied := appliedEpoch
+	hookMu.Unlock()
+	if gotApplied != 2 {
+		t.Fatalf("OnKeyTableApplied epoch = %d, want 2", gotApplied)
+	}
+
+	// Unknown peer must be rejected fail-closed.
+	var psk1 [32]byte
+	for i := range psk1 {
+		psk1[i] = byte(i + 1)
+	}
+	if err := s.SetPeerPSK(unknownPub, psk1); !errors.Is(err, syncer.ErrPeerNotActive) {
+		t.Errorf("SetPeerPSK(unknown) error = %v, want %v", err, syncer.ErrPeerNotActive)
+	}
+
+	// Installing PSK on active peer updates backend and Status().PSKPeerCount.
+	if err := s.SetPeerPSK(peerPub, psk1); err != nil {
+		t.Fatalf("SetPeerPSK(peer) error: %v", err)
+	}
+	if got := s.Status().PSKPeerCount; got != 1 {
+		t.Errorf("Status().PSKPeerCount = %d, want 1", got)
+	}
+	peerCfg, ok := backend.PeerByKey(peerPub)
+	if !ok || peerCfg.PresharedKey != psk1 {
+		t.Fatalf("backend peer PSK = (%x, %v), want %x", peerCfg.PresharedKey, ok, psk1)
+	}
+
+	// Subsequent KeyTable reconciliation preserves stored PSK on surviving peer.
+	if _, err := env.store.AllocateClientIP(2, keytable.IPv4(10, 128, 0, 9)); err != nil {
+		t.Fatalf("AllocateClientIP(2) error: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(epoch 3) error: %v", err)
+	}
+	peerCfg, ok = backend.PeerByKey(peerPub)
+	if !ok || peerCfg.PresharedKey != psk1 {
+		t.Fatalf("backend peer PSK after reconcile = (%x, %v), want preserved %x", peerCfg.PresharedKey, ok, psk1)
+	}
+
+	// Revoking peer removes it and clears its PSK; SetPeerPSK fails closed.
+	if _, err := env.store.RevokeNode(2); err != nil {
+		t.Fatalf("RevokeNode(2) error: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(epoch 4) error: %v", err)
+	}
+	if got := s.Status().PSKPeerCount; got != 0 {
+		t.Errorf("Status().PSKPeerCount after revocation = %d, want 0", got)
+	}
+	if err := s.SetPeerPSK(peerPub, psk1); !errors.Is(err, syncer.ErrPeerNotActive) {
+		t.Errorf("SetPeerPSK(revoked peer) error = %v, want %v", err, syncer.ErrPeerNotActive)
+	}
+
+	// Re-enroll a peer (node 3), install PSK, expire lease -> CheckLease purges PSK and invokes OnLeaseExpired.
+	peer3Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer3) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(3, peer3Pub, keytable.IPv4(10, 253, 0, 3), nil, "eu-west"); err != nil {
+		t.Fatalf("EnrollNode(3) error: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(epoch 5) error: %v", err)
+	}
+	if err := s.SetPeerPSK(peer3Pub, psk1); err != nil {
+		t.Fatalf("SetPeerPSK(peer3) error: %v", err)
+	}
+
+	env.clock.Advance(leaseTTL + time.Second)
+	// SetPeerPSK fails closed even before CheckLease runs.
+	if err := s.SetPeerPSK(peer3Pub, psk1); !errors.Is(err, keytable.ErrLeaseExpired) {
+		t.Errorf("SetPeerPSK(expired lease) error = %v, want %v", err, keytable.ErrLeaseExpired)
+	}
+
+	expired, err := s.CheckLease()
+	if err != nil || !expired {
+		t.Fatalf("CheckLease() = (%v, %v), want (true, nil)", expired, err)
+	}
+	if got := s.Status().PSKPeerCount; got != 0 {
+		t.Errorf("Status().PSKPeerCount after lease expiry = %d, want 0", got)
+	}
+	hookMu.Lock()
+	gotExpiredCalls := expiredCalls
+	hookMu.Unlock()
+	if gotExpiredCalls != 1 {
+		t.Errorf("OnLeaseExpired call count = %d, want 1", gotExpiredCalls)
+	}
+}

@@ -1,0 +1,878 @@
+// Copyright 2026, Retrocomp Networks Foundation, Inc.
+//
+// This file is part of RCN endpoint, a user-facing program to make
+// management of an RCN endpoint easy.
+//
+// librcn-api is free software: you can redistribute it and/or
+// modify it under the terms of the GNU General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program. If not, see
+// <https://www.gnu.org/licenses/>.
+
+package pqdaemon_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"math/rand/v2"
+	"net"
+	"os"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"retrocomp.network/endpoint/pqdaemon"
+	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/keytable"
+	"retrocomp.network/pkg/pqpsk"
+)
+
+type fakeClock struct {
+	mu  sync.RWMutex
+	now time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Unix(1_700_000_000, 0).UTC()}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func testWGKey(seed byte) [keytable.WGKeySize]byte {
+	var k [keytable.WGKeySize]byte
+	for i := range k {
+		k[i] = seed + byte(i*7+1)
+	}
+	return k
+}
+
+type testPeerFixture struct {
+	nodeID uint64
+	wgPub  [keytable.WGKeySize]byte
+	kp     *pqpsk.KeyPair
+	mgmtIP uint32
+	host   string
+	port   uint32
+}
+
+func makePeerFixture(t *testing.T, nodeID uint64, seed byte, mgmtLastOctet byte, host string, port uint32) testPeerFixture {
+	t.Helper()
+	kp, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(%d) error: %v", nodeID, err)
+	}
+	return testPeerFixture{
+		nodeID: nodeID,
+		wgPub:  testWGKey(seed),
+		kp:     kp,
+		mgmtIP: keytable.IPv4(10, 253, 0, mgmtLastOctet),
+		host:   host,
+		port:   port,
+	}
+}
+
+func (f testPeerFixture) record() *rcnpb.PeerRecord {
+	commit := f.kp.CommitmentSHA256()
+	rec := &rcnpb.PeerRecord{
+		NodeId:            f.nodeID,
+		WgPublicKey:       append([]byte(nil), f.wgPub[:]...),
+		MgmtIp:            &rcnpb.Ipv4Address{Address: f.mgmtIP},
+		MlkemPublicKey:    f.kp.EncapsulationKeyBytes(),
+		MlkemPubkeySha256: append([]byte(nil), commit[:]...),
+	}
+	if f.host != "" {
+		rec.UnderlayEndpoints = []*rcnpb.UnderlayEndpoint{{Host: f.host, Port: f.port}}
+	}
+	return rec
+}
+
+func buildKeyTable(epoch uint64, peers ...*rcnpb.PeerRecord) *rcnpb.KeyTable {
+	return &rcnpb.KeyTable{
+		Epoch:         epoch,
+		IssuedAtUnix:  1_700_000_000,
+		ExpiresAtUnix: 1_700_003_600,
+		Peers:         peers,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+	}
+}
+
+func TestEncodeParseMessage_RoundTrip(t *testing.T) {
+	t.Parallel()
+
+	var ct [pqpsk.MLKEM1024CiphertextSize]byte
+	for i := range ct {
+		ct[i] = byte((i*31 + 17) & 0xff)
+	}
+
+	tests := []struct {
+		name string
+		msg  *pqdaemon.Message
+	}{
+		{
+			name: "init_message",
+			msg: &pqdaemon.Message{
+				Version:     pqdaemon.ProtocolVersion,
+				Type:        pqdaemon.MsgTypeInit,
+				Flags:       0,
+				Epoch:       42,
+				SessionID:   0x0102030405060708,
+				SenderWGPub: testWGKey(1),
+				Ciphertext:  ct,
+			},
+		},
+		{
+			name: "resp_message",
+			msg: &pqdaemon.Message{
+				Version:     pqdaemon.ProtocolVersion,
+				Type:        pqdaemon.MsgTypeResp,
+				Flags:       0,
+				Epoch:       999999,
+				SessionID:   0xfedcba9876543210,
+				SenderWGPub: testWGKey(2),
+				Ciphertext:  ct,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			encoded, err := pqdaemon.EncodeMessage(tt.msg)
+			if err != nil {
+				t.Fatalf("EncodeMessage() unexpected error: %v", err)
+			}
+			if got, want := len(encoded), pqdaemon.MessageSize; got != want {
+				t.Fatalf("len(EncodeMessage()) = %d, want %d", got, want)
+			}
+			if !bytes.Equal(encoded[:4], pqdaemon.Magic[:]) {
+				t.Errorf("encoded magic = %q, want %q", encoded[:4], pqdaemon.Magic[:])
+			}
+
+			parsed, err := pqdaemon.ParseMessage(encoded)
+			if err != nil {
+				t.Fatalf("ParseMessage() unexpected error: %v", err)
+			}
+			if *parsed != *tt.msg {
+				t.Errorf("ParseMessage(EncodeMessage(msg)) mismatch:\ngot  %+v\nwant %+v", parsed, tt.msg)
+			}
+		})
+	}
+}
+
+func TestEncodeMessage_ValidationErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		msg     *pqdaemon.Message
+		wantErr error
+	}{
+		{
+			name:    "nil_message",
+			msg:     nil,
+			wantErr: pqdaemon.ErrNilMessage,
+		},
+		{
+			name: "bad_version",
+			msg: &pqdaemon.Message{
+				Version: 2,
+				Type:    pqdaemon.MsgTypeInit,
+			},
+			wantErr: pqdaemon.ErrUnsupportedVersion,
+		},
+		{
+			name: "bad_type_zero",
+			msg: &pqdaemon.Message{
+				Version: pqdaemon.ProtocolVersion,
+				Type:    0,
+			},
+			wantErr: pqdaemon.ErrInvalidMessageType,
+		},
+		{
+			name: "bad_type_unknown",
+			msg: &pqdaemon.Message{
+				Version: pqdaemon.ProtocolVersion,
+				Type:    3,
+			},
+			wantErr: pqdaemon.ErrInvalidMessageType,
+		},
+		{
+			name: "non_zero_flags",
+			msg: &pqdaemon.Message{
+				Version: pqdaemon.ProtocolVersion,
+				Type:    pqdaemon.MsgTypeInit,
+				Flags:   1,
+			},
+			wantErr: pqdaemon.ErrNonZeroFlags,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := pqdaemon.EncodeMessage(tt.msg); !errors.Is(err, tt.wantErr) {
+				t.Errorf("EncodeMessage() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseMessage_RejectsInvalidPackets(t *testing.T) {
+	t.Parallel()
+
+	valid, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+		Version:     pqdaemon.ProtocolVersion,
+		Type:        pqdaemon.MsgTypeInit,
+		Flags:       0,
+		Epoch:       1,
+		SessionID:   1,
+		SenderWGPub: testWGKey(3),
+	})
+	if err != nil {
+		t.Fatalf("EncodeMessage(valid) error: %v", err)
+	}
+
+	mutate := func(fn func([]byte)) []byte {
+		b := append([]byte(nil), valid...)
+		fn(b)
+		return b
+	}
+
+	tests := []struct {
+		name    string
+		pkt     []byte
+		wantErr error
+	}{
+		{name: "nil", pkt: nil, wantErr: pqdaemon.ErrInvalidMessageSize},
+		{name: "empty", pkt: []byte{}, wantErr: pqdaemon.ErrInvalidMessageSize},
+		{name: "too_short", pkt: valid[:pqdaemon.MessageSize-1], wantErr: pqdaemon.ErrInvalidMessageSize},
+		{name: "too_long", pkt: append(append([]byte(nil), valid...), 0x00), wantErr: pqdaemon.ErrInvalidMessageSize},
+		{name: "bad_magic", pkt: mutate(func(b []byte) { b[0] = 'X' }), wantErr: pqdaemon.ErrInvalidMagic},
+		{name: "bad_version_0", pkt: mutate(func(b []byte) { b[4] = 0 }), wantErr: pqdaemon.ErrUnsupportedVersion},
+		{name: "bad_version_2", pkt: mutate(func(b []byte) { b[4] = 2 }), wantErr: pqdaemon.ErrUnsupportedVersion},
+		{name: "bad_type_0", pkt: mutate(func(b []byte) { b[5] = 0 }), wantErr: pqdaemon.ErrInvalidMessageType},
+		{name: "bad_type_9", pkt: mutate(func(b []byte) { b[5] = 9 }), wantErr: pqdaemon.ErrInvalidMessageType},
+		{name: "non_zero_flags", pkt: mutate(func(b []byte) { binary.BigEndian.PutUint16(b[6:8], 0x0001) }), wantErr: pqdaemon.ErrNonZeroFlags},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := pqdaemon.ParseMessage(tt.pkt); !errors.Is(err, tt.wantErr) {
+				t.Errorf("ParseMessage(%s) error = %v, want %v", tt.name, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestDaemon_UnknownRevokedAntiReplayAndPurge(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	peerA := makePeerFixture(t, 1, 10, 1, "198.51.100.1", 51820)
+	peerB := makePeerFixture(t, 2, 20, 2, "198.51.100.2", 51820)
+	peerUnknown := makePeerFixture(t, 3, 30, 3, "198.51.100.3", 51820)
+
+	var (
+		muA      sync.Mutex
+		updatedA int
+		lastPSKA [pqpsk.PSKSize]byte
+		muB      sync.Mutex
+		updatedB int
+		lastPSKB [pqpsk.PSKSize]byte
+	)
+
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:  peerA.wgPub,
+		SelfMLKEM:  peerA.kp,
+		PendingTTL: 10 * time.Second,
+		Now:        clk.Now,
+		OnPSKUpdated: func(_ [32]byte, psk [32]byte) {
+			muA.Lock()
+			updatedA++
+			lastPSKA = psk
+			muA.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:  peerB.wgPub,
+		SelfMLKEM:  peerB.kp,
+		PendingTTL: 10 * time.Second,
+		Now:        clk.Now,
+		OnPSKUpdated: func(_ [32]byte, psk [32]byte) {
+			muB.Lock()
+			updatedB++
+			lastPSKB = psk
+			muB.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	kt := buildKeyTable(5, peerA.record(), peerB.record())
+	if err := dA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dA.UpdateKeyTable() error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dB.UpdateKeyTable() error: %v", err)
+	}
+
+	// Default AddrResolver uses underlay host with default PQ UDP port 51821.
+	initPkt, dstAddr, err := dA.InitiatePeer(peerB.wgPub)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(B) error: %v", err)
+	}
+	if want := "198.51.100.2:51821"; dstAddr != want {
+		t.Errorf("InitiatePeer(B) dstAddr = %q, want %q", dstAddr, want)
+	}
+
+	// Unknown sender is rejected cleanly.
+	unknownInit, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+		Version:     pqdaemon.ProtocolVersion,
+		Type:        pqdaemon.MsgTypeInit,
+		Epoch:       5,
+		SessionID:   123,
+		SenderWGPub: peerUnknown.wgPub,
+	})
+	if err != nil {
+		t.Fatalf("EncodeMessage(unknown) error: %v", err)
+	}
+	if reply, err := dB.HandlePacket(unknownInit, nil); !errors.Is(err, pqdaemon.ErrUnknownPeer) || reply != nil {
+		t.Errorf("HandlePacket(unknown sender) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrUnknownPeer)
+	}
+
+	// Epoch 0 is rejected cleanly.
+	zeroEpoch := append([]byte(nil), initPkt...)
+	binary.BigEndian.PutUint64(zeroEpoch[8:16], 0)
+	if reply, err := dB.HandlePacket(zeroEpoch, nil); !errors.Is(err, pqdaemon.ErrInvalidEpoch) || reply != nil {
+		t.Errorf("HandlePacket(epoch=0) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrInvalidEpoch)
+	}
+
+	// Valid Init -> Resp -> Finalize handshake succeeds.
+	respPkt, err := dB.HandlePacket(initPkt, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(init) error: %v", err)
+	}
+	if len(respPkt) != pqdaemon.MessageSize {
+		t.Fatalf("len(respPkt) = %d, want %d", len(respPkt), pqdaemon.MessageSize)
+	}
+
+	// Wrong SessionID and wrong Epoch must fail without destroying the valid pending session.
+	wrongSID := append([]byte(nil), respPkt...)
+	wrongSID[16] ^= 0xff
+	if _, err := dA.HandlePacket(wrongSID, nil); !errors.Is(err, pqdaemon.ErrNoPendingSession) {
+		t.Errorf("dA.HandlePacket(wrong SessionID) error = %v, want %v", err, pqdaemon.ErrNoPendingSession)
+	}
+	wrongEpoch := append([]byte(nil), respPkt...)
+	binary.BigEndian.PutUint64(wrongEpoch[8:16], 6)
+	if _, err := dA.HandlePacket(wrongEpoch, nil); !errors.Is(err, pqdaemon.ErrNoPendingSession) {
+		t.Errorf("dA.HandlePacket(wrong Epoch) error = %v, want %v", err, pqdaemon.ErrNoPendingSession)
+	}
+
+	// Legitimate response still succeeds.
+	if reply, err := dA.HandlePacket(respPkt, nil); err != nil || reply != nil {
+		t.Fatalf("dA.HandlePacket(resp) = (%v, %v), want (nil, nil)", reply, err)
+	}
+
+	// Replaying the exact same response must fail (single-use pending session consumed).
+	if _, err := dA.HandlePacket(respPkt, nil); !errors.Is(err, pqdaemon.ErrNoPendingSession) {
+		t.Errorf("dA.HandlePacket(replayed resp) error = %v, want %v", err, pqdaemon.ErrNoPendingSession)
+	}
+
+	pskA, okA := dA.PSK(peerB.wgPub)
+	pskB, okB := dB.PSK(peerA.wgPub)
+	if !okA || !okB {
+		t.Fatalf("PSK presence: okA=%v okB=%v, want both true", okA, okB)
+	}
+	if pskA != pskB || pskA == ([pqpsk.PSKSize]byte{}) {
+		t.Fatalf("derived PSKs mismatch or zero: pskA=%x pskB=%x", pskA, pskB)
+	}
+	if updatedA != 1 || updatedB != 1 || lastPSKA != pskA || lastPSKB != pskB {
+		t.Errorf("OnPSKUpdated callbacks mismatch: updatedA=%d updatedB=%d", updatedA, updatedB)
+	}
+
+	// Pending session expiry rejects late responses.
+	initPkt2, _, err := dA.InitiatePeer(peerB.wgPub)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(2) error: %v", err)
+	}
+	respPkt2, err := dB.HandlePacket(initPkt2, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(init2) error: %v", err)
+	}
+	clk.Advance(11 * time.Second)
+	if _, err := dA.HandlePacket(respPkt2, nil); !errors.Is(err, pqdaemon.ErrNoPendingSession) {
+		t.Errorf("dA.HandlePacket(expired resp) error = %v, want %v", err, pqdaemon.ErrNoPendingSession)
+	}
+
+	// Revoking peer A in UpdateKeyTable removes its PSK and rejects future packets.
+	ktRevoked := buildKeyTable(6, peerB.record())
+	if err := dB.UpdateKeyTable(ktRevoked); err != nil {
+		t.Fatalf("dB.UpdateKeyTable(revoked) error: %v", err)
+	}
+	if _, ok := dB.PSK(peerA.wgPub); ok {
+		t.Error("dB still holds PSK for revoked peer A")
+	}
+	if got := dB.PSKCount(); got != 0 {
+		t.Errorf("dB.PSKCount() after revocation = %d, want 0", got)
+	}
+	if _, err := dB.HandlePacket(initPkt, nil); !errors.Is(err, pqdaemon.ErrUnknownPeer) {
+		t.Errorf("dB.HandlePacket(revoked peer A) error = %v, want %v", err, pqdaemon.ErrUnknownPeer)
+	}
+
+	// PurgeAll clears all active PSKs, pending handshakes, and authorized peers.
+	dA.PurgeAll()
+	if got := dA.PSKCount(); got != 0 {
+		t.Errorf("dA.PSKCount() after PurgeAll = %d, want 0", got)
+	}
+	if _, ok := dA.PSK(peerB.wgPub); ok {
+		t.Error("dA still holds PSK for peer B after PurgeAll")
+	}
+	if _, _, err := dA.InitiatePeer(peerB.wgPub); !errors.Is(err, pqdaemon.ErrUnknownPeer) {
+		t.Errorf("dA.InitiatePeer(after PurgeAll) error = %v, want %v", err, pqdaemon.ErrUnknownPeer)
+	}
+
+	// Fallback AddrResolver uses MgmtIp when UnderlayEndpoints is empty.
+	peerNoUnderlay := makePeerFixture(t, 4, 40, 44, "", 0)
+	if err := dA.UpdateKeyTable(buildKeyTable(7, peerA.record(), peerNoUnderlay.record())); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(no underlay) error: %v", err)
+	}
+	_, fallbackAddr, err := dA.InitiatePeer(peerNoUnderlay.wgPub)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(no underlay) error: %v", err)
+	}
+	if want := "10.253.0.44:51821"; fallbackAddr != want {
+		t.Errorf("fallback dstAddr = %q, want %q", fallbackAddr, want)
+	}
+}
+
+func TestTwoDaemonLiveUDPRotation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	connA, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(A) error: %v", err)
+	}
+	defer func() {
+		if closeErr := connA.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("connA.Close() error: %v", closeErr)
+		}
+	}()
+
+	connB, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(B) error: %v", err)
+	}
+	defer func() {
+		if closeErr := connB.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("connB.Close() error: %v", closeErr)
+		}
+	}()
+
+	addrA := connA.LocalAddr().(*net.UDPAddr)
+	addrB := connB.LocalAddr().(*net.UDPAddr)
+
+	peerA := makePeerFixture(t, 1, 1, 1, "127.0.0.1", uint32(addrA.Port))
+	peerB := makePeerFixture(t, 2, 2, 2, "127.0.0.1", uint32(addrB.Port))
+
+	underlayResolver := func(peer *rcnpb.PeerRecord) string {
+		if peer == nil || len(peer.UnderlayEndpoints) == 0 {
+			return ""
+		}
+		ep := peer.UnderlayEndpoints[0]
+		return net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10))
+	}
+
+	const rotateInterval = 120 * time.Millisecond
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:      peerA.wgPub,
+		SelfMLKEM:      peerA.kp,
+		RotateInterval: rotateInterval,
+		AddrResolver:   underlayResolver,
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:      peerB.wgPub,
+		SelfMLKEM:      peerB.kp,
+		RotateInterval: rotateInterval,
+		AddrResolver:   underlayResolver,
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = dA.Serve(serveCtx, connA) // Exits with context.Canceled on serveCancel.
+	}()
+	go func() {
+		defer wg.Done()
+		_ = dB.Serve(serveCtx, connB) // Exits with context.Canceled on serveCancel.
+	}()
+	defer func() {
+		serveCancel()
+		wg.Wait()
+	}()
+
+	// Load KeyTable on both daemons; initial handshake must trigger immediately.
+	kt := buildKeyTable(1, peerA.record(), peerB.record())
+	if err := dB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dB.UpdateKeyTable() error: %v", err)
+	}
+	if err := dA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dA.UpdateKeyTable() error: %v", err)
+	}
+
+	waitMatchingPSK := func(prev [pqpsk.PSKSize]byte) [pqpsk.PSKSize]byte {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			pskA, okA := dA.PSK(peerB.wgPub)
+			pskB, okB := dB.PSK(peerA.wgPub)
+			if okA && okB && pskA != ([pqpsk.PSKSize]byte{}) && pskA == pskB && pskA != prev {
+				return pskA
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		pskA, okA := dA.PSK(peerB.wgPub)
+		pskB, okB := dB.PSK(peerA.wgPub)
+		t.Fatalf("timed out waiting for fresh matching PSK (okA=%v okB=%v pskA=%x pskB=%x prev=%x statsA=%+v statsB=%+v)",
+			okA, okB, pskA, pskB, prev, dA.Stats(), dB.Stats())
+		return [pqpsk.PSKSize]byte{}
+	}
+
+	firstPSK := waitMatchingPSK([pqpsk.PSKSize]byte{})
+	secondPSK := waitMatchingPSK(firstPSK)
+	if secondPSK == firstPSK {
+		t.Fatalf("rotated PSK did not change: %x", secondPSK)
+	}
+
+	statsA := dA.Stats()
+	statsB := dB.Stats()
+	if statsA.RotationsCompleted < 2 || statsB.RotationsCompleted < 2 {
+		t.Errorf("unexpected rotation stats: statsA=%+v statsB=%+v, want RotationsCompleted >= 2", statsA, statsB)
+	}
+}
+
+func genSeed(t *testing.T) uint64 {
+	t.Helper()
+	var seed uint64
+	if raw := os.Getenv("RCN_GEN_SEED"); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 0, 64)
+		if err != nil {
+			t.Fatalf("parse RCN_GEN_SEED=%q: %v", raw, err)
+		}
+		seed = parsed
+	} else {
+		seed = uint64(time.Now().UnixNano())
+	}
+	t.Logf("generative seed=%d (reproduce with RCN_GEN_SEED=%d)", seed, seed)
+	return seed
+}
+
+func TestGenerativePQDaemonByzantineUDP(t *testing.T) {
+	t.Parallel()
+
+	seed := genSeed(t)
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+
+	clk := newFakeClock()
+	const numPeers = 4
+	fixtures := make([]testPeerFixture, numPeers)
+	daemons := make([]*pqdaemon.Daemon, numPeers)
+	active := make([]bool, numPeers)
+
+	for i := range numPeers {
+		fixtures[i] = makePeerFixture(t, uint64(i+1), byte(10+i*11), byte(i+1), "198.51.100."+strconv.Itoa(i+1), 51820)
+		d, err := pqdaemon.New(pqdaemon.Config{
+			SelfWGPub:  fixtures[i].wgPub,
+			SelfMLKEM:  fixtures[i].kp,
+			PendingTTL: 30 * time.Second,
+			Now:        clk.Now,
+		})
+		if err != nil {
+			t.Fatalf("seed=%d New(%d) error: %v", seed, i, err)
+		}
+		daemons[i] = d
+		active[i] = true
+	}
+
+	unknownPeer := makePeerFixture(t, 99, 250, 99, "198.51.100.99", 51820)
+	epoch := uint64(1)
+
+	syncAllActive := func() {
+		recs := make([]*rcnpb.PeerRecord, 0, numPeers)
+		for i := range numPeers {
+			if active[i] {
+				recs = append(recs, fixtures[i].record())
+			}
+		}
+		kt := buildKeyTable(epoch, recs...)
+		for i := range numPeers {
+			if err := daemons[i].UpdateKeyTable(kt); err != nil {
+				t.Fatalf("seed=%d UpdateKeyTable(peer %d, epoch %d) error: %v", seed, i, epoch, err)
+			}
+		}
+	}
+	syncAllActive()
+
+	type capturedResp struct {
+		toIdx int
+		pkt   []byte
+	}
+	var respPool []capturedResp
+
+	checkInvariants := func(step int) {
+		t.Helper()
+		for i := range numPeers {
+			for j := range numPeers {
+				if i == j {
+					continue
+				}
+				if !active[j] {
+					if _, ok := daemons[i].PSK(fixtures[j].wgPub); ok {
+						t.Fatalf("seed=%d step=%d daemon %d still holds PSK for revoked peer %d", seed, step, i, j)
+					}
+				}
+			}
+			if _, ok := daemons[i].PSK(unknownPeer.wgPub); ok {
+				t.Fatalf("seed=%d step=%d daemon %d holds PSK for unknown peer", seed, step, i)
+			}
+		}
+	}
+
+	activeIndices := func() []int {
+		out := make([]int, 0, numPeers)
+		for i := range numPeers {
+			if active[i] {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+
+	const numSteps = 550
+	for step := range numSteps {
+		act := activeIndices()
+		op := rng.IntN(9)
+
+		switch op {
+		case 0, 1, 2: // Full honest 2-message handshake between two distinct active peers.
+			if len(act) < 2 {
+				break
+			}
+			a := act[rng.IntN(len(act))]
+			b := act[rng.IntN(len(act))]
+			if a == b {
+				b = act[(slices.Index(act, a)+1)%len(act)]
+			}
+
+			initPkt, _, err := daemons[a].InitiatePeer(fixtures[b].wgPub)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d InitiatePeer(%d->%d) error: %v", seed, step, a, b, err)
+			}
+			respPkt, err := daemons[b].HandlePacket(initPkt, nil)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d HandlePacket(init %d->%d) error: %v", seed, step, a, b, err)
+			}
+			if reply, err := daemons[a].HandlePacket(respPkt, nil); err != nil || reply != nil {
+				t.Fatalf("seed=%d step=%d HandlePacket(resp %d->%d) = (%v, %v), want (nil, nil)", seed, step, b, a, reply, err)
+			}
+			pskA, okA := daemons[a].PSK(fixtures[b].wgPub)
+			pskB, okB := daemons[b].PSK(fixtures[a].wgPub)
+			if !okA || !okB || pskA != pskB || pskA == ([pqpsk.PSKSize]byte{}) {
+				t.Fatalf("seed=%d step=%d completed handshake (%d<->%d) PSK mismatch/zero: okA=%v okB=%v pskA=%x pskB=%x",
+					seed, step, a, b, okA, okB, pskA, pskB)
+			}
+			if len(respPool) < 32 {
+				respPool = append(respPool, capturedResp{toIdx: a, pkt: append([]byte(nil), respPkt...)})
+			} else {
+				respPool[rng.IntN(len(respPool))] = capturedResp{toIdx: a, pkt: append([]byte(nil), respPkt...)}
+			}
+
+		case 3: // Corrupted ciphertext on Init or Resp (implicit rejection must not panic; valid init/resp fails or diverges cleanly).
+			if len(act) < 2 {
+				break
+			}
+			a := act[rng.IntN(len(act))]
+			b := act[rng.IntN(len(act))]
+			if a == b {
+				b = act[(slices.Index(act, a)+1)%len(act)]
+			}
+			initPkt, _, err := daemons[a].InitiatePeer(fixtures[b].wgPub)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d InitiatePeer(%d->%d) error: %v", seed, step, a, b, err)
+			}
+			corrupt := append([]byte(nil), initPkt...)
+			corrupt[56+rng.IntN(pqpsk.MLKEM1024CiphertextSize)] ^= byte(1 << uint(rng.IntN(8)))
+			_, _ = daemons[b].HandlePacket(corrupt, nil) // May succeed with implicit rejection secret or fail; must not panic.
+
+		case 4: // Wrong SessionID or wrong Epoch on pending handshake response.
+			if len(act) < 2 {
+				break
+			}
+			a := act[rng.IntN(len(act))]
+			b := act[rng.IntN(len(act))]
+			if a == b {
+				b = act[(slices.Index(act, a)+1)%len(act)]
+			}
+			initPkt, _, err := daemons[a].InitiatePeer(fixtures[b].wgPub)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d InitiatePeer(%d->%d) error: %v", seed, step, a, b, err)
+			}
+			respPkt, err := daemons[b].HandlePacket(initPkt, nil)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d HandlePacket(init) error: %v", seed, step, err)
+			}
+			tampered := append([]byte(nil), respPkt...)
+			if rng.IntN(2) == 0 {
+				tampered[16+rng.IntN(8)] ^= 0x55
+			} else {
+				binary.BigEndian.PutUint64(tampered[8:16], epoch+1)
+			}
+			if _, err := daemons[a].HandlePacket(tampered, nil); !errors.Is(err, pqdaemon.ErrNoPendingSession) {
+				t.Fatalf("seed=%d step=%d tampered resp error = %v, want %v", seed, step, err, pqdaemon.ErrNoPendingSession)
+			}
+
+		case 5: // Replay a previously captured response (must always be rejected).
+			if len(respPool) == 0 {
+				break
+			}
+			pick := respPool[rng.IntN(len(respPool))]
+			if _, err := daemons[pick.toIdx].HandlePacket(pick.pkt, nil); err == nil {
+				t.Fatalf("seed=%d step=%d replayed response to daemon %d unexpectedly succeeded", seed, step, pick.toIdx)
+			}
+
+		case 6: // Random arbitrary/malformed UDP garbage bytes (must never panic).
+			target := rng.IntN(numPeers)
+			pktLen := rng.IntN(pqdaemon.MessageSize + 128)
+			garbage := make([]byte, pktLen)
+			for i := range garbage {
+				garbage[i] = byte(rng.Uint32())
+			}
+			_, _ = daemons[target].HandlePacket(garbage, nil) // Expected error on random garbage.
+
+		case 7: // Unknown sender packet (must always be rejected with ErrUnknownPeer).
+			target := rng.IntN(numPeers)
+			pkt, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+				Version:     pqdaemon.ProtocolVersion,
+				Type:        uint8(1 + rng.IntN(2)),
+				Epoch:       epoch,
+				SessionID:   rng.Uint64(),
+				SenderWGPub: unknownPeer.wgPub,
+			})
+			if err != nil {
+				t.Fatalf("seed=%d step=%d EncodeMessage(unknown) error: %v", seed, step, err)
+			}
+			if _, err := daemons[target].HandlePacket(pkt, nil); !errors.Is(err, pqdaemon.ErrUnknownPeer) {
+				t.Fatalf("seed=%d step=%d HandlePacket(unknown sender) error = %v, want %v", seed, step, err, pqdaemon.ErrUnknownPeer)
+			}
+
+		case 8: // Revoke or re-enroll a peer (and occasionally advance clock).
+			if rng.IntN(3) == 0 {
+				clk.Advance(time.Duration(1+rng.IntN(45)) * time.Second)
+			}
+			idx := rng.IntN(numPeers)
+			if active[idx] && len(act) > 2 {
+				active[idx] = false
+			} else {
+				active[idx] = true
+			}
+			epoch++
+			syncAllActive()
+		}
+
+		checkInvariants(step)
+	}
+}
+
+func FuzzParsePQMessage(f *testing.F) {
+	validInit, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+		Version:     pqdaemon.ProtocolVersion,
+		Type:        pqdaemon.MsgTypeInit,
+		Flags:       0,
+		Epoch:       1,
+		SessionID:   0x0102030405060708,
+		SenderWGPub: testWGKey(1),
+	})
+	if err != nil {
+		f.Fatalf("EncodeMessage(init) error: %v", err)
+	}
+	validResp, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+		Version:     pqdaemon.ProtocolVersion,
+		Type:        pqdaemon.MsgTypeResp,
+		Flags:       0,
+		Epoch:       2,
+		SessionID:   0x1122334455667788,
+		SenderWGPub: testWGKey(2),
+	})
+	if err != nil {
+		f.Fatalf("EncodeMessage(resp) error: %v", err)
+	}
+
+	f.Add(validInit)
+	f.Add(validResp)
+	f.Add([]byte{})
+	f.Add([]byte("RCNP"))
+	f.Add(make([]byte, pqdaemon.MessageSize))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		msg, err := pqdaemon.ParseMessage(data)
+		if err != nil {
+			return
+		}
+		if msg.Version != pqdaemon.ProtocolVersion {
+			t.Fatalf("ParseMessage accepted invalid version %d", msg.Version)
+		}
+		if msg.Type != pqdaemon.MsgTypeInit && msg.Type != pqdaemon.MsgTypeResp {
+			t.Fatalf("ParseMessage accepted invalid type %d", msg.Type)
+		}
+		if msg.Flags != 0 {
+			t.Fatalf("ParseMessage accepted non-zero flags 0x%04x", msg.Flags)
+		}
+		reencoded, err := pqdaemon.EncodeMessage(msg)
+		if err != nil {
+			t.Fatalf("EncodeMessage(ParseMessage(data)) error: %v", err)
+		}
+		if !bytes.Equal(reencoded, data) {
+			t.Fatalf("EncodeMessage(ParseMessage(data)) did not round-trip identically")
+		}
+	})
+}

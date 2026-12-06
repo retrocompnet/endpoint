@@ -172,6 +172,7 @@ func (h *ApiHandler) status(w http.ResponseWriter, r *http.Request) {
 		MLKEMFingerprint   string `json:"mlkem_fingerprint"`
 		SyncEpoch          uint64 `json:"sync_epoch"`
 		PeerCount          int    `json:"peer_count"`
+		PQPSKPeers         int    `json:"pq_psk_peers"`
 		LeaseExpired       bool   `json:"lease_expired"`
 		LeaseExpiresAtUnix int64  `json:"lease_expires_at_unix"`
 		CoordConnected     bool   `json:"coord_connected"`
@@ -187,6 +188,7 @@ func (h *ApiHandler) status(w http.ResponseWriter, r *http.Request) {
 		st := p.Status()
 		resp.SyncEpoch = st.Epoch
 		resp.PeerCount = st.PeerCount
+		resp.PQPSKPeers = st.PSKPeerCount
 		resp.LeaseExpired = st.LeaseExpired
 		resp.CoordConnected = st.Connected
 		if !st.ExpiresAt.IsZero() {

@@ -1,0 +1,27 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "pqdaemon",
+    srcs = [
+        "daemon.go",
+        "protocol.go",
+    ],
+    importpath = "retrocomp.network/endpoint/pqdaemon",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "//pkg/pqpsk",
+    ],
+)
+
+go_test(
+    name = "pqdaemon_test",
+    srcs = ["pqdaemon_test.go"],
+    deps = [
+        ":pqdaemon",
+        "//librcn-api:go",
+        "//pkg/keytable",
+        "//pkg/pqpsk",
+    ],
+)

@@ -205,6 +205,7 @@ func TestApiHandler_SyncStatusAndPeers(t *testing.T) {
 		status: syncer.SyncStatus{
 			Epoch:        7,
 			PeerCount:    1,
+			PSKPeerCount: 1,
 			ExpiresAt:    expiresAt,
 			LeaseExpired: false,
 			Connected:    true,
@@ -227,6 +228,7 @@ func TestApiHandler_SyncStatusAndPeers(t *testing.T) {
 	var statusResp struct {
 		SyncEpoch          uint64 `json:"sync_epoch"`
 		PeerCount          int    `json:"peer_count"`
+		PQPSKPeers         int    `json:"pq_psk_peers"`
 		LeaseExpired       bool   `json:"lease_expired"`
 		LeaseExpiresAtUnix int64  `json:"lease_expires_at_unix"`
 		CoordConnected     bool   `json:"coord_connected"`
@@ -234,8 +236,8 @@ func TestApiHandler_SyncStatusAndPeers(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&statusResp); err != nil {
 		t.Fatalf("decode /api/v1/status: %v", err)
 	}
-	if statusResp.SyncEpoch != 7 || statusResp.PeerCount != 1 || statusResp.LeaseExpired || statusResp.LeaseExpiresAtUnix != expiresAt.Unix() || !statusResp.CoordConnected {
-		t.Errorf("GET /api/v1/status = %+v, want epoch=7 peer_count=1 lease_expired=false expires=%d connected=true", statusResp, expiresAt.Unix())
+	if statusResp.SyncEpoch != 7 || statusResp.PeerCount != 1 || statusResp.PQPSKPeers != 1 || statusResp.LeaseExpired || statusResp.LeaseExpiresAtUnix != expiresAt.Unix() || !statusResp.CoordConnected {
+		t.Errorf("GET /api/v1/status = %+v, want epoch=7 peer_count=1 pq_psk_peers=1 lease_expired=false expires=%d connected=true", statusResp, expiresAt.Unix())
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/peers", nil)
@@ -542,6 +544,7 @@ func TestMetricsHandler(t *testing.T) {
 		status: syncer.SyncStatus{
 			Epoch:        12,
 			PeerCount:    3,
+			PSKPeerCount: 2,
 			LeaseExpired: false,
 			Connected:    true,
 		},
@@ -562,6 +565,7 @@ func TestMetricsHandler(t *testing.T) {
 		"rcn_up 1",
 		"rcn_sync_epoch 12",
 		"rcn_peer_count 3",
+		"rcn_pq_psk_peers 2",
 		"rcn_lease_expired 0",
 		"rcn_coord_connected 1",
 		"rcn_nat_mapping_count 2",

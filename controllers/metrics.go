@@ -83,6 +83,7 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var (
 		syncEpoch      uint64
 		peerCount      int
+		pqPSKPeers     int
 		leaseExpired   int
 		coordConnected int
 		natCount       int
@@ -92,6 +93,7 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		st := p.Status()
 		syncEpoch = st.Epoch
 		peerCount = st.PeerCount
+		pqPSKPeers = st.PSKPeerCount
 		leaseExpired = boolMetric(st.LeaseExpired)
 		coordConnected = boolMetric(st.Connected)
 	} else if h.db != nil {
@@ -119,6 +121,9 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(&buf, "# HELP rcn_peer_count Number of active remote WireGuard peers.\n")
 	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_peer_count gauge\n")
 	_, _ = fmt.Fprintf(&buf, "rcn_peer_count %d\n", peerCount)
+	_, _ = fmt.Fprintf(&buf, "# HELP rcn_pq_psk_peers Number of active remote WireGuard peers with negotiated post-quantum PresharedKeys.\n")
+	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_pq_psk_peers gauge\n")
+	_, _ = fmt.Fprintf(&buf, "rcn_pq_psk_peers %d\n", pqPSKPeers)
 	_, _ = fmt.Fprintf(&buf, "# HELP rcn_lease_expired Whether the active KeyTable lease has expired (1 = expired, 0 = valid).\n")
 	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_lease_expired gauge\n")
 	_, _ = fmt.Fprintf(&buf, "rcn_lease_expired %d\n", leaseExpired)

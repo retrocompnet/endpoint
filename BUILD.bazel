@@ -38,6 +38,7 @@ go_library(
         "//endpoint/controllers:endpoint_lib",
         "//endpoint/db",
         "//endpoint/nat",
+        "//endpoint/pqdaemon",
         "//endpoint/syncer",
         "//endpoint/updater",
         "//endpoint/wireguard",
