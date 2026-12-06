@@ -42,6 +42,7 @@ import (
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
 	"retrocomp.network/pkg/keytable"
 	"retrocomp.network/pkg/pqpsk"
 )
@@ -1376,5 +1377,174 @@ func TestSyncer_FullJitterBackoffBounds(t *testing.T) {
 		if gap > 500*time.Millisecond {
 			t.Errorf("reconnect gap[%d] = %v, unexpectedly exceeded BackoffMax=%v", i, gap, testMaxBackoff)
 		}
+	}
+}
+
+func TestSyncer_OutOfBandCRDTRevocationCutsOffStaleEpochPeer(t *testing.T) {
+	t.Parallel()
+
+	env := startTestCoord(t, time.Hour)
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair() error: %v", err)
+	}
+
+	var peerBPub, peerCPub [32]byte
+	for i := range 32 {
+		peerBPub[i] = byte(0x20 + i)
+		peerCPub[i] = byte(0x40 + i)
+	}
+
+	// Enroll self (node 1), peer B (node 2), and peer C (node 3) -> epoch 3.
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(2, peerBPub, keytable.IPv4(10, 253, 0, 2), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	sktEpoch3, err := env.store.EnrollNode(3, peerCPub, keytable.IPv4(10, 253, 0, 3), nil, "eu-west")
+	if err != nil {
+		t.Fatalf("EnrollNode(3) error: %v", err)
+	}
+
+	// Syncer is offline from coord (Client: nil) and uses a long PSK debounce
+	// timer so we prove out-of-band revocation cancels debounce immediately.
+	s, err := syncer.New(syncer.Config{
+		Verifier:         env.verifier,
+		Backend:          backend,
+		SelfPubKey:       selfPub,
+		Now:              env.clock.Now,
+		PSKApplyDebounce: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("Syncer.Close() error: %v", closeErr)
+		}
+	})
+
+	if err := s.ApplySignedTable(sktEpoch3); err != nil {
+		t.Fatalf("ApplySignedTable(epoch 3) error: %v", err)
+	}
+	if st := s.Status(); st.Epoch != 3 || st.PeerCount != 2 {
+		t.Fatalf("Status() after epoch 3 = (epoch=%d peers=%d), want (3, 2)", st.Epoch, st.PeerCount)
+	}
+
+	// Install debounced PSKs for both peer B and peer C.
+	var pskB, pskC [32]byte
+	for i := range 32 {
+		pskB[i] = byte(0xaa + i)
+		pskC[i] = byte(0xcc + i)
+	}
+	if err := s.SetPeerPSK(peerBPub, pskB); err != nil {
+		t.Fatalf("SetPeerPSK(B) error: %v", err)
+	}
+	if err := s.SetPeerPSK(peerCPub, pskC); err != nil {
+		t.Fatalf("SetPeerPSK(C) error: %v", err)
+	}
+
+	// Coord revokes peer B at epoch 4, producing a signed RevocationCertificate.
+	// Note that Syncer NEVER receives epoch 4's SignedKeyTable (nd_max_epoch=3 < revoked_epoch=4).
+	if _, err := env.store.RevokeNode(2); err != nil {
+		t.Fatalf("RevokeNode(2) error: %v", err)
+	}
+	certs := env.store.RevocationCerts()
+	if len(certs) != 1 || certs[0].WGPublicKey != peerBPub || certs[0].RevokedEpoch != 4 {
+		t.Fatalf("store.RevocationCerts() = %+v, want 1 cert for peer B at epoch 4", certs)
+	}
+	revCertB := certs[0]
+
+	// Tampered revocation certificate must be rejected without touching active peers.
+	badCert := &crdt.RevocationCertificate{
+		WGPublicKey:   revCertB.WGPublicKey,
+		RevokedEpoch:  revCertB.RevokedEpoch + 1,
+		RevokedAtUnix: revCertB.RevokedAtUnix,
+		KeyID:         revCertB.KeyID,
+		ECDSASig:      bytes.Clone(revCertB.ECDSASig),
+		MLDSASig:      bytes.Clone(revCertB.MLDSASig),
+	}
+	if added, err := s.MergeRevocationCert(badCert); !errors.Is(err, keytable.ErrInvalidSignature) || added {
+		t.Fatalf("MergeRevocationCert(tampered) = (%v, %v), want (false, %v)", added, err, keytable.ErrInvalidSignature)
+	}
+	if _, ok := backend.PeerByKey(peerBPub); !ok {
+		t.Fatal("peer B was removed after rejected tampered revocation cert")
+	}
+
+	// Deliver genuine RevocationCertificate out-of-band while offline at stale epoch 3.
+	applyBefore := backend.ApplyCount()
+	added, err := s.MergeRevocationCert(revCertB)
+	if err != nil || !added {
+		t.Fatalf("MergeRevocationCert(valid) = (%v, %v), want (true, nil)", added, err)
+	}
+
+	// Verify immediate backend removal (debounce canceled, ApplyPeers invoked immediately).
+	if backend.ApplyCount() != applyBefore+1 {
+		t.Fatalf("backend.ApplyCount() = %d, want %d (immediate apply)", backend.ApplyCount(), applyBefore+1)
+	}
+	if _, ok := backend.PeerByKey(peerBPub); ok {
+		t.Fatal("revoked peer B is still configured in wireguard backend")
+	}
+	gotC, ok := backend.PeerByKey(peerCPub)
+	if !ok {
+		t.Fatal("unrevoked peer C was unexpectedly removed from wireguard backend")
+	}
+	if gotC.PresharedKey != pskC {
+		t.Fatal("unrevoked peer C lost its negotiated PSK")
+	}
+
+	st := s.Status()
+	if st.Epoch != 3 || st.PeerCount != 1 || st.PSKPeerCount != 1 {
+		t.Fatalf("Status() after out-of-band revocation = (epoch=%d peers=%d pskPeers=%d), want (3, 1, 1)",
+			st.Epoch, st.PeerCount, st.PSKPeerCount)
+	}
+	if err := s.SetPeerPSK(peerBPub, pskB); !errors.Is(err, syncer.ErrPeerNotActive) {
+		t.Errorf("SetPeerPSK(revoked B) error = %v, want %v", err, syncer.ErrPeerNotActive)
+	}
+
+	// Even if a later signed KeyTable (epoch 5) still contained peer B, Reconcile
+	// must filter out any key present in the Syncer's RevocationGSet.
+	staleIncludedKT := &rcnpb.KeyTable{
+		Epoch:         5,
+		IssuedAtUnix:  env.clock.Now().Unix(),
+		ExpiresAtUnix: env.clock.Now().Add(time.Hour).Unix(),
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers: []*rcnpb.PeerRecord{
+			{NodeId: 1, WgPublicKey: selfPub[:], MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)}},
+			{NodeId: 2, WgPublicKey: peerBPub[:], MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 2)}},
+			{NodeId: 3, WgPublicKey: peerCPub[:], MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 3)}},
+		},
+	}
+	sktEpoch5, err := env.signer.SignKeyTable(staleIncludedKT)
+	if err != nil {
+		t.Fatalf("SignKeyTable(epoch 5) error: %v", err)
+	}
+	if err := s.ApplySignedTable(sktEpoch5); err != nil {
+		t.Fatalf("ApplySignedTable(epoch 5) error: %v", err)
+	}
+	if _, ok := backend.PeerByKey(peerBPub); ok {
+		t.Fatal("revoked peer B reappeared after applying epoch 5 KeyTable")
+	}
+
+	// MergeRevocationGSet also immediately removes newly revoked peer C out-of-band.
+	revCertC, err := crdt.SignRevocationCert(env.signer, peerCPub, 6, env.clock.Now())
+	if err != nil {
+		t.Fatalf("SignRevocationCert(C) error: %v", err)
+	}
+	gset := crdt.NewRevocationGSet()
+	if _, err := gset.AddVerified(env.verifier, revCertC); err != nil {
+		t.Fatalf("gset.AddVerified(C) error: %v", err)
+	}
+	merged, err := s.MergeRevocationGSet(gset)
+	if err != nil || merged != 1 {
+		t.Fatalf("MergeRevocationGSet(C) = (%d, %v), want (1, nil)", merged, err)
+	}
+	if _, ok := backend.PeerByKey(peerCPub); ok {
+		t.Fatal("revoked peer C is still configured in wireguard backend after MergeRevocationGSet")
+	}
+	if len(backend.Peers()) != 0 {
+		t.Fatalf("len(backend.Peers()) = %d, want 0", len(backend.Peers()))
 	}
 }

@@ -40,6 +40,7 @@ import (
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/wireguard"
 	rcnpb "retrocomp.network/librcn-api"
+	"retrocomp.network/pkg/crdt"
 	"retrocomp.network/pkg/keytable"
 	"retrocomp.network/pkg/pqpsk"
 )
@@ -155,6 +156,7 @@ type Syncer struct {
 	lazyKeepalive     bool
 	backoffBase       time.Duration
 	backoffMax        time.Duration
+	revocations       *crdt.RevocationGSet
 
 	// applyMu serializes table verification/application, interface setup, PSK
 	// updates, debounce scheduling, persistence, and lease expiry purges so
@@ -258,6 +260,7 @@ func New(cfg Config) (*Syncer, error) {
 		lazyKeepalive:     cfg.LazyKeepalive,
 		backoffBase:       backoffBase,
 		backoffMax:        backoffMax,
+		revocations:       crdt.NewRevocationGSet(),
 		lastSeenEpoch:     initialEpoch,
 		notifiedEpoch:     initialEpoch,
 		peerPSKs:          make(map[[32]byte][32]byte),
@@ -362,6 +365,7 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 		s.applyMu.Unlock()
 		return fmt.Errorf("reconcile key table: %w", err)
 	}
+	peers = s.filterRevokedPeers(peers)
 
 	if mgmtIP, ok := wireguard.ReconcileSelfMgmtIP(kt, s.selfPubKey); ok && mgmtIP != s.ensuredMgmtIP {
 		if err := s.backend.EnsureInterface(mgmtIP); err != nil {
@@ -830,6 +834,143 @@ func (s *Syncer) applyEndpointOverrides(basePeers []wireguard.PeerConfig) []wire
 		}
 	}
 	return effective
+}
+
+// Revocations returns the Syncer's concurrency-safe RevocationGSet CRDT.
+func (s *Syncer) Revocations() *crdt.RevocationGSet {
+	return s.revocations
+}
+
+// MergeRevocationCert strictly verifies cert under the "rcn-revoke-v1" domain
+// using the Syncer's pinned verifier, inserts it into the Syncer's
+// RevocationGSet, and if the revoked key is currently active in the backend,
+// immediately cancels any pending PSK debounce timer, removes the peer, zeroes
+// its PSK, and applies the updated peer set to the backend.
+func (s *Syncer) MergeRevocationCert(cert *crdt.RevocationCertificate) (bool, error) {
+	s.applyMu.Lock()
+
+	added, err := s.revocations.AddVerified(s.verifier, cert)
+	if err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		return false, err
+	}
+
+	cancelDone, applyErr := s.purgeRevokedPeersLocked()
+	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
+	if applyErr != nil {
+		return added, applyErr
+	}
+	return added, nil
+}
+
+// MergeRevocationGSet strictly verifies every certificate in other under
+// "rcn-revoke-v1", merges them into the Syncer's RevocationGSet, and
+// immediately removes any newly revoked active peers from the backend while
+// zeroing their PSKs and canceling any pending PSK debounce timer.
+func (s *Syncer) MergeRevocationGSet(other *crdt.RevocationGSet) (int, error) {
+	s.applyMu.Lock()
+
+	added, err := s.revocations.Merge(s.verifier, other)
+	if err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		return 0, err
+	}
+
+	cancelDone, applyErr := s.purgeRevokedPeersLocked()
+	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
+	if applyErr != nil {
+		return added, applyErr
+	}
+	return added, nil
+}
+
+func (s *Syncer) filterRevokedPeers(peers []wireguard.PeerConfig) []wireguard.PeerConfig {
+	if s.revocations == nil || s.revocations.Len() == 0 {
+		return peers
+	}
+	filtered := make([]wireguard.PeerConfig, 0, len(peers))
+	for _, p := range peers {
+		if s.revocations.IsRevoked(p.PublicKey) {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	return filtered
+}
+
+func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, error) {
+	if s.revocations == nil || s.revocations.Len() == 0 {
+		return nil, nil
+	}
+
+	s.mu.RLock()
+	hasRevoked := false
+	for _, p := range s.basePeers {
+		if s.revocations.IsRevoked(p.PublicKey) {
+			hasRevoked = true
+			break
+		}
+	}
+	if !hasRevoked {
+		for _, p := range s.peers {
+			if s.revocations.IsRevoked(p.PublicKey) {
+				hasRevoked = true
+				break
+			}
+		}
+	}
+	if !hasRevoked {
+		for pub := range s.peerPSKs {
+			if s.revocations.IsRevoked(pub) {
+				hasRevoked = true
+				break
+			}
+		}
+	}
+	if !hasRevoked {
+		s.mu.RUnlock()
+		return nil, nil
+	}
+	remainingBase := s.filterRevokedPeers(wireguard.ClonePeerConfigs(s.basePeers))
+	s.mu.RUnlock()
+
+	effectivePeers := s.applyEndpointOverrides(remainingBase)
+
+	// Fail-closed invariant: cancel any pending PSK debounce timer and apply
+	// out-of-band CRDT revocations immediately with zero delay.
+	cancelDone := s.cancelDebounceLocked()
+
+	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
+		s.setLastError(err)
+		return cancelDone, fmt.Errorf("apply wireguard peers after revocation: %w", err)
+	}
+
+	s.mu.Lock()
+	for pub := range s.peerPSKs {
+		if s.revocations.IsRevoked(pub) {
+			s.peerPSKs[pub] = [32]byte{}
+			delete(s.peerPSKs, pub)
+		}
+	}
+	for pub := range s.activePeers {
+		if s.revocations.IsRevoked(pub) {
+			delete(s.activePeers, pub)
+		}
+	}
+	s.basePeers = wireguard.ClonePeerConfigs(remainingBase)
+	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+	s.mu.Unlock()
+	return cancelDone, nil
 }
 
 // CheckLease checks whether the active verified KeyTable lease has expired.
