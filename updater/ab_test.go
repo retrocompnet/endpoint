@@ -23,16 +23,19 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -219,6 +222,26 @@ func TestUbootDatEncodeDecodeAndCRCFallback(t *testing.T) {
 			{
 				name:    "data_partition_invalid",
 				cmdline: "root=/dev/mmcblk0p4 ro",
+				wantErr: true,
+			},
+			{
+				name:    "partuuid_rejected",
+				cmdline: "console=tty1 root=PARTUUID=12345678-02 rootfstype=ext4 ro",
+				wantErr: true,
+			},
+			{
+				name:    "uuid_rejected",
+				cmdline: "console=tty1 root=UUID=abcdef-02 ro",
+				wantErr: true,
+			},
+			{
+				name:    "dev_traversal_rejected",
+				cmdline: "root=/dev/../tmp/slot2 ro",
+				wantErr: true,
+			},
+			{
+				name:    "dev_no_name_rejected",
+				cmdline: "root=/dev/2 ro",
 				wantErr: true,
 			},
 		}
@@ -974,6 +997,7 @@ func TestCheckAndApplyABRelease_EndToEnd(t *testing.T) {
 		ReleaseURL:     srv.URL + "/releases/latest",
 		ArtifactName:   "rcn_os_update.img.gz",
 		CurrentVersion: "v1.0.0",
+		StagingDir:     filepath.Join(dir, "staging"),
 		Verifier:       verifier,
 		Client:         srv.Client(),
 		AutoApply:      true,
@@ -1086,6 +1110,7 @@ func TestCheckAndApplyABRelease_EndToEnd(t *testing.T) {
 		ReleaseURL:     srv.URL + "/releases/latest",
 		ArtifactName:   "rcn_os_update.img.gz",
 		CurrentVersion: "v1.0.0",
+		StagingDir:     filepath.Join(runDir, "staging"),
 		Verifier:       verifier,
 		Client:         srv.Client(),
 		PollInterval:   15 * time.Millisecond,
@@ -1322,4 +1347,491 @@ func TestConfirmBootForSlotRejectsMismatchWithoutModifyingUbootDat(t *testing.T)
 	if gotState, err := ReadUbootDat(ubootPath); err != nil || gotState != wantConfirmed {
 		t.Fatalf("uboot.dat after matching confirm = %+v (err=%v), want %+v", gotState, err, wantConfirmed)
 	}
+}
+
+func TestCheckAndApplyABRelease_PreDownloadUnconfirmedBootAndEmptyVersion(t *testing.T) {
+	t.Parallel()
+
+	signer, verifier := newTestOTACrypto(t, "ota-ab-predownload-v1")
+	dir := t.TempDir()
+	slotAPath := filepath.Join(dir, "slotA.img")
+	slotBPath := filepath.Join(dir, "slotB.img")
+	ubootPath := filepath.Join(dir, "uboot.dat")
+
+	if err := os.WriteFile(slotAPath, []byte("slot-a"), 0o600); err != nil {
+		t.Fatalf("WriteFile(slotA) error: %v", err)
+	}
+	if err := os.WriteFile(slotBPath, []byte("slot-b"), 0o600); err != nil {
+		t.Fatalf("WriteFile(slotB) error: %v", err)
+	}
+	if err := WriteUbootDatAtomic(ubootPath, UbootState{
+		Version:     UbootDatVersion,
+		BootCounter: 1, // Unconfirmed!
+		ActiveSlot:  SlotA,
+	}); err != nil {
+		t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+	}
+
+	gzRootfs := gzipBytes(t, []byte("new-rootfs-v3"))
+	manifest, err := SignReleaseManifest(signer, "v3.0.0", "rcn_os_update.img.gz", gzRootfs)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("json.Marshal() error: %v", err)
+	}
+
+	var artifactHits atomic.Int32
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(GithubReleaseResult{
+			Name:    "v3.0.0",
+			TagName: "v3.0.0",
+			Assets: []GithubAsset{
+				{Name: "release-manifest.json", BrowserDownloadUrl: srv.URL + "/manifest.json"},
+				{Name: "rcn_os_update.img.gz", BrowserDownloadUrl: srv.URL + "/update.img.gz"},
+			},
+		})
+	})
+	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(manifestJSON)
+	})
+	mux.HandleFunc("/update.img.gz", func(w http.ResponseWriter, r *http.Request) {
+		artifactHits.Add(1)
+		_, _ = w.Write(gzRootfs)
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Empty CurrentVersion must fail with ErrVersionRollback before downloading anything.
+	_, _, _, err = CheckAndApplyABRelease(t.Context(), Config{
+		ReleaseURL:   srv.URL + "/releases/latest",
+		ArtifactName: "rcn_os_update.img.gz",
+		StagingDir:   filepath.Join(dir, "staging"),
+		Verifier:     verifier,
+		Client:       srv.Client(),
+		AutoApply:    true,
+		ABFlash: ABFlashConfig{
+			ActiveSlot:   SlotA,
+			SlotAPath:    slotAPath,
+			SlotBPath:    slotBPath,
+			UbootDatPath: ubootPath,
+		},
+	}, "")
+	if !errors.Is(err, ErrVersionRollback) {
+		t.Fatalf("CheckAndApplyABRelease(empty CurrentVersion) error = %v, want %v", err, ErrVersionRollback)
+	}
+
+	// 1b. Empty or whitespace StagingDir must fail closed with ErrInvalidManifest
+	// before downloading anything (never spilling into RAM-backed /tmp).
+	for _, emptyDir := range []string{"", "   "} {
+		_, _, _, err = CheckAndApplyABRelease(t.Context(), Config{
+			ReleaseURL:     srv.URL + "/releases/latest",
+			ArtifactName:   "rcn_os_update.img.gz",
+			CurrentVersion: "v1.0.0",
+			StagingDir:     emptyDir,
+			Verifier:       verifier,
+			Client:         srv.Client(),
+			AutoApply:      true,
+			ABFlash: ABFlashConfig{
+				ActiveSlot:   SlotA,
+				SlotAPath:    slotAPath,
+				SlotBPath:    slotBPath,
+				UbootDatPath: ubootPath,
+			},
+		}, "")
+		if !errors.Is(err, ErrInvalidManifest) {
+			t.Fatalf("CheckAndApplyABRelease(StagingDir=%q) error = %v, want %v", emptyDir, err, ErrInvalidManifest)
+		}
+	}
+
+	// 2. Unconfirmed boot (BootCounter == 1) must reject BEFORE downloading the artifact.
+	_, _, _, err = CheckAndApplyABRelease(t.Context(), Config{
+		ReleaseURL:     srv.URL + "/releases/latest",
+		ArtifactName:   "rcn_os_update.img.gz",
+		CurrentVersion: "v1.0.0",
+		StagingDir:     filepath.Join(dir, "staging"),
+		Verifier:       verifier,
+		Client:         srv.Client(),
+		AutoApply:      true,
+		ABFlash: ABFlashConfig{
+			ActiveSlot:   SlotA,
+			SlotAPath:    slotAPath,
+			SlotBPath:    slotBPath,
+			UbootDatPath: ubootPath,
+		},
+	}, "")
+	if !errors.Is(err, ErrUnconfirmedBoot) {
+		t.Fatalf("CheckAndApplyABRelease(BootCounter=1) error = %v, want %v", err, ErrUnconfirmedBoot)
+	}
+	if artifactHits.Load() != 0 {
+		t.Errorf("artifact downloaded %d times despite unconfirmed boot, want 0", artifactHits.Load())
+	}
+}
+
+func TestApplySignedABUpdate_SymlinkRejectionAndConcurrentSerialization(t *testing.T) {
+	t.Parallel()
+
+	signer, verifier := newTestOTACrypto(t, "ota-ab-serial-v1")
+
+	t.Run("rejects_symlink_target_slot_via_O_NOFOLLOW", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		slotAPath := filepath.Join(dir, "slotA.img")
+		realTarget := filepath.Join(dir, "victim.img")
+		symlinkSlotB := filepath.Join(dir, "slotB.link")
+		ubootPath := filepath.Join(dir, "uboot.dat")
+
+		if err := os.WriteFile(slotAPath, []byte("slot-a"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotA) error: %v", err)
+		}
+		if err := os.WriteFile(realTarget, []byte("untouched-victim"), 0o600); err != nil {
+			t.Fatalf("WriteFile(victim) error: %v", err)
+		}
+		if err := os.Symlink(realTarget, symlinkSlotB); err != nil {
+			t.Fatalf("Symlink() error: %v", err)
+		}
+		if err := WriteUbootDatAtomic(ubootPath, UbootState{
+			Version:     UbootDatVersion,
+			BootCounter: 0,
+			ActiveSlot:  SlotA,
+		}); err != nil {
+			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+		}
+
+		gz := gzipBytes(t, []byte("attacker-rootfs"))
+		manifest, err := SignReleaseManifest(signer, "v2.0.0", "rootfs.img.gz", gz)
+		if err != nil {
+			t.Fatalf("SignReleaseManifest() error: %v", err)
+		}
+
+		if _, err := ApplySignedABUpdate(t.Context(), ABFlashConfig{
+			Verifier:     verifier,
+			ActiveSlot:   SlotA,
+			SlotAPath:    slotAPath,
+			SlotBPath:    symlinkSlotB,
+			UbootDatPath: ubootPath,
+		}, manifest, gz); err == nil {
+			t.Fatal("ApplySignedABUpdate(symlink target) = nil, want error")
+		}
+		gotVictim, err := os.ReadFile(realTarget)
+		if err != nil || string(gotVictim) != "untouched-victim" {
+			t.Fatalf("symlink victim modified: %q (err=%v)", string(gotVictim), err)
+		}
+	})
+
+	t.Run("concurrent_ApplySignedABUpdate_serialized_by_abFlashMu", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		slotAPath := filepath.Join(dir, "slotA.img")
+		slotBPath := filepath.Join(dir, "slotB.img")
+		ubootPath := filepath.Join(dir, "uboot.dat")
+
+		if err := os.WriteFile(slotAPath, []byte("slot-a-orig"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotA) error: %v", err)
+		}
+		if err := os.WriteFile(slotBPath, []byte("slot-b-orig"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotB) error: %v", err)
+		}
+		if err := WriteUbootDatAtomic(ubootPath, UbootState{
+			Version:     UbootDatVersion,
+			BootCounter: 0,
+			ActiveSlot:  SlotA,
+		}); err != nil {
+			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+		}
+
+		rootfs1 := bytes.Repeat([]byte("IMAGE-ONE-0123456789ABCDEF"), 4096)
+		rootfs2 := bytes.Repeat([]byte("IMAGE-TWO-FEDCBA9876543210"), 4096)
+		gz1 := gzipBytes(t, rootfs1)
+		gz2 := gzipBytes(t, rootfs2)
+		m1, err := SignReleaseManifest(signer, "v2.0.1", "rootfs.img.gz", gz1)
+		if err != nil {
+			t.Fatalf("SignReleaseManifest(1) error: %v", err)
+		}
+		m2, err := SignReleaseManifest(signer, "v2.0.2", "rootfs.img.gz", gz2)
+		if err != nil {
+			t.Fatalf("SignReleaseManifest(2) error: %v", err)
+		}
+
+		// Write gz2 to a temp file to exercise ApplySignedABUpdateFromFile concurrently
+		// with ApplySignedABUpdate.
+		gz2Path := filepath.Join(dir, "gz2.img.gz")
+		if err := os.WriteFile(gz2Path, gz2, 0o600); err != nil {
+			t.Fatalf("WriteFile(gz2) error: %v", err)
+		}
+
+		baseCfg := ABFlashConfig{
+			Verifier:     verifier,
+			ActiveSlot:   SlotA,
+			SlotAPath:    slotAPath,
+			SlotBPath:    slotBPath,
+			UbootDatPath: ubootPath,
+			RemountBootRW: func() error {
+				time.Sleep(20 * time.Millisecond)
+				return nil
+			},
+		}
+
+		startCh := make(chan struct{})
+		type result struct {
+			slot Slot
+			err  error
+		}
+		resCh := make(chan result, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			slot, err := ApplySignedABUpdate(t.Context(), baseCfg, m1, gz1)
+			resCh <- result{slot: slot, err: err}
+		}()
+		go func() {
+			defer wg.Done()
+			<-startCh
+			slot, err := ApplySignedABUpdateFromFile(t.Context(), baseCfg, m2, gz2Path)
+			resCh <- result{slot: slot, err: err}
+		}()
+
+		close(startCh)
+		wg.Wait()
+		close(resCh)
+
+		var successes, unconfirmed int
+		for res := range resCh {
+			if res.err == nil {
+				if res.slot != SlotB {
+					t.Errorf("winning call targetSlot = %v, want %v", res.slot, SlotB)
+				}
+				successes++
+			} else if errors.Is(res.err, ErrUnconfirmedBoot) {
+				unconfirmed++
+			} else {
+				t.Errorf("unexpected error from concurrent flash: %v", res.err)
+			}
+		}
+		if successes != 1 || unconfirmed != 1 {
+			t.Fatalf("concurrent ApplySignedABUpdate results = (successes=%d, unconfirmed=%d), want (1, 1)", successes, unconfirmed)
+		}
+
+		gotB, err := os.ReadFile(slotBPath)
+		if err != nil {
+			t.Fatalf("ReadFile(slotB) error: %v", err)
+		}
+		if !bytes.Equal(gotB, rootfs1) && !bytes.Equal(gotB, rootfs2) {
+			t.Fatal("slotB bytes match neither image 1 nor image 2 (interleaved write corruption!)")
+		}
+	})
+}
+
+type swappingReadSeeker struct {
+	pass1 *bytes.Reader
+	pass2 *bytes.Reader
+	cur   *bytes.Reader
+	seeks int
+}
+
+func (s *swappingReadSeeker) Read(p []byte) (int, error) {
+	return s.cur.Read(p)
+}
+
+func (s *swappingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	s.seeks++
+	if s.seeks == 1 && offset == 0 && whence == io.SeekStart {
+		s.cur = s.pass2
+	}
+	return s.cur.Seek(offset, whence)
+}
+
+func TestABUpdatePathCanonicalizationSameFileAndSinglePassHash(t *testing.T) {
+	t.Parallel()
+
+	signer, verifier := newTestOTACrypto(t, "ota-ab-hardening-v1")
+
+	t.Run("reject_non_canonical_dev_paths", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		slotAPath := filepath.Join(dir, "slotA.img")
+		ubootPath := filepath.Join(dir, "uboot.dat")
+		if err := os.WriteFile(slotAPath, []byte("slot-a"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotA) error: %v", err)
+		}
+		if err := WriteUbootDatAtomic(ubootPath, UbootState{
+			Version:     UbootDatVersion,
+			BootCounter: 0,
+			ActiveSlot:  SlotA,
+		}); err != nil {
+			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+		}
+
+		gz := gzipBytes(t, []byte("valid-rootfs"))
+		manifest, err := SignReleaseManifest(signer, "v2.0.0", "rootfs.img.gz", gz)
+		if err != nil {
+			t.Fatalf("SignReleaseManifest() error: %v", err)
+		}
+
+		// Non-canonical "//dev/null" and "/dev/../dev/null" must clean to "/dev/null"
+		// and fail the block-device check with ErrInvalidABConfig.
+		for _, devPath := range []string{"//dev/null", "/dev/../dev/null"} {
+			if _, err := ApplySignedABUpdate(t.Context(), ABFlashConfig{
+				Verifier:     verifier,
+				ActiveSlot:   SlotA,
+				SlotAPath:    slotAPath,
+				SlotBPath:    devPath,
+				UbootDatPath: ubootPath,
+			}, manifest, gz); !errors.Is(err, ErrInvalidABConfig) {
+				t.Errorf("ApplySignedABUpdate(target=%q) error = %v, want %v", devPath, err, ErrInvalidABConfig)
+			}
+		}
+
+		// Non-canonical nonexistent path under //dev/... must clean to /dev/...
+		// so O_CREATE is NOT passed and open fails cleanly.
+		if _, err := ApplySignedABUpdate(t.Context(), ABFlashConfig{
+			Verifier:     verifier,
+			ActiveSlot:   SlotA,
+			SlotAPath:    slotAPath,
+			SlotBPath:    "//dev/nonexistent-rcn-ab-test-slot",
+			UbootDatPath: ubootPath,
+		}, manifest, gz); err == nil {
+			t.Error("ApplySignedABUpdate(//dev/nonexistent) = nil, want error")
+		}
+	})
+
+	t.Run("reject_same_file_and_non_canonical_duplicate_slots", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		slotAPath := filepath.Join(dir, "slotA.img")
+		hardlinkB := filepath.Join(dir, "slotB-hardlink.img")
+		symlinkB := filepath.Join(dir, "slotB-symlink.img")
+		ubootPath := filepath.Join(dir, "uboot.dat")
+
+		if err := os.WriteFile(slotAPath, []byte("slot-a"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotA) error: %v", err)
+		}
+		if err := os.Link(slotAPath, hardlinkB); err != nil {
+			t.Fatalf("os.Link() error: %v", err)
+		}
+		if err := os.Symlink(slotAPath, symlinkB); err != nil {
+			t.Fatalf("os.Symlink() error: %v", err)
+		}
+
+		nonCanonicalSame := dir + "//slotA.img"
+		for _, tc := range []struct {
+			name  string
+			slotB string
+		}{
+			{name: "non_canonical_duplicate", slotB: nonCanonicalSame},
+			{name: "hardlink_same_file", slotB: hardlinkB},
+			{name: "symlink_same_file", slotB: symlinkB},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := validateABFlashConfig(ABFlashConfig{
+					Verifier:     verifier,
+					ActiveSlot:   SlotA,
+					SlotAPath:    slotAPath,
+					SlotBPath:    tc.slotB,
+					UbootDatPath: ubootPath,
+				})
+				if !errors.Is(err, ErrInvalidABConfig) {
+					t.Errorf("validateABFlashConfig(%s) error = %v, want %v", tc.name, err, ErrInvalidABConfig)
+				}
+			})
+		}
+	})
+
+	t.Run("single_pass_compressed_hash_blocks_step1_to_step3_toctou", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		slotAPath := filepath.Join(dir, "slotA.img")
+		slotBPath := filepath.Join(dir, "slotB.img")
+		ubootPath := filepath.Join(dir, "uboot.dat")
+
+		if err := os.WriteFile(slotAPath, []byte("slot-a-good"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotA) error: %v", err)
+		}
+		if err := os.WriteFile(slotBPath, []byte("slot-b-old"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotB) error: %v", err)
+		}
+		initState := UbootState{Version: UbootDatVersion, BootCounter: 0, ActiveSlot: SlotA}
+		if err := WriteUbootDatAtomic(ubootPath, initState); err != nil {
+			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+		}
+
+		// Two distinct valid gzip streams of identical compressed length (same-size
+		// TOCTOU swap) plus one larger valid gzip stream (oversize TOCTOU swap).
+		goodRootfs := []byte("GOOD-SIGNED-ROOTFS-00001")
+		evilSameSize := []byte("EVIL-SWAPPED-ROOTFS-9999")
+		goodGz := gzipBytes(t, goodRootfs)
+		evilSameGz := gzipBytes(t, evilSameSize)
+		// Adjust evilSameSize payload length if needed so compressed sizes match.
+		for len(evilSameGz) != len(goodGz) {
+			if len(evilSameGz) < len(goodGz) {
+				evilSameSize = append(evilSameSize, 'X')
+			} else {
+				evilSameSize = evilSameSize[:len(evilSameSize)-1]
+			}
+			evilSameGz = gzipBytes(t, evilSameSize)
+		}
+		evilLargerGz := gzipBytes(t, bytes.Repeat([]byte("EVIL-LARGER-PAYLOAD-"), 64))
+
+		manifest, err := SignReleaseManifest(signer, "v2.0.0", "rootfs.img.gz", goodGz)
+		if err != nil {
+			t.Fatalf("SignReleaseManifest() error: %v", err)
+		}
+
+		abCfg := ABFlashConfig{
+			Verifier:     verifier,
+			ActiveSlot:   SlotA,
+			SlotAPath:    slotAPath,
+			SlotBPath:    slotBPath,
+			UbootDatPath: ubootPath,
+		}
+
+		// 1. Same-size TOCTOU swap after Step 1 rewind must fail with ErrHashMismatch
+		// and NEVER flip uboot.dat.
+		swapSame := &swappingReadSeeker{
+			pass1: bytes.NewReader(goodGz),
+			pass2: bytes.NewReader(evilSameGz),
+		}
+		swapSame.cur = swapSame.pass1
+		if _, err := applySignedABUpdateFromReader(t.Context(), abCfg, manifest, swapSame); !errors.Is(err, ErrHashMismatch) {
+			t.Fatalf("applySignedABUpdateFromReader(same-size TOCTOU) error = %v, want %v", err, ErrHashMismatch)
+		}
+		if st, err := ReadUbootDat(ubootPath); err != nil || st != initState {
+			t.Fatalf("uboot.dat changed after same-size TOCTOU: got %+v (err=%v), want %+v", st, err, initState)
+		}
+
+		// 2. Oversize TOCTOU swap after Step 1 rewind must fail with ErrSizeMismatch
+		// + ErrArtifactTooLarge and NEVER flip uboot.dat.
+		swapLarge := &swappingReadSeeker{
+			pass1: bytes.NewReader(goodGz),
+			pass2: bytes.NewReader(evilLargerGz),
+		}
+		swapLarge.cur = swapLarge.pass1
+		if _, err := applySignedABUpdateFromReader(t.Context(), abCfg, manifest, swapLarge); !errors.Is(err, ErrSizeMismatch) || !errors.Is(err, ErrArtifactTooLarge) {
+			t.Fatalf("applySignedABUpdateFromReader(oversize TOCTOU) error = %v, want ErrSizeMismatch+ErrArtifactTooLarge", err)
+		}
+		if st, err := ReadUbootDat(ubootPath); err != nil || st != initState {
+			t.Fatalf("uboot.dat changed after oversize TOCTOU: got %+v (err=%v), want %+v", st, err, initState)
+		}
+
+		// 3. Direct flashAndVerifySlot rejects shorter stream with ErrSizeMismatch
+		// and mismatched digest with ErrHashMismatch.
+		goodDigest := sha512.Sum384(goodGz)
+		shortGz := gzipBytes(t, []byte("hi"))
+		if err := flashAndVerifySlot(t.Context(), slotBPath, bytes.NewReader(shortGz), DefaultMaxRootfsBytes, int64(len(goodGz)), goodDigest[:]); !errors.Is(err, ErrSizeMismatch) {
+			t.Errorf("flashAndVerifySlot(shorter stream) error = %v, want %v", err, ErrSizeMismatch)
+		}
+		if err := flashAndVerifySlot(t.Context(), slotBPath, bytes.NewReader(evilSameGz), DefaultMaxRootfsBytes, int64(len(goodGz)), goodDigest[:]); !errors.Is(err, ErrHashMismatch) {
+			t.Errorf("flashAndVerifySlot(wrong digest) error = %v, want %v", err, ErrHashMismatch)
+		}
+	})
 }

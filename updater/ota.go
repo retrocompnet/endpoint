@@ -24,16 +24,21 @@ import (
 	"context"
 	"crypto/sha512"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
@@ -72,7 +77,326 @@ var (
 	ErrManifestTooLarge     = errors.New("updater: release manifest exceeds size limit")
 	ErrArtifactTooLarge     = errors.New("updater: release artifact exceeds size limit")
 	ErrArtifactNameMismatch = errors.New("updater: manifest artifact_name does not match expected artifact")
+	ErrDisallowedURL        = errors.New("updater: disallowed download URL")
+
+	ipv6GlobalUnicastPrefix = netip.MustParsePrefix("2000::/3")
+
+	disallowedOTAPrefixesIPv4 = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("10.128.0.0/10"),
+		netip.MustParsePrefix("10.253.0.0/16"),
+		netip.MustParsePrefix("10.254.0.0/16"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+
+	// IANA special-purpose allocations carved out of 2000::/3.
+	disallowedOTAPrefixesIPv6Global = []netip.Prefix{
+		netip.MustParsePrefix("2001::/23"),     // Teredo, PCP, benchmarking, AMT, AS112, ORCHID, ORCHIDv2, DRIP
+		netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 Documentation
+		netip.MustParsePrefix("2002::/16"),     // RFC 3056 6to4
+		netip.MustParsePrefix("3fff::/20"),     // RFC 9637 Documentation
+	}
+	otaBroadcastIPv4 = netip.MustParseAddr("255.255.255.255")
 )
+
+const (
+	otaStreamBufSize          = 32 << 10
+	maxOTARedirects           = 10
+	maxDialIPs                = 8
+	defaultTotalDialBudget    = 15 * time.Second
+	defaultDialAttemptTimeout = 5 * time.Second
+	minDialAttemptTimeout     = 2 * time.Second
+	maxDialAttemptTimeout     = 10 * time.Second
+)
+
+func computeTotalDialBudget(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return defaultTotalDialBudget
+	}
+	if timeout > defaultTotalDialBudget {
+		return defaultTotalDialBudget
+	}
+	return timeout
+}
+
+func dialAttemptTimeout(ctx context.Context, remainingIPs int) time.Duration {
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		return defaultDialAttemptTimeout
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	perAttempt := remaining / time.Duration(remainingIPs)
+	if perAttempt <= 0 {
+		return remaining
+	}
+	if perAttempt > maxDialAttemptTimeout {
+		return maxDialAttemptTimeout
+	}
+	if remainingIPs > 1 && perAttempt < minDialAttemptTimeout && remaining >= minDialAttemptTimeout*2 {
+		return minDialAttemptTimeout
+	}
+	return perAttempt
+}
+
+func isLoopbackHTTPBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.Host == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+func isLoopbackBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	addr, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+func isDisallowedDownloadIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsPrivate() ||
+		addr == otaBroadcastIPv4 {
+		return true
+	}
+	if addr.Is6() {
+		if !ipv6GlobalUnicastPrefix.Contains(addr) {
+			return true
+		}
+		for _, p := range disallowedOTAPrefixesIPv6Global {
+			if p.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range disallowedOTAPrefixesIPv4 {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateDownloadURL(baseURL, targetURL string) error {
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("%w: invalid URL %q", ErrDisallowedURL, targetURL)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return fmt.Errorf("%w: empty host in %q", ErrDisallowedURL, targetURL)
+	}
+
+	allowLoopback := isLoopbackBaseURL(baseURL)
+	if isLoopbackHTTPBaseURL(baseURL) {
+		if scheme == "http" {
+			addr, parseErr := netip.ParseAddr(host)
+			if parseErr != nil || !addr.Unmap().IsLoopback() {
+				return fmt.Errorf("%w: http target %q must be loopback when base URL is loopback http", ErrDisallowedURL, targetURL)
+			}
+			return nil
+		}
+		if scheme != "https" {
+			return fmt.Errorf("%w: unsupported scheme %q", ErrDisallowedURL, scheme)
+		}
+	} else if scheme != "https" {
+		return fmt.Errorf("%w: scheme %q is not https", ErrDisallowedURL, scheme)
+	}
+
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return fmt.Errorf("%w: local hostname %q is not allowed", ErrDisallowedURL, host)
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		unmapped := addr.Unmap().WithZone("")
+		if !(allowLoopback && unmapped.IsLoopback()) && isDisallowedDownloadIP(unmapped) {
+			return fmt.Errorf("%w: target IP %s is not allowed", ErrDisallowedURL, unmapped)
+		}
+	}
+	return nil
+}
+
+func newSafeTransport(base *http.Transport, allowLoopback bool, totalDialBudget time.Duration) *http.Transport {
+	return newSafeTransportWithLookup(base, allowLoopback, totalDialBudget, net.DefaultResolver.LookupNetIP)
+}
+
+func newSafeTransportWithLookup(
+	base *http.Transport,
+	allowLoopback bool,
+	totalDialBudget time.Duration,
+	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error),
+) *http.Transport {
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
+	totalDialBudget = computeTotalDialBudget(totalDialBudget)
+	var transport *http.Transport
+	if base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	// Ephemeral per-call transports created by newSafeHTTPClient must not retain
+	// pooled idle connections or background read/write goroutines across calls.
+	transport.DisableKeepAlives = true
+
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+		}
+	} else {
+		tlsCfg := transport.TLSClientConfig.Clone()
+		tlsCfg.MinVersion = tls.VersionTLS13
+		transport.TLSClientConfig = tlsCfg
+	}
+
+	baseDial := transport.DialContext
+	if baseDial == nil {
+		dialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		baseDial = dialer.DialContext
+	}
+	transport.Dial = nil
+	transport.DialTLS = nil
+	transport.DialTLSContext = nil
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		totalCtx, cancelTotal := context.WithTimeout(ctx, totalDialBudget)
+		defer cancelTotal()
+
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: split host/port %q: %v", ErrDisallowedURL, addr, err)
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			unmapped := ip.Unmap().WithZone("")
+			if !(allowLoopback && unmapped.IsLoopback()) && isDisallowedDownloadIP(unmapped) {
+				return nil, fmt.Errorf("%w: dial IP %s blocked", ErrDisallowedURL, unmapped)
+			}
+			return baseDial(totalCtx, network, net.JoinHostPort(unmapped.String(), port))
+		}
+		ips, err := lookup(totalCtx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("%w: no IPs resolved for %q", ErrDisallowedURL, host)
+		}
+		for _, ip := range ips {
+			if isDisallowedDownloadIP(ip) {
+				return nil, fmt.Errorf("%w: resolved IP %s for %q is blocked", ErrDisallowedURL, ip, host)
+			}
+		}
+		if len(ips) > maxDialIPs {
+			ips = ips[:maxDialIPs]
+		}
+		var lastErr error
+		for i, ip := range ips {
+			if ctxErr := totalCtx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			dialCtx := totalCtx
+			var cancel context.CancelFunc
+			if len(ips) > 1 {
+				if timeout := dialAttemptTimeout(totalCtx, len(ips)-i); timeout > 0 {
+					dialCtx, cancel = context.WithTimeout(totalCtx, timeout)
+				}
+			}
+			conn, dialErr := baseDial(dialCtx, network, net.JoinHostPort(ip.Unmap().WithZone("").String(), port))
+			if cancel != nil {
+				cancel()
+			}
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+	return transport
+}
+
+func newSafeHTTPClient(configured *http.Client, baseURL string, timeout time.Duration) *http.Client {
+	allowLoopback := isLoopbackBaseURL(baseURL)
+	origCheckRedirect := func(*http.Request, []*http.Request) error { return nil }
+	if configured != nil && configured.CheckRedirect != nil {
+		origCheckRedirect = configured.CheckRedirect
+	}
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxOTARedirects {
+			return fmt.Errorf("%w: stopped after %d redirects", ErrDisallowedURL, maxOTARedirects)
+		}
+		if err := validateDownloadURL(baseURL, req.URL.String()); err != nil {
+			return err
+		}
+		return origCheckRedirect(req, via)
+	}
+
+	if configured != nil {
+		cloned := *configured
+		if cloned.Timeout <= 0 {
+			cloned.Timeout = timeout
+		}
+		dialBudget := computeTotalDialBudget(cloned.Timeout)
+		cloned.CheckRedirect = checkRedirect
+		switch tr := configured.Transport.(type) {
+		case nil:
+			cloned.Transport = newSafeTransport(nil, allowLoopback, dialBudget)
+		case *http.Transport:
+			cloned.Transport = newSafeTransport(tr, allowLoopback, dialBudget)
+		default:
+			// Preserve custom non-*http.Transport RoundTrippers (e.g. unit test mocks).
+		}
+		return &cloned
+	}
+
+	dialBudget := computeTotalDialBudget(timeout)
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     newSafeTransport(nil, allowLoopback, dialBudget),
+		CheckRedirect: checkRedirect,
+	}
+}
 
 // ReleaseManifest describes a signed CRYPTO_SUITE_VERSION_V1 OTA release
 // artifact authenticated by both ECDSA-P384-SHA384 and ML-DSA-65 under
@@ -278,26 +602,18 @@ func VerifyReleaseManifest(verifier *keytable.Verifier, manifest *ReleaseManifes
 	return verifyArtifactDigest(manifest, wantDigest, artifact)
 }
 
-// VerifyReleaseManifestReader performs fail-closed verification of manifest and
-// streams the artifact from r to verify exact byte length (capped at
-// MaxArtifactBytes) and constant-time SHA-384 digest match without buffering
-// the full artifact in memory.
-func VerifyReleaseManifestReader(verifier *keytable.Verifier, manifest *ReleaseManifest, r io.Reader) error {
-	wantDigest, err := verifyManifestSignature(verifier, manifest)
-	if err != nil {
-		return err
-	}
+func verifyArtifactReaderDigest(manifest *ReleaseManifest, wantDigest []byte, r io.Reader) error {
 	if r == nil {
 		return fmt.Errorf("%w: artifact reader is nil", ErrInvalidManifest)
 	}
 
 	hasher := sha512.New384()
-	written, err := io.Copy(hasher, io.LimitReader(r, MaxArtifactBytes+1))
+	written, err := io.Copy(hasher, io.LimitReader(r, manifest.SizeBytes+1))
 	if err != nil {
 		return fmt.Errorf("read artifact for verification: %w", err)
 	}
-	if written > MaxArtifactBytes {
-		return fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, written, MaxArtifactBytes)
+	if written > manifest.SizeBytes {
+		return fmt.Errorf("%w: %w: stream exceeded manifest size %d bytes", ErrArtifactTooLarge, ErrSizeMismatch, manifest.SizeBytes)
 	}
 	if written != manifest.SizeBytes {
 		return fmt.Errorf("%w: got %d bytes, manifest expects %d", ErrSizeMismatch, written, manifest.SizeBytes)
@@ -308,7 +624,20 @@ func VerifyReleaseManifestReader(verifier *keytable.Verifier, manifest *ReleaseM
 	return nil
 }
 
+// VerifyReleaseManifestReader performs fail-closed verification of manifest and
+// streams the artifact from r to verify exact byte length (capped at
+// manifest.SizeBytes) and constant-time SHA-384 digest match without buffering
+// the full artifact in memory.
+func VerifyReleaseManifestReader(verifier *keytable.Verifier, manifest *ReleaseManifest, r io.Reader) error {
+	wantDigest, err := verifyManifestSignature(verifier, manifest)
+	if err != nil {
+		return err
+	}
+	return verifyArtifactReaderDigest(manifest, wantDigest, r)
+}
+
 func fetchCapped(ctx context.Context, client *http.Client, targetURL string, maxBytes int64, tooLargeErr error) ([]byte, error) {
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request for %q: %w", targetURL, err)
@@ -337,6 +666,106 @@ func fetchCapped(ctx context.Context, client *http.Client, targetURL string, max
 		return nil, fmt.Errorf("%w: response exceeded %d bytes", tooLargeErr, maxBytes)
 	}
 	return data, nil
+}
+
+func fetchCappedToFile(
+	ctx context.Context,
+	client *http.Client,
+	targetURL string,
+	maxBytes int64,
+	dir string,
+) (tmpPath string, written int64, digest []byte, err error) {
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", 0, nil, fmt.Errorf("create request for %q: %w", targetURL, err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, nil, fmt.Errorf("fetch %q: %w", targetURL, err)
+	}
+	defer func() {
+		// Best-effort close on HTTP response body after read/error.
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, nil, fmt.Errorf("fetch %q: unexpected HTTP status %d", targetURL, resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return "", 0, nil, fmt.Errorf("%w: %w: content length %d > %d", ErrArtifactTooLarge, ErrSizeMismatch, resp.ContentLength, maxBytes)
+	}
+
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", 0, nil, fmt.Errorf("create download directory %q: %w", dir, err)
+		}
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".ota-download-*")
+	if err != nil {
+		return "", 0, nil, fmt.Errorf("create temp download file: %w", err)
+	}
+	tmpPath = tmpFile.Name()
+	cleanupTmp := func() {
+		// Best-effort removal of incomplete temp file on failure.
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", 0, nil, fmt.Errorf("chmod temp download file: %w", err)
+	}
+
+	hasher := sha512.New384()
+	buf := make([]byte, otaStreamBufSize)
+	written, err = io.CopyBuffer(io.MultiWriter(tmpFile, hasher), io.LimitReader(resp.Body, maxBytes+1), buf)
+	if err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", 0, nil, fmt.Errorf("stream %q: %w", targetURL, err)
+	}
+	if written > maxBytes {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", 0, nil, fmt.Errorf("%w: %w: response exceeded %d bytes", ErrArtifactTooLarge, ErrSizeMismatch, maxBytes)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", 0, nil, fmt.Errorf("fsync temp download file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return "", 0, nil, fmt.Errorf("close temp download file: %w", err)
+	}
+	return tmpPath, written, hasher.Sum(nil), nil
+}
+
+func verifyDownloadedArtifact(manifest *ReleaseManifest, wantDigest []byte, written int64, gotDigest []byte) error {
+	if written > MaxArtifactBytes {
+		return fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, written, MaxArtifactBytes)
+	}
+	if written != manifest.SizeBytes {
+		return fmt.Errorf("%w: got %d bytes, manifest expects %d", ErrSizeMismatch, written, manifest.SizeBytes)
+	}
+	if subtle.ConstantTimeCompare(gotDigest, wantDigest) != 1 {
+		return ErrHashMismatch
+	}
+	return nil
+}
+
+func promoteTempToStaged(stagingDir, tmpPath string) (string, error) {
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("chmod temp staged file: %w", err)
+	}
+	stagedPath := filepath.Join(stagingDir, StagedArtifactFilename)
+	if err := os.Rename(tmpPath, stagedPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("rename staged file to %q: %w", stagedPath, err)
+	}
+	return stagedPath, nil
 }
 
 func decodeStrictManifestJSON(raw []byte) (*ReleaseManifest, error) {
@@ -373,16 +802,38 @@ func ParseReleaseManifest(raw []byte) (*ReleaseManifest, error) {
 }
 
 // DownloadAndStage downloads the OTA ReleaseManifest (capped at MaxManifestBytes)
-// and binary artifact (capped at MaxArtifactBytes), verifies the hybrid
-// CRYPTO_SUITE_VERSION_V1 signatures and SHA-384 digest strictly in memory
-// BEFORE touching stagingDir, and then atomically stages the verified binary to
-// <stagingDir>/endpoint.staged (temp file + chmod 0755 + fsync + rename).
-// On any download or verification failure, no file is written to stagingDir.
+// and streams the binary artifact (capped strictly at manifest.SizeBytes) to a
+// 0600 temporary file while computing its SHA-384 digest on the fly. After
+// verifying the hybrid CRYPTO_SUITE_VERSION_V1 signatures, exact byte length,
+// and constant-time SHA-384 digest, it atomically promotes the verified file to
+// <stagingDir>/endpoint.staged (chmod 0755 + rename). On any download or
+// verification failure, no file remains in stagingDir.
 func DownloadAndStage(
 	ctx context.Context,
 	client *http.Client,
 	verifier *keytable.Verifier,
 	manifestURL, artifactURL, stagingDir string,
+) (*ReleaseManifest, string, error) {
+	return downloadAndStageChecked(ctx, client, verifier, manifestURL, artifactURL, stagingDir, "", "")
+}
+
+// DownloadAndStageChecked behaves like DownloadAndStage while additionally
+// enforcing anti-rollback checks against currentVersion (when non-empty) and
+// expectedArtifactName matching (when non-empty) before downloading the artifact.
+func DownloadAndStageChecked(
+	ctx context.Context,
+	client *http.Client,
+	verifier *keytable.Verifier,
+	manifestURL, artifactURL, stagingDir, currentVersion, expectedArtifactName string,
+) (*ReleaseManifest, string, error) {
+	return downloadAndStageChecked(ctx, client, verifier, manifestURL, artifactURL, stagingDir, currentVersion, expectedArtifactName)
+}
+
+func downloadAndStageChecked(
+	ctx context.Context,
+	client *http.Client,
+	verifier *keytable.Verifier,
+	manifestURL, artifactURL, stagingDir, currentVersion, expectedArtifactName string,
 ) (*ReleaseManifest, string, error) {
 	if verifier == nil {
 		return nil, "", ErrNilVerifier
@@ -390,11 +841,17 @@ func DownloadAndStage(
 	if manifestURL == "" || artifactURL == "" || stagingDir == "" {
 		return nil, "", fmt.Errorf("%w: manifestURL, artifactURL, and stagingDir are required", ErrInvalidManifest)
 	}
-	if client == nil {
-		client = &http.Client{Timeout: httpClientTimeout}
+	if err := validateDownloadURL(manifestURL, manifestURL); err != nil {
+		return nil, "", err
 	}
+	if err := validateDownloadURL(manifestURL, artifactURL); err != nil {
+		return nil, "", err
+	}
+	metaClient, artifactClient := updaterClients(client, manifestURL)
+	defer metaClient.CloseIdleConnections()
+	defer artifactClient.CloseIdleConnections()
 
-	rawManifest, err := fetchCapped(ctx, client, manifestURL, MaxManifestBytes, ErrManifestTooLarge)
+	rawManifest, err := fetchCapped(ctx, metaClient, manifestURL, MaxManifestBytes, ErrManifestTooLarge)
 	if err != nil {
 		return nil, "", err
 	}
@@ -409,61 +866,31 @@ func DownloadAndStage(
 		return nil, "", err
 	}
 
-	artifact, err := fetchCapped(ctx, client, artifactURL, MaxArtifactBytes, ErrArtifactTooLarge)
+	if currentVersion != "" {
+		upToDate, verErr := checkReleaseVersion(manifest.Version, currentVersion, "current")
+		if verErr != nil {
+			return nil, "", verErr
+		}
+		if upToDate {
+			return manifest, "", nil
+		}
+	}
+	if expectedArtifactName != "" && manifest.ArtifactName != expectedArtifactName {
+		return nil, "", fmt.Errorf("%w: manifest specifies %q, expected %q", ErrArtifactNameMismatch, manifest.ArtifactName, expectedArtifactName)
+	}
+
+	tmpPath, written, gotDigest, err := fetchCappedToFile(ctx, artifactClient, artifactURL, manifest.SizeBytes, stagingDir)
 	if err != nil {
 		return nil, "", err
 	}
-
-	if err := verifyArtifactDigest(manifest, wantDigest, artifact); err != nil {
+	if err := verifyDownloadedArtifact(manifest, wantDigest, written, gotDigest); err != nil {
+		_ = os.Remove(tmpPath)
 		return nil, "", err
 	}
 
-	stagedPath, err := writeStagedAtomically(stagingDir, artifact)
+	stagedPath, err := promoteTempToStaged(stagingDir, tmpPath)
 	if err != nil {
 		return nil, "", err
 	}
 	return manifest, stagedPath, nil
-}
-
-func writeStagedAtomically(stagingDir string, artifact []byte) (string, error) {
-	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
-		return "", fmt.Errorf("create staging directory %q: %w", stagingDir, err)
-	}
-
-	tmpFile, err := os.CreateTemp(stagingDir, ".endpoint.staged.*")
-	if err != nil {
-		return "", fmt.Errorf("create temp staged file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	cleanupTmp := func() {
-		// Best-effort removal of incomplete temp file on failure.
-		_ = os.Remove(tmpPath)
-	}
-
-	if _, err := tmpFile.Write(artifact); err != nil {
-		_ = tmpFile.Close() // Best-effort close before unlink.
-		cleanupTmp()
-		return "", fmt.Errorf("write temp staged file: %w", err)
-	}
-	if err := tmpFile.Chmod(0o755); err != nil {
-		_ = tmpFile.Close() // Best-effort close before unlink.
-		cleanupTmp()
-		return "", fmt.Errorf("chmod temp staged file: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close() // Best-effort close before unlink.
-		cleanupTmp()
-		return "", fmt.Errorf("fsync temp staged file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		cleanupTmp()
-		return "", fmt.Errorf("close temp staged file: %w", err)
-	}
-
-	stagedPath := filepath.Join(stagingDir, StagedArtifactFilename)
-	if err := os.Rename(tmpPath, stagedPath); err != nil {
-		cleanupTmp()
-		return "", fmt.Errorf("rename staged file to %q: %w", stagedPath, err)
-	}
-	return stagedPath, nil
 }

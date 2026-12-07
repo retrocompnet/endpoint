@@ -199,6 +199,17 @@ func parseLimitedPostForm(w http.ResponseWriter, r *http.Request) error {
 	return r.ParseForm()
 }
 
+func requireHTMXOrSameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("HX-Request")), "true") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin") {
+		return true
+	}
+	http.Error(w, "forbidden", http.StatusForbidden)
+	return false
+}
+
 // ServeStatusPartial renders the live status panel HTMX fragment.
 func (dh *DashboardHandler) ServeStatusPartial(w http.ResponseWriter, r *http.Request) {
 	dh.render(w, "status_panel", dh.buildStatusPanelData())
@@ -225,6 +236,9 @@ func (dh *DashboardHandler) HandleNATAdd(w http.ResponseWriter, r *http.Request)
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireHTMXOrSameOrigin(w, r) {
 		return
 	}
 	if err := parseLimitedPostForm(w, r); err != nil {
@@ -289,6 +303,9 @@ func (dh *DashboardHandler) HandleNATDelete(w http.ResponseWriter, r *http.Reque
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireHTMXOrSameOrigin(w, r) {
 		return
 	}
 	if err := parseLimitedPostForm(w, r); err != nil {
@@ -371,6 +388,9 @@ func (dh *DashboardHandler) HandleDNSAdd(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !requireHTMXOrSameOrigin(w, r) {
+		return
+	}
 	if err := parseLimitedPostForm(w, r); err != nil {
 		dh.render(w, "dns_panel", dh.buildDNSPanelData(alertFeedback{
 			IsError: true,
@@ -437,6 +457,9 @@ func (dh *DashboardHandler) HandleDNSDelete(w http.ResponseWriter, r *http.Reque
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireHTMXOrSameOrigin(w, r) {
 		return
 	}
 	if err := parseLimitedPostForm(w, r); err != nil {
@@ -515,6 +538,9 @@ func (dh *DashboardHandler) HandleSettingsUpdate(w http.ResponseWriter, r *http.
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !requireHTMXOrSameOrigin(w, r) {
+		return
+	}
 	if err := parseLimitedPostForm(w, r); err != nil {
 		dh.render(w, "alert_feedback", alertFeedback{
 			IsError: true,
@@ -571,6 +597,9 @@ func (dh *DashboardHandler) HandleIPRequest(w http.ResponseWriter, r *http.Reque
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireHTMXOrSameOrigin(w, r) {
 		return
 	}
 

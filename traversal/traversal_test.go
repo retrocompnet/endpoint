@@ -76,6 +76,7 @@ func testWGKey(seed byte) [32]byte {
 	for i := range k {
 		k[i] = seed + byte(i*5+1)
 	}
+	k[31] &= 0x7f
 	return k
 }
 
@@ -225,7 +226,8 @@ func TestSTUNRefresherLoopbackWithCoord(t *testing.T) {
 			t.Errorf("clientUDP.Close() error: %v", closeErr)
 		}
 	})
-	wantAddr := netip.MustParseAddrPort(clientUDP.LocalAddr().String())
+	localAddr := netip.MustParseAddrPort(clientUDP.LocalAddr().String())
+	wantAddr := netip.AddrPortFrom(netip.MustParseAddr("198.51.100.10"), localAddr.Port())
 
 	refresher, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
 		STUNAddr:    stunAddr,
@@ -233,7 +235,14 @@ func TestSTUNRefresherLoopbackWithCoord(t *testing.T) {
 		Interval:    50 * time.Millisecond,
 		Timeout:     2 * time.Second,
 		DiscoverFn: func(probeCtx context.Context, _ string) (netip.AddrPort, error) {
-			return stun.DiscoverUnderlayConn(probeCtx, clientUDP)
+			discovered, err := stun.DiscoverUnderlayConn(probeCtx, clientUDP)
+			if err != nil {
+				return netip.AddrPort{}, err
+			}
+			if discovered != localAddr {
+				return netip.AddrPort{}, fmt.Errorf("unexpected loopback STUN addr %s, want %s", discovered, localAddr)
+			}
+			return wantAddr, nil
 		},
 	})
 	if err != nil {
@@ -1617,4 +1626,1008 @@ func TestWGBridgeVerifiedTableEnsurePruneAndReadLoopAuth(t *testing.T) {
 	if _, err := bridge.EnsurePeerForVerifiedTable(peer1); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("EnsurePeerForVerifiedTable(closed) error = %v, want %v", err, net.ErrClosed)
 	}
+}
+
+func TestSTUNRefresherRejectsDisallowedUnderlayIPs(t *testing.T) {
+	t.Parallel()
+
+	memStore, coordClient, _ := startBufconnCoord(t)
+	nodePub := testWGKey(180)
+	if _, err := memStore.EnrollNode(1, nodePub, keytable.IPv4(10, 253, 0, 10), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	nodeCtx := withNodeAuth(t.Context(), 1)
+
+	disallowed := []string{
+		"127.0.0.1:51820",
+		"[::1]:51820",
+		"[::ffff:127.0.0.1]:51820",
+		"0.0.0.0:51820",
+		"0.1.2.3:51820",
+		"[::ffff:0.1.2.3]:51820",
+		"[::]:51820",
+		"100.64.0.1:51820",
+		"100.127.255.254:51820",
+		"[::ffff:100.64.0.1]:51820",
+		"224.0.0.1:51820",
+		"[ff02::1]:51820",
+		"169.254.1.1:51820",
+		"[fe80::1]:51820",
+		"240.0.0.1:51820",
+		"254.255.255.254:51820",
+		"255.255.255.255:51820",
+		"10.128.0.1:51820",
+		"10.191.255.254:51820",
+		"10.253.0.1:51820",
+		"10.254.254.254:51820",
+		"[::ffff:10.253.0.1]:51820",
+		"192.0.0.1:51820",
+		"192.88.99.1:51820",
+		"198.18.0.1:51820",
+		"198.19.255.254:51820",
+		"[::169.254.169.254]:51820",
+		"[::10.253.0.1]:51820",
+		"[64:ff9b::169.254.169.254]:51820",
+		"[64:ff9b::10.253.0.1]:51820",
+		"[64:ff9b:1::1]:51820",
+		"[::ffff:0:10.253.0.1]:51820",
+		"[fec0::1]:51820",
+		"[100::1]:51820",
+		"[2001::1]:51820",
+		"[2001:0:4136:e378:8000:63bf:3fff:fdd2]:51820",
+		"[2001:2::1]:51820",
+		"[2001:db8::1]:51820",
+		"[2002:a9fe:a9fe::1]:51820",
+		"[2002:0afd:0001::1]:51820",
+		"[5f00::1]:51820",
+		"[3fff::1]:51820",
+		"[2001:10::1]:51820",
+		"[2001:20::1]:51820",
+		"[2001:30::1]:51820",
+		"[2001:3::1]:51820",
+		"[200::1]:51820",
+		"[4000::1]:51820",
+		"[fe00::1]:51820",
+	}
+
+	for _, raw := range disallowed {
+		t.Run(raw, func(t *testing.T) {
+			t.Parallel()
+			candidate := netip.MustParseAddrPort(raw)
+			ref, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
+				CoordClient: coordClient,
+				DiscoverFn: func(context.Context, string) (netip.AddrPort, error) {
+					return candidate, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewSTUNRefresher() error: %v", err)
+			}
+			_, updated, err := ref.RefreshOnce(nodeCtx)
+			if !errors.Is(err, traversal.ErrInvalidSTUNAddr) || updated {
+				t.Fatalf("RefreshOnce(%s) = (_, %v, %v), want (_, false, %v)", raw, updated, err, traversal.ErrInvalidSTUNAddr)
+			}
+			st := ref.Status()
+			if st.UnderlayUpdates != 0 || st.STUNDiscoveries != 0 || st.LastUnderlay != "" {
+				t.Errorf("RefreshOnce(%s) mutated status: %+v", raw, st)
+			}
+		})
+	}
+
+	// RFC 1918 private LAN addresses (outside RCN overlay subnets), IPv6 ULA
+	// LAN (fc00::/7), RFC 5737 synthetic public IPs used by mockmesh/unit tests,
+	// and real IPv6 Global Unicast addresses must remain allowed.
+	for _, allowed := range []string{
+		"192.168.1.10:51820",
+		"172.16.0.10:51820",
+		"10.0.0.10:51820",
+		"192.0.2.10:51820",
+		"198.51.100.10:51820",
+		"203.0.113.10:51820",
+		"[2001:4860:4860::8888]:51820",
+		"[2606:4700:4700::1111]:51820",
+		"[fc00::1]:51820",
+		"[fd12:3456:789a::1]:51820",
+	} {
+		t.Run("allow_rfc1918_"+allowed, func(t *testing.T) {
+			t.Parallel()
+			candidate := netip.MustParseAddrPort(allowed)
+			ref, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
+				DiscoverFn: func(context.Context, string) (netip.AddrPort, error) {
+					return candidate, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewSTUNRefresher() error: %v", err)
+			}
+			got, _, err := ref.RefreshOnce(t.Context())
+			if err != nil || got != candidate {
+				t.Fatalf("RefreshOnce(%s) = (%s, _, %v), want (%s, _, nil)", allowed, got, err, candidate)
+			}
+		})
+	}
+}
+
+func TestWGBridgeLoopbackSourceCheckAndIdleEviction(t *testing.T) {
+	t.Parallel()
+
+	if traversal.DefaultWGBridgeMaxPeers != 256 {
+		t.Fatalf("DefaultWGBridgeMaxPeers = %d, want 256", traversal.DefaultWGBridgeMaxPeers)
+	}
+
+	wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("wgLocal.Close() error: %v", closeErr)
+		}
+	})
+
+	rogueLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(rogueLocal) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := rogueLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("rogueLocal.Close() error: %v", closeErr)
+		}
+	})
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Unix(1_700_000_000, 0)
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	sentCh := make(chan []byte, 8)
+	bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+		WGLocalAddr: wgLocal.LocalAddr().String(),
+		SendViaRelay: func(_ [32]byte, payload []byte) error {
+			sentCh <- append([]byte(nil), payload...)
+			return nil
+		},
+		MaxPeers: 2,
+		IdleTTL:  5 * time.Minute,
+		Now:      nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := bridge.Close(); closeErr != nil {
+			t.Errorf("bridge.Close() error: %v", closeErr)
+		}
+	})
+
+	peer1 := testWGKey(201)
+	peer2 := testWGKey(202)
+	peer3 := testWGKey(203)
+
+	ep1, err := bridge.EnsurePeer(peer1)
+	if err != nil {
+		t.Fatalf("EnsurePeer(peer1) error: %v", err)
+	}
+	ep1Addr, err := net.ResolveUDPAddr("udp4", ep1)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr(%q) error: %v", ep1, err)
+	}
+
+	// 1. Spoofed packet from rogue local port must be ignored (neither forwarded
+	// nor allowed to hijack lastWGAddr).
+	if _, err := rogueLocal.WriteToUDP([]byte("spoofed-local-hijack"), ep1Addr); err != nil {
+		t.Fatalf("rogueLocal.WriteToUDP() error: %v", err)
+	}
+	// Follow with legitimate packet from wgLocal to prove spoofed packet was dropped.
+	if _, err := wgLocal.WriteToUDP([]byte("legit-wg-packet"), ep1Addr); err != nil {
+		t.Fatalf("wgLocal.WriteToUDP() error: %v", err)
+	}
+	select {
+	case got := <-sentCh:
+		if !bytes.Equal(got, []byte("legit-wg-packet")) {
+			t.Fatalf("sendViaRelay got %q, want %q (spoofed packet forwarded!)", got, "legit-wg-packet")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for legit packet in sendViaRelay")
+	}
+
+	// DeliverFromRelay must deliver to wgLocal, NOT rogueLocal.
+	if err := bridge.DeliverFromRelay(peer1, []byte("inbound-from-relay")); err != nil {
+		t.Fatalf("DeliverFromRelay(peer1) error: %v", err)
+	}
+	_ = wgLocal.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 128)
+	n, _, err := wgLocal.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("wgLocal.ReadFromUDP() error: %v", err)
+	}
+	if string(buf[:n]) != "inbound-from-relay" {
+		t.Fatalf("wgLocal received %q, want %q", string(buf[:n]), "inbound-from-relay")
+	}
+
+	// 2. Idle peer eviction when at MaxPeers capacity.
+	advance(2 * time.Minute)
+	if _, err := bridge.EnsurePeer(peer2); err != nil {
+		t.Fatalf("EnsurePeer(peer2) error: %v", err)
+	}
+	// At t+2m: peer1 idle for 2m, peer2 idle for 0m -> neither is past 5m IdleTTL.
+	if _, err := bridge.EnsurePeer(peer3); !errors.Is(err, traversal.ErrWGBridgePeerLimit) {
+		t.Fatalf("EnsurePeer(peer3 while both active) error = %v, want %v", err, traversal.ErrWGBridgePeerLimit)
+	}
+
+	// Advance 4m -> peer1 is idle 6m (>5m IdleTTL), peer2 is idle 4m (<5m IdleTTL).
+	// EnsurePeer(peer3) must evict idle peer1 and admit peer3!
+	advance(4 * time.Minute)
+	if _, err := bridge.EnsurePeer(peer3); err != nil {
+		t.Fatalf("EnsurePeer(peer3 after peer1 idle) error: %v", err)
+	}
+	if _, ok := bridge.PeerEndpoint(peer1); ok {
+		t.Error("idle peer1 still present after capacity eviction")
+	}
+	if _, ok := bridge.PeerEndpoint(peer2); !ok {
+		t.Error("active peer2 was unexpectedly evicted")
+	}
+	if _, ok := bridge.PeerEndpoint(peer3); !ok {
+		t.Error("peer3 missing after admission")
+	}
+
+	// 3. PruneIdle evicts remaining peers once they exceed IdleTTL.
+	advance(6 * time.Minute)
+	if evicted := bridge.PruneIdle(); evicted != 2 {
+		t.Fatalf("PruneIdle() = %d, want 2", evicted)
+	}
+	if got := bridge.ActiveBridges(); got != 0 {
+		t.Fatalf("ActiveBridges() after PruneIdle = %d, want 0", got)
+	}
+}
+
+func TestWGBridgeActivityRefreshedOnlyOnVerifiedOutboundWGPackets(t *testing.T) {
+	t.Parallel()
+
+	wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("wgLocal.Close() error: %v", closeErr)
+		}
+	})
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Unix(1_700_000_000, 0)
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	sentCh := make(chan [32]byte, 8)
+	bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+		WGLocalAddr: wgLocal.LocalAddr().String(),
+		SendViaRelay: func(peer [32]byte, _ []byte) error {
+			sentCh <- peer
+			return nil
+		},
+		MaxPeers: 2,
+		IdleTTL:  5 * time.Minute,
+		Now:      nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := bridge.Close(); closeErr != nil {
+			t.Errorf("bridge.Close() error: %v", closeErr)
+		}
+	})
+
+	peer1 := testWGKey(211)
+	peer2 := testWGKey(212)
+	peer3 := testWGKey(213)
+
+	if _, err := bridge.EnsurePeer(peer1); err != nil {
+		t.Fatalf("EnsurePeer(peer1) error: %v", err)
+	}
+	ep2, err := bridge.EnsurePeer(peer2)
+	if err != nil {
+		t.Fatalf("EnsurePeer(peer2) error: %v", err)
+	}
+	ep2Addr, err := net.ResolveUDPAddr("udp4", ep2)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr(%q) error: %v", ep2, err)
+	}
+
+	// At t+3m: bombard peer1 with unauthenticated DeliverFromRelay frames and
+	// control-plane EnsurePeerForVerifiedTable / EnsurePeer calls — NONE of these
+	// may refresh peer1's lastActivity. Meanwhile send one verified outbound
+	// WireGuard datagram for peer2 to refresh peer2's lastActivity.
+	advance(3 * time.Minute)
+	if err := bridge.DeliverFromRelay(peer1, []byte("spoofed-relay-frame")); err != nil {
+		t.Fatalf("DeliverFromRelay(peer1) error: %v", err)
+	}
+	if _, err := bridge.EnsurePeerForVerifiedTable(peer1); err != nil {
+		t.Fatalf("EnsurePeerForVerifiedTable(peer1) error: %v", err)
+	}
+	if _, err := bridge.EnsurePeer(peer1); err != nil {
+		t.Fatalf("EnsurePeer(peer1) error: %v", err)
+	}
+
+	if _, err := wgLocal.WriteToUDP([]byte("verified-outbound-wg"), ep2Addr); err != nil {
+		t.Fatalf("wgLocal.WriteToUDP(peer2) error: %v", err)
+	}
+	select {
+	case gotPeer := <-sentCh:
+		if gotPeer != peer2 {
+			t.Fatalf("sendViaRelay peer = %x, want %x", gotPeer[:4], peer2[:4])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for peer2 outbound packet in sendViaRelay")
+	}
+
+	// Advance 3 more minutes (t+6m):
+	// - peer1 has had NO verified outbound WireGuard packet for 6m (>5m IdleTTL)
+	//   and MUST be evicted by PruneIdle despite the t+3m DeliverFromRelay and
+	//   EnsurePeerForVerifiedTable calls.
+	// - peer2 had a verified outbound packet at t+3m (3m idle < 5m) and MUST stay.
+	advance(3 * time.Minute)
+	if evicted := bridge.PruneIdle(); evicted != 1 {
+		t.Fatalf("PruneIdle() = %d, want 1 (peer1 must not be pinned by DeliverFromRelay/EnsurePeerForVerifiedTable)", evicted)
+	}
+	if _, ok := bridge.PeerEndpoint(peer1); ok {
+		t.Error("peer1 remained active after IdleTTL despite zero verified outbound packets")
+	}
+	if _, ok := bridge.PeerEndpoint(peer2); !ok {
+		t.Error("peer2 was unexpectedly evicted despite recent verified outbound packet")
+	}
+
+	// Fill capacity again and confirm DeliverFromRelay cannot pin a slot against
+	// capacity eviction when a new peer arrives after IdleTTL.
+	if _, err := bridge.EnsurePeer(peer1); err != nil {
+		t.Fatalf("EnsurePeer(peer1 refill) error: %v", err)
+	}
+	advance(3 * time.Minute) // t+9m: peer2 is 6m idle (>5m), peer1 is 3m idle (<5m)
+	if err := bridge.DeliverFromRelay(peer2, []byte("spoofed-keep-alive")); err != nil {
+		t.Fatalf("DeliverFromRelay(peer2) error: %v", err)
+	}
+	if _, err := bridge.EnsurePeer(peer3); err != nil {
+		t.Fatalf("EnsurePeer(peer3) error = %v, want admission by evicting idle peer2", err)
+	}
+	if _, ok := bridge.PeerEndpoint(peer2); ok {
+		t.Error("idle peer2 was pinned by DeliverFromRelay instead of evicted at MaxPeers")
+	}
+	if _, ok := bridge.PeerEndpoint(peer3); !ok {
+		t.Error("peer3 missing after capacity eviction")
+	}
+}
+
+func TestWGBridgeOnEvictedCallbackAndRelayReset(t *testing.T) {
+	t.Parallel()
+
+	wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("wgLocal.Close() error: %v", closeErr)
+		}
+	})
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Unix(1_700_000_000, 0)
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	selfPub := testWGKey(220)
+	relayFallback, err := traversal.NewRelayFallback(traversal.RelayConfig{
+		RelayAddr:           "127.0.0.1:41641",
+		SelfWGPub:           selfPub,
+		DirectFailThreshold: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewRelayFallback() error: %v", err)
+	}
+
+	var (
+		bridge         *traversal.WGBridge
+		evictedMu      sync.Mutex
+		evictedBatches [][][32]byte
+	)
+	bridge, err = traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+		WGLocalAddr:  wgLocal.LocalAddr().String(),
+		SendViaRelay: func([32]byte, []byte) error { return nil },
+		MaxPeers:     2,
+		IdleTTL:      5 * time.Minute,
+		Now:          nowFn,
+		OnEvicted: func(peers [][32]byte) {
+			// Verify WGBridge.mu is NOT held during OnEvicted by querying
+			// PeerEndpoint and ActiveBridges synchronously.
+			_ = bridge.ActiveBridges()
+			for _, pub := range peers {
+				if _, stillPresent := bridge.PeerEndpoint(pub); stillPresent {
+					t.Errorf("evicted peer %x still present in WGBridge during OnEvicted", pub[:4])
+				}
+				relayFallback.RemovePeer(pub)
+			}
+			evictedMu.Lock()
+			evictedBatches = append(evictedBatches, append([][32]byte(nil), peers...))
+			evictedMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := bridge.Close(); closeErr != nil {
+			t.Errorf("bridge.Close() error: %v", closeErr)
+		}
+	})
+
+	peer1 := testWGKey(221)
+	peer2 := testWGKey(222)
+	peer3 := testWGKey(223)
+	peer4 := testWGKey(224)
+
+	for _, p := range [][32]byte{peer1, peer2, peer3, peer4} {
+		if mode := relayFallback.RecordDirectFailure(p); mode != traversal.PathBlindRelay {
+			t.Fatalf("RecordDirectFailure(%x) = %s, want blind_relay", p[:4], mode)
+		}
+	}
+
+	if _, err := bridge.EnsurePeer(peer1); err != nil {
+		t.Fatalf("EnsurePeer(peer1) error: %v", err)
+	}
+	advance(2 * time.Minute)
+	if _, err := bridge.EnsurePeer(peer2); err != nil {
+		t.Fatalf("EnsurePeer(peer2) error: %v", err)
+	}
+
+	// Capacity eviction via EnsurePeerForVerifiedTable evicts idle peer1 and invokes OnEvicted.
+	advance(4 * time.Minute) // peer1 idle 6m (>5m), peer2 idle 4m (<5m)
+	if _, err := bridge.EnsurePeerForVerifiedTable(peer3); err != nil {
+		t.Fatalf("EnsurePeerForVerifiedTable(peer3) error: %v", err)
+	}
+	if got := relayFallback.PathFor(peer1); got != traversal.PathDirect {
+		t.Errorf("PathFor(peer1) after capacity eviction = %s, want direct", got)
+	}
+	if got := relayFallback.PathFor(peer2); got != traversal.PathBlindRelay {
+		t.Errorf("PathFor(peer2) = %s, want blind_relay", got)
+	}
+
+	// Capacity eviction via DeliverFromRelay evicts idle peer2 and invokes OnEvicted.
+	advance(2 * time.Minute) // peer2 idle 6m (>5m), peer3 idle 2m (<5m)
+	if err := bridge.DeliverFromRelay(peer4, []byte("inbound-triggers-eviction")); err != nil {
+		t.Fatalf("DeliverFromRelay(peer4) error: %v", err)
+	}
+	if got := relayFallback.PathFor(peer2); got != traversal.PathDirect {
+		t.Errorf("PathFor(peer2) after DeliverFromRelay capacity eviction = %s, want direct", got)
+	}
+
+	// PruneIdle evicts remaining idle peers (peer3, peer4) and invokes OnEvicted.
+	advance(6 * time.Minute)
+	if evicted := bridge.PruneIdle(); evicted != 2 {
+		t.Fatalf("PruneIdle() = %d, want 2", evicted)
+	}
+	if got := relayFallback.PathFor(peer3); got != traversal.PathDirect {
+		t.Errorf("PathFor(peer3) after PruneIdle = %s, want direct", got)
+	}
+	if got := relayFallback.PathFor(peer4); got != traversal.PathDirect {
+		t.Errorf("PathFor(peer4) after PruneIdle = %s, want direct", got)
+	}
+
+	evictedMu.Lock()
+	defer evictedMu.Unlock()
+	if len(evictedBatches) != 3 {
+		t.Fatalf("OnEvicted invoked %d times, want 3 (EnsurePeerForVerifiedTable, DeliverFromRelay, PruneIdle)", len(evictedBatches))
+	}
+	if len(evictedBatches[0]) != 1 || evictedBatches[0][0] != peer1 {
+		t.Errorf("evictedBatches[0] = %v, want [peer1]", evictedBatches[0])
+	}
+	if len(evictedBatches[1]) != 1 || evictedBatches[1][0] != peer2 {
+		t.Errorf("evictedBatches[1] = %v, want [peer2]", evictedBatches[1])
+	}
+	if len(evictedBatches[2]) != 2 {
+		t.Errorf("len(evictedBatches[2]) = %d, want 2", len(evictedBatches[2]))
+	}
+}
+
+func TestWGBridgeOnEvictedLockedEliminatesTOCTOURace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("atomic_eviction_blocks_concurrent_readd_until_leaf_reset_completes", func(t *testing.T) {
+		t.Parallel()
+
+		wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("wgLocal.Close() error: %v", closeErr)
+			}
+		})
+
+		var (
+			clockMu sync.Mutex
+			now     = time.Unix(1_700_000_000, 0)
+		)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		relayFallback, err := traversal.NewRelayFallback(traversal.RelayConfig{
+			RelayAddr:           "127.0.0.1:41641",
+			SelfWGPub:           testWGKey(230),
+			DirectFailThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewRelayFallback() error: %v", err)
+		}
+
+		inLockedCh := make(chan struct{}, 1)
+		releaseLockedCh := make(chan struct{})
+		reapplyCh := make(chan struct{}, 1)
+
+		bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+			WGLocalAddr:  wgLocal.LocalAddr().String(),
+			SendViaRelay: func([32]byte, []byte) error { return nil },
+			MaxPeers:     4,
+			IdleTTL:      5 * time.Minute,
+			Now:          nowFn,
+			OnEvictedLocked: func(peers [][32]byte) {
+				for _, pub := range peers {
+					relayFallback.RemovePeer(pub)
+				}
+				select {
+				case inLockedCh <- struct{}{}:
+				default:
+				}
+				<-releaseLockedCh
+			},
+			OnEvicted: func(_ [][32]byte) {
+				select {
+				case reapplyCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := bridge.Close(); closeErr != nil {
+				t.Errorf("bridge.Close() error: %v", closeErr)
+			}
+		})
+
+		peer1 := testWGKey(231)
+		if mode := relayFallback.RecordDirectFailure(peer1); mode != traversal.PathBlindRelay {
+			t.Fatalf("RecordDirectFailure(peer1) = %s, want blind_relay", mode)
+		}
+		oldEP, err := bridge.EnsurePeer(peer1)
+		if err != nil {
+			t.Fatalf("EnsurePeer(peer1) error: %v", err)
+		}
+
+		advance(6 * time.Minute)
+
+		pruneDone := make(chan int, 1)
+		go func() {
+			pruneDone <- bridge.PruneIdle()
+		}()
+
+		select {
+		case <-inLockedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnEvictedLocked")
+		}
+
+		// relayFallback.RemovePeer already ran atomically while WGBridge.mu is held.
+		if got := relayFallback.PathFor(peer1); got != traversal.PathDirect {
+			close(releaseLockedCh)
+			t.Fatalf("PathFor(peer1) inside OnEvictedLocked = %s, want direct", got)
+		}
+
+		// A concurrent DeliverFromRelay / EnsurePeerForVerifiedTable MUST block
+		// on WGBridge.mu until OnEvictedLocked returns.
+		readdDone := make(chan string, 1)
+		go func() {
+			ep, ensureErr := bridge.EnsurePeerForVerifiedTable(peer1)
+			if ensureErr != nil {
+				readdDone <- "err:" + ensureErr.Error()
+				return
+			}
+			relayFallback.RecordDirectFailure(peer1)
+			readdDone <- ep
+		}()
+
+		select {
+		case got := <-readdDone:
+			close(releaseLockedCh)
+			t.Fatalf("concurrent EnsurePeerForVerifiedTable completed (%s) while OnEvictedLocked held WGBridge.mu", got)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Release OnEvictedLocked; PruneIdle finishes closing the old socket and
+		// signals OnEvicted, while the concurrent re-add installs a fresh socket
+		// and promotes peer1 back to PathBlindRelay without being clobbered.
+		close(releaseLockedCh)
+
+		if evicted := <-pruneDone; evicted != 1 {
+			t.Fatalf("PruneIdle() = %d, want 1", evicted)
+		}
+		select {
+		case <-reapplyCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnEvicted reapply signal")
+		}
+		newEP := <-readdDone
+		if newEP == "" || newEP == oldEP {
+			t.Fatalf("concurrent re-added endpoint = %q (old=%q), want distinct fresh endpoint", newEP, oldEP)
+		}
+		if gotEP, ok := bridge.PeerEndpoint(peer1); !ok || gotEP != newEP {
+			t.Fatalf("PeerEndpoint(peer1) = (%q, %v), want (%q, true)", gotEP, ok, newEP)
+		}
+		if got := relayFallback.PathFor(peer1); got != traversal.PathBlindRelay {
+			t.Fatalf("PathFor(peer1) after concurrent re-add + OnEvicted = %s, want blind_relay (must not be clobbered)", got)
+		}
+	})
+
+	t.Run("concurrent_eviction_and_readd_stress", func(t *testing.T) {
+		t.Parallel()
+
+		wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("wgLocal.Close() error: %v", closeErr)
+			}
+		})
+
+		var (
+			clockMu sync.Mutex
+			now     = time.Unix(1_700_000_000, 0)
+		)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		relayFallback, err := traversal.NewRelayFallback(traversal.RelayConfig{
+			RelayAddr:           "127.0.0.1:41641",
+			SelfWGPub:           testWGKey(235),
+			DirectFailThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewRelayFallback() error: %v", err)
+		}
+
+		reapplyCh := make(chan struct{}, 1)
+		bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+			WGLocalAddr:  wgLocal.LocalAddr().String(),
+			SendViaRelay: func([32]byte, []byte) error { return nil },
+			MaxPeers:     4,
+			IdleTTL:      time.Minute,
+			Now:          nowFn,
+			OnEvictedLocked: func(peers [][32]byte) {
+				for _, pub := range peers {
+					relayFallback.RemovePeer(pub)
+				}
+			},
+			OnEvicted: func(_ [][32]byte) {
+				select {
+				case reapplyCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := bridge.Close(); closeErr != nil {
+				t.Errorf("bridge.Close() error: %v", closeErr)
+			}
+		})
+
+		peers := [][32]byte{testWGKey(236), testWGKey(237), testWGKey(238), testWGKey(239)}
+		for round := range 25 {
+			for _, p := range peers {
+				relayFallback.RecordDirectFailure(p)
+				_, _ = bridge.EnsurePeer(p)
+			}
+			advance(2 * time.Minute)
+
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				bridge.PruneIdle()
+			}()
+			go func() {
+				defer wg.Done()
+				<-startCh
+				p := peers[round%len(peers)]
+				_ = bridge.DeliverFromRelay(p, []byte("concurrent-relay-pkt"))
+			}()
+			go func() {
+				defer wg.Done()
+				<-startCh
+				p := peers[(round+1)%len(peers)]
+				_, _ = bridge.EnsurePeerForVerifiedTable(p)
+			}()
+			close(startCh)
+			wg.Wait()
+		}
+
+		// Final idle prune with no concurrent re-adds must cleanly evict every
+		// peer from both WGBridge and RelayFallback.
+		advance(2 * time.Minute)
+		bridge.PruneIdle()
+		if got := bridge.ActiveBridges(); got != 0 {
+			t.Fatalf("ActiveBridges() after final PruneIdle = %d, want 0", got)
+		}
+		for _, p := range peers {
+			if got := relayFallback.PathFor(p); got != traversal.PathDirect {
+				t.Errorf("PathFor(%x) after final PruneIdle = %s, want direct", p[:4], got)
+			}
+		}
+	})
+
+	t.Run("ensure_peer_if_races_cleanly_against_prune_idle_and_touch_peer", func(t *testing.T) {
+		t.Parallel()
+
+		wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("wgLocal.Close() error: %v", closeErr)
+			}
+		})
+
+		var (
+			clockMu sync.Mutex
+			now     = time.Unix(1_700_000_000, 0)
+		)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		relayFallback, err := traversal.NewRelayFallback(traversal.RelayConfig{
+			RelayAddr:           "127.0.0.1:41641",
+			SelfWGPub:           testWGKey(240),
+			DirectFailThreshold: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewRelayFallback() error: %v", err)
+		}
+
+		inLockedCh := make(chan struct{}, 1)
+		releaseLockedCh := make(chan struct{})
+		blockOnEvict := true
+		var blockMu sync.Mutex
+
+		bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+			WGLocalAddr:  wgLocal.LocalAddr().String(),
+			SendViaRelay: func([32]byte, []byte) error { return nil },
+			MaxPeers:     4,
+			IdleTTL:      5 * time.Minute,
+			Now:          nowFn,
+			OnEvictedLocked: func(peers [][32]byte) {
+				for _, pub := range peers {
+					relayFallback.RemovePeer(pub)
+				}
+				blockMu.Lock()
+				shouldBlock := blockOnEvict
+				blockMu.Unlock()
+				if shouldBlock {
+					select {
+					case inLockedCh <- struct{}{}:
+					default:
+					}
+					<-releaseLockedCh
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := bridge.Close(); closeErr != nil {
+				t.Errorf("bridge.Close() error: %v", closeErr)
+			}
+		})
+
+		peer1 := testWGKey(241)
+		peer2 := testWGKey(242)
+
+		// 1. EnsurePeerForVerifiedTableIf rejects zero key and returns (_, false, nil)
+		// when shouldEnsure returns false without allocating a socket.
+		if _, _, err := bridge.EnsurePeerForVerifiedTableIf([32]byte{}, func() bool { return true }); !errors.Is(err, relay.ErrZeroPublicKey) {
+			t.Fatalf("EnsurePeerForVerifiedTableIf(zero) error = %v, want %v", err, relay.ErrZeroPublicKey)
+		}
+		ep, ok, err := bridge.EnsurePeerForVerifiedTableIf(peer1, func() bool {
+			return relayFallback.PathFor(peer1) == traversal.PathBlindRelay
+		})
+		if err != nil || ok || ep != "" {
+			t.Fatalf("EnsurePeerForVerifiedTableIf(direct peer) = (%q, %v, %v), want (\"\", false, nil)", ep, ok, err)
+		}
+		if got := bridge.ActiveBridges(); got != 0 {
+			t.Fatalf("ActiveBridges() = %d, want 0", got)
+		}
+
+		// 2. Deterministic race: peer1 is in PathBlindRelay and goes idle.
+		// PruneIdle evicts peer1 and runs OnEvictedLocked -> relayFallback.RemovePeer(peer1).
+		// Concurrent EnsurePeerForVerifiedTableIf must block on WGBridge.mu until
+		// OnEvictedLocked finishes, then evaluate PathFor(peer1) == PathDirect and
+		// allocate ZERO sockets (eliminating the EndpointOverride TOCTOU race).
+		relayFallback.RecordDirectFailure(peer1)
+		ep, ok, err = bridge.EnsurePeerForVerifiedTableIf(peer1, func() bool {
+			return relayFallback.PathFor(peer1) == traversal.PathBlindRelay
+		})
+		if err != nil || !ok || ep == "" {
+			t.Fatalf("EnsurePeerForVerifiedTableIf(relayed peer1) = (%q, %v, %v), want (non-empty, true, nil)", ep, ok, err)
+		}
+
+		// TouchPeer refreshes an existing peer's activity (keeping peer2 alive across IdleTTL),
+		// while TouchPeer on an unknown peer allocates nothing.
+		bridge.TouchPeer(peer2)
+		if _, exists := bridge.PeerEndpoint(peer2); exists {
+			t.Fatal("TouchPeer(unknown peer2) allocated a bridge socket")
+		}
+		relayFallback.RecordDirectFailure(peer2)
+		if _, ok, err := bridge.EnsurePeerForVerifiedTableIf(peer2, func() bool {
+			return relayFallback.PathFor(peer2) == traversal.PathBlindRelay
+		}); err != nil || !ok {
+			t.Fatalf("EnsurePeerForVerifiedTableIf(peer2) = (%v, %v), want (true, nil)", ok, err)
+		}
+		advance(3 * time.Minute)
+		bridge.TouchPeer(peer2)
+		advance(3 * time.Minute) // peer1 idle 6m (>5m), peer2 idle 3m (<5m)
+
+		pruneDone := make(chan int, 1)
+		go func() {
+			pruneDone <- bridge.PruneIdle()
+		}()
+
+		select {
+		case <-inLockedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnEvictedLocked")
+		}
+
+		type ensureRes struct {
+			ep  string
+			ok  bool
+			err error
+		}
+		overrideDone := make(chan ensureRes, 1)
+		go func() {
+			gotEP, gotOK, gotErr := bridge.EnsurePeerForVerifiedTableIf(peer1, func() bool {
+				return relayFallback.PathFor(peer1) == traversal.PathBlindRelay
+			})
+			overrideDone <- ensureRes{ep: gotEP, ok: gotOK, err: gotErr}
+		}()
+
+		select {
+		case res := <-overrideDone:
+			close(releaseLockedCh)
+			t.Fatalf("EnsurePeerForVerifiedTableIf completed early (%+v) while OnEvictedLocked held WGBridge.mu", res)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(releaseLockedCh)
+		if evicted := <-pruneDone; evicted != 1 {
+			t.Fatalf("PruneIdle() = %d, want 1 (peer1 evicted, touched peer2 kept)", evicted)
+		}
+		res := <-overrideDone
+		if res.err != nil || res.ok || res.ep != "" {
+			t.Fatalf("EnsurePeerForVerifiedTableIf(after eviction) = %+v, want {ep:\"\", ok:false, err:nil}", res)
+		}
+		if _, exists := bridge.PeerEndpoint(peer1); exists {
+			t.Fatal("evicted peer1 leaked a bridge socket via EndpointOverride TOCTOU")
+		}
+		if _, exists := bridge.PeerEndpoint(peer2); !exists {
+			t.Fatal("touched peer2 was unexpectedly evicted")
+		}
+
+		// 3. Concurrent stress race between PruneIdle and EnsurePeerForVerifiedTableIf:
+		// whenever a round finishes with PathFor(p) == PathDirect, WGBridge MUST NOT
+		// retain an orphaned socket for p.
+		blockMu.Lock()
+		blockOnEvict = false
+		blockMu.Unlock()
+
+		stressPeers := [][32]byte{testWGKey(243), testWGKey(244), testWGKey(245)}
+		for round := range 30 {
+			for _, p := range stressPeers {
+				relayFallback.RecordDirectFailure(p)
+				_, _, _ = bridge.EnsurePeerForVerifiedTableIf(p, func() bool {
+					return relayFallback.PathFor(p) == traversal.PathBlindRelay
+				})
+			}
+			advance(6 * time.Minute)
+
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				bridge.PruneIdle()
+			}()
+			go func() {
+				defer wg.Done()
+				<-startCh
+				p := stressPeers[round%len(stressPeers)]
+				_, _, _ = bridge.EnsurePeerForVerifiedTableIf(p, func() bool {
+					return relayFallback.PathFor(p) == traversal.PathBlindRelay
+				})
+			}()
+			close(startCh)
+			wg.Wait()
+
+			for _, p := range stressPeers {
+				_, hasEP := bridge.PeerEndpoint(p)
+				isRelayed := relayFallback.PathFor(p) == traversal.PathBlindRelay
+				if hasEP && !isRelayed {
+					t.Fatalf("round %d: orphaned bridge socket for direct peer %x", round, p[:4])
+				}
+			}
+		}
+	})
 }

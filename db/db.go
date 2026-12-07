@@ -30,6 +30,7 @@ import (
 	"log"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -139,11 +140,42 @@ func checkIntegrity(sqlDB *sql.DB) error {
 	return nil
 }
 
+func ensureDBFilePermissions(dbfile string) error {
+	if dbfile == "" || dbfile == ":memory:" || strings.HasPrefix(dbfile, "file:") {
+		return nil
+	}
+	dir := filepath.Dir(dbfile)
+	if dir != "" && dir != "." {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+				return fmt.Errorf("create database directory %q: %w", dir, mkErr)
+			}
+			if chErr := os.Chmod(dir, 0o700); chErr != nil {
+				return fmt.Errorf("chmod database directory %q: %w", dir, chErr)
+			}
+		}
+	}
+	f, err := os.OpenFile(dbfile, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("open database file %q: %w", dbfile, err)
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		return fmt.Errorf("close database file %q: %w", dbfile, closeErr)
+	}
+	if err := os.Chmod(dbfile, 0o600); err != nil {
+		return fmt.Errorf("chmod database file %q: %w", dbfile, err)
+	}
+	return nil
+}
+
 // New opens the SQLite database at dbfile, configures crash-safe pragmas,
 // verifies database integrity, applies any pending migrations in order, and
 // returns the ready Database handle.
 func New(dbfile string) (*Database, error) {
 	log.Print("Opening sqlite db ", dbfile)
+	if err := ensureDBFilePermissions(dbfile); err != nil {
+		return nil, err
+	}
 	sqlDB, err := sql.Open("sqlite", dbfile)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", dbfile, err)

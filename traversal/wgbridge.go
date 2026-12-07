@@ -25,6 +25,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"retrocomp.network/relay"
 )
@@ -33,8 +34,13 @@ const (
 	maxWGBridgeDatagramSize = 65535
 
 	// DefaultWGBridgeMaxPeers caps the number of concurrent per-peer loopback
-	// sockets managed by a WGBridge when WGBridgeConfig.MaxPeers is unset.
-	DefaultWGBridgeMaxPeers = 1024
+	// sockets managed by a WGBridge when WGBridgeConfig.MaxPeers is unset,
+	// staying safely below the default Linux RLIMIT_NOFILE (1024).
+	DefaultWGBridgeMaxPeers = 256
+
+	// DefaultWGBridgeIdleTTL is the default inactivity duration after which an
+	// idle per-peer loopback bridge socket is eligible for eviction.
+	DefaultWGBridgeIdleTTL = 10 * time.Minute
 )
 
 // Sentinel errors returned by WGBridge authorization and capacity checks.
@@ -49,6 +55,17 @@ type WGBridgeConfig struct {
 	SendViaRelay  func(peerWGPub [32]byte, payload []byte) error
 	AuthorizePeer func(peerWGPub [32]byte) bool
 	MaxPeers      int
+	IdleTTL       time.Duration
+	Now           func() time.Time
+	// OnEvictedLocked, if non-nil, is invoked while holding WGBridge's
+	// internal mutex immediately after removing evicted idle peers from the
+	// bridge map so callers can atomically reset leaf per-peer state without
+	// TOCTOU races against concurrent peer re-addition. Callbacks must not
+	// re-enter WGBridge or acquire locks that call back into WGBridge.
+	OnEvictedLocked func(peers [][32]byte)
+	// OnEvicted, if non-nil, is invoked after releasing WGBridge's internal
+	// mutex and closing evicted sockets.
+	OnEvicted func(peers [][32]byte)
 }
 
 type peerBridge struct {
@@ -56,6 +73,7 @@ type peerBridge struct {
 	conn          *net.UDPConn
 	localEndpoint string
 	lastWGAddr    atomic.Pointer[net.UDPAddr]
+	lastActivity  atomic.Int64
 	closed        atomic.Bool
 	done          chan struct{}
 }
@@ -67,10 +85,14 @@ type peerBridge struct {
 // All exported methods are safe for concurrent use; callers must call Close
 // when finished.
 type WGBridge struct {
-	wgLocalAddr   *net.UDPAddr
-	sendViaRelay  func(peerWGPub [32]byte, payload []byte) error
-	authorizePeer func(peerWGPub [32]byte) bool
-	maxPeers      int
+	wgLocalAddr     *net.UDPAddr
+	sendViaRelay    func(peerWGPub [32]byte, payload []byte) error
+	authorizePeer   func(peerWGPub [32]byte) bool
+	onEvictedLocked func(peers [][32]byte)
+	onEvicted       func(peers [][32]byte)
+	maxPeers        int
+	idleTTL         time.Duration
+	now             func() time.Time
 
 	mu     sync.RWMutex
 	closed bool
@@ -112,19 +134,56 @@ func NewWGBridgeWithConfig(cfg WGBridgeConfig) (*WGBridge, error) {
 	if cfg.MaxPeers < 0 {
 		return nil, fmt.Errorf("traversal: max peers must be non-negative, got %d", cfg.MaxPeers)
 	}
+	if cfg.IdleTTL < 0 {
+		return nil, fmt.Errorf("traversal: idle TTL must be non-negative, got %v", cfg.IdleTTL)
+	}
 
 	maxPeers := cfg.MaxPeers
 	if maxPeers == 0 {
 		maxPeers = DefaultWGBridgeMaxPeers
 	}
+	idleTTL := cfg.IdleTTL
+	if idleTTL == 0 {
+		idleTTL = DefaultWGBridgeIdleTTL
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 
 	return &WGBridge{
-		wgLocalAddr:   resolved,
-		sendViaRelay:  cfg.SendViaRelay,
-		authorizePeer: cfg.AuthorizePeer,
-		maxPeers:      maxPeers,
-		peers:         make(map[[32]byte]*peerBridge),
+		wgLocalAddr:     resolved,
+		sendViaRelay:    cfg.SendViaRelay,
+		authorizePeer:   cfg.AuthorizePeer,
+		onEvictedLocked: cfg.OnEvictedLocked,
+		onEvicted:       cfg.OnEvicted,
+		maxPeers:        maxPeers,
+		idleTTL:         idleTTL,
+		now:             nowFn,
+		peers:           make(map[[32]byte]*peerBridge),
 	}, nil
+}
+
+func closePeerBridges(removed []*peerBridge) {
+	for _, pb := range removed {
+		// Unblocks readLoop; net.ErrClosed on concurrent teardown is benign.
+		_ = pb.conn.Close()
+		<-pb.done
+	}
+}
+
+func (b *WGBridge) finishEvicted(evicted []*peerBridge) {
+	if len(evicted) == 0 {
+		return
+	}
+	closePeerBridges(evicted)
+	if b.onEvicted != nil {
+		peers := make([][32]byte, len(evicted))
+		for i, pb := range evicted {
+			peers[i] = pb.peerWGPub
+		}
+		b.onEvicted(peers)
+	}
 }
 
 // EnsurePeer binds (or reuses) a dedicated 127.0.0.1:<ephemeral> UDP loopback
@@ -137,13 +196,17 @@ func (b *WGBridge) EnsurePeer(peerWGPub [32]byte) (string, error) {
 	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	pb, err := b.ensurePeerLocked(peerWGPub, true)
+	pb, evicted, err := b.ensurePeerLocked(peerWGPub, true)
+	var ep string
+	if err == nil {
+		ep = pb.localEndpoint
+	}
+	b.mu.Unlock()
+	b.finishEvicted(evicted)
 	if err != nil {
 		return "", err
 	}
-	return pb.localEndpoint, nil
+	return ep, nil
 }
 
 // EnsurePeerForVerifiedTable binds (or reuses) a dedicated 127.0.0.1:<ephemeral>
@@ -152,32 +215,96 @@ func (b *WGBridge) EnsurePeer(peerWGPub [32]byte) (string, error) {
 // reconciliation before the new peer set is atomically committed; callers must
 // invoke PruneUnauthorized if applying the verified table subsequently fails.
 func (b *WGBridge) EnsurePeerForVerifiedTable(peerWGPub [32]byte) (string, error) {
+	ep, _, err := b.EnsurePeerForVerifiedTableIf(peerWGPub, nil)
+	return ep, err
+}
+
+// EnsurePeerForVerifiedTableIf acquires WGBridge's internal mutex, evaluates
+// shouldEnsure (when non-nil) while holding the lock, and binds or reuses a
+// dedicated 127.0.0.1:<ephemeral> UDP loopback socket for peerWGPub only if
+// shouldEnsure returns true. This makes leaf-state checks (such as
+// RelayFallback.PathFor) mutually exclusive with OnEvictedLocked so idle
+// eviction cannot race between the path check and socket allocation. Callbacks
+// must not re-enter WGBridge or acquire locks that call back into WGBridge.
+func (b *WGBridge) EnsurePeerForVerifiedTableIf(
+	peerWGPub [32]byte,
+	shouldEnsure func() bool,
+) (string, bool, error) {
 	if peerWGPub == ([32]byte{}) {
-		return "", relay.ErrZeroPublicKey
+		return "", false, relay.ErrZeroPublicKey
 	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	pb, err := b.ensurePeerLocked(peerWGPub, false)
-	if err != nil {
-		return "", err
+	if shouldEnsure != nil && !shouldEnsure() {
+		b.mu.Unlock()
+		return "", false, nil
 	}
-	return pb.localEndpoint, nil
+	pb, evicted, err := b.ensurePeerLocked(peerWGPub, false)
+	var ep string
+	if err == nil {
+		ep = pb.localEndpoint
+	}
+	b.mu.Unlock()
+	b.finishEvicted(evicted)
+	if err != nil {
+		return "", false, err
+	}
+	return ep, true, nil
 }
 
-func (b *WGBridge) ensurePeerLocked(peerWGPub [32]byte, checkAuth bool) (*peerBridge, error) {
+// TouchPeer refreshes the last-activity timestamp for peerWGPub if a bridge
+// socket is currently active for that peer. Calling TouchPeer for an unknown
+// peer or a closed bridge is a no-op.
+func (b *WGBridge) TouchPeer(peerWGPub [32]byte) {
+	b.mu.RLock()
+	if !b.closed {
+		if pb, ok := b.peers[peerWGPub]; ok {
+			pb.lastActivity.Store(b.now().UnixNano())
+		}
+	}
+	b.mu.RUnlock()
+}
+
+func (b *WGBridge) collectIdleLocked(now time.Time) []*peerBridge {
+	if b.idleTTL <= 0 || len(b.peers) == 0 {
+		return nil
+	}
+	cutoff := now.Add(-b.idleTTL).UnixNano()
+	var evicted []*peerBridge
+	var evictedPeers [][32]byte
+	for k, pb := range b.peers {
+		if pb.lastActivity.Load() <= cutoff {
+			delete(b.peers, k)
+			pb.closed.Store(true)
+			evicted = append(evicted, pb)
+			if b.onEvictedLocked != nil {
+				evictedPeers = append(evictedPeers, k)
+			}
+		}
+	}
+	if len(evictedPeers) > 0 && b.onEvictedLocked != nil {
+		b.onEvictedLocked(evictedPeers)
+	}
+	return evicted
+}
+
+func (b *WGBridge) ensurePeerLocked(peerWGPub [32]byte, checkAuth bool) (*peerBridge, []*peerBridge, error) {
 	if checkAuth && b.authorizePeer != nil && !b.authorizePeer(peerWGPub) {
-		return nil, ErrUnauthorizedPeer
+		return nil, nil, ErrUnauthorizedPeer
 	}
 	if b.closed {
-		return nil, net.ErrClosed
+		return nil, nil, net.ErrClosed
 	}
+	now := b.now()
 	if existing, ok := b.peers[peerWGPub]; ok {
-		return existing, nil
+		return existing, nil, nil
 	}
+	var evicted []*peerBridge
 	if b.maxPeers > 0 && len(b.peers) >= b.maxPeers {
-		return nil, fmt.Errorf("%w (%d)", ErrWGBridgePeerLimit, b.maxPeers)
+		evicted = b.collectIdleLocked(now)
+		if len(b.peers) >= b.maxPeers {
+			return nil, evicted, fmt.Errorf("%w (%d)", ErrWGBridgePeerLimit, b.maxPeers)
+		}
 	}
 
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{
@@ -185,7 +312,7 @@ func (b *WGBridge) ensurePeerLocked(peerWGPub [32]byte, checkAuth bool) (*peerBr
 		Port: 0,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("traversal: bind loopback WGBridge socket: %w", err)
+		return nil, evicted, fmt.Errorf("traversal: bind loopback WGBridge socket: %w", err)
 	}
 
 	pb := &peerBridge{
@@ -194,10 +321,11 @@ func (b *WGBridge) ensurePeerLocked(peerWGPub [32]byte, checkAuth bool) (*peerBr
 		localEndpoint: conn.LocalAddr().String(),
 		done:          make(chan struct{}),
 	}
+	pb.lastActivity.Store(now.UnixNano())
 	b.peers[peerWGPub] = pb
 	b.wg.Add(1)
 	go b.readLoop(pb)
-	return pb, nil
+	return pb, evicted, nil
 }
 
 func (b *WGBridge) readLoop(pb *peerBridge) {
@@ -216,18 +344,23 @@ func (b *WGBridge) readLoop(pb *peerBridge) {
 		if n == 0 {
 			continue
 		}
+		// Reject packets not originating from the configured local WireGuard
+		// socket so unprivileged local processes cannot hijack lastWGAddr or
+		// inject forged datagrams into the relay.
+		if srcAddr == nil || !srcAddr.IP.Equal(b.wgLocalAddr.IP) || srcAddr.Port != b.wgLocalAddr.Port {
+			continue
+		}
 		if b.authorizePeer != nil && !b.authorizePeer(pb.peerWGPub) {
 			continue
 		}
 
-		if srcAddr != nil {
-			addrCopy := &net.UDPAddr{
-				IP:   append(net.IP(nil), srcAddr.IP...),
-				Port: srcAddr.Port,
-				Zone: srcAddr.Zone,
-			}
-			pb.lastWGAddr.Store(addrCopy)
+		pb.lastActivity.Store(b.now().UnixNano())
+		addrCopy := &net.UDPAddr{
+			IP:   append(net.IP(nil), srcAddr.IP...),
+			Port: srcAddr.Port,
+			Zone: srcAddr.Zone,
 		}
+		pb.lastWGAddr.Store(addrCopy)
 
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
@@ -251,9 +384,10 @@ func (b *WGBridge) DeliverFromRelay(senderWGPub [32]byte, payload []byte) error 
 	}
 
 	b.mu.Lock()
-	pb, err := b.ensurePeerLocked(senderWGPub, true)
+	pb, evicted, err := b.ensurePeerLocked(senderWGPub, true)
 	if err != nil {
 		b.mu.Unlock()
+		b.finishEvicted(evicted)
 		return err
 	}
 
@@ -263,6 +397,7 @@ func (b *WGBridge) DeliverFromRelay(senderWGPub [32]byte, payload []byte) error 
 	}
 	_, writeErr := pb.conn.WriteToUDP(payload, dst)
 	b.mu.Unlock()
+	b.finishEvicted(evicted)
 	if writeErr != nil {
 		return fmt.Errorf("traversal: deliver relayed datagram to local WireGuard %s: %w", dst, writeErr)
 	}
@@ -315,6 +450,22 @@ func (b *WGBridge) PruneUnauthorized() int {
 		_ = pb.conn.Close()
 		<-pb.done
 	}
+	return len(removed)
+}
+
+// PruneIdle tears down loopback sockets and forwarding goroutines for every
+// peer that has been inactive for at least IdleTTL and returns the number of
+// evicted peers.
+func (b *WGBridge) PruneIdle() int {
+	b.mu.Lock()
+	if b.closed || len(b.peers) == 0 {
+		b.mu.Unlock()
+		return 0
+	}
+	removed := b.collectIdleLocked(b.now())
+	b.mu.Unlock()
+
+	b.finishEvicted(removed)
 	return len(removed)
 }
 

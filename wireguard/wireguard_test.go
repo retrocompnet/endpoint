@@ -59,6 +59,7 @@ func testPubKey(seed byte) [32]byte {
 	for i := range k {
 		k[i] = seed + byte(i*7+1)
 	}
+	k[31] &= 0x7f
 	return k
 }
 
@@ -261,8 +262,14 @@ func TestReconcile_GenerativeInvariants(t *testing.T) {
 		for i := range numPeers {
 			nodeID := uint64(1 + i*3 + rng.IntN(3))
 			var pk [32]byte
-			for j := range pk {
-				pk[j] = byte(rng.Uint32())
+			for {
+				for j := range pk {
+					pk[j] = byte(rng.Uint32())
+				}
+				pk[31] &= 0x7f
+				if keytable.ValidateWGPublicKey(pk[:]) == nil {
+					break
+				}
 			}
 			if i == selfIdx {
 				selfKey = pk

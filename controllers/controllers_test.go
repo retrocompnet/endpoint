@@ -25,6 +25,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -434,6 +435,7 @@ func TestApiHandler_Settings(t *testing.T) {
 
 	// Valid POST updates allowlisted settings in SQLite.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(`{"mgmt_ip":"10.253.0.15","lan_mode":"nat","dns_zone":"lab.rcn."}`))
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -464,6 +466,7 @@ func TestApiHandler_Settings(t *testing.T) {
 	for _, tc := range badPayloads {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			if rec.Code != http.StatusBadRequest {
@@ -504,6 +507,7 @@ func TestApiHandler_NAT(t *testing.T) {
 	// Valid POST applies to NATBackend, persists sorted JSON, and returns sorted entries.
 	payload := `[{"overlay_client_ip":"10.128.0.20","local_lan_ip":"192.168.1.20"},{"overlay_client_ip":"10.128.0.2","local_lan_ip":"192.168.1.10"}]`
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/nat", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -539,6 +543,7 @@ func TestApiHandler_NAT(t *testing.T) {
 	for _, tc := range badPayloads {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/nat", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			if rec.Code != http.StatusBadRequest {
@@ -552,6 +557,7 @@ func TestApiHandler_NAT(t *testing.T) {
 
 	// Clearing with [] purges NATBackend and persists [].
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/nat", strings.NewReader(`[]`))
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -693,6 +699,7 @@ func TestApiHandler_DNS(t *testing.T) {
 	for _, tt := range badPayloads {
 		t.Run("reject_"+tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != http.StatusBadRequest {
@@ -704,6 +711,7 @@ func TestApiHandler_DNS(t *testing.T) {
 	// 3. POST valid records updates SQLite and live ZoneStore atomically.
 	payload := `[{"host":"crystaldragon","address":"10.128.0.2"},{"host":"apple-2","address":"10.128.0.10"}]`
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -732,6 +740,7 @@ func TestApiHandler_DNS(t *testing.T) {
 
 	// 4. Replacing with empty array clears both SQLite and live ZoneStore.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(`[]`))
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -770,6 +779,7 @@ func (s stubIPAllocationClient) GetAll(_ context.Context, _ *rcnpb.Nothing, _ ..
 func postFormRequest(router *mux.Router, path string, values url.Values) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(values.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("HX-Request", "true")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
@@ -1381,6 +1391,7 @@ func TestSettingsChangedHooks(t *testing.T) {
 
 	// Invalid API POST must NOT invoke hook.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(`{"mgmt_ip":"192.168.1.1"}`))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	apiHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || apiCalls != 0 {
@@ -1389,6 +1400,7 @@ func TestSettingsChangedHooks(t *testing.T) {
 
 	// Valid API POST invokes hook with persisted settings.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(`{"mgmt_ip":"10.253.0.12","lan_mode":"nat","dns_zone":"alice.user.i.retrocomp.network."}`))
+	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	apiHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -1449,5 +1461,130 @@ func TestLoadNATMappingsAndDNSRecords_ClosedDBReturnsError(t *testing.T) {
 	}
 	if records, err := LoadDNSRecords(database); err == nil || records != nil {
 		t.Fatalf("LoadDNSRecords(closed DB) = (%+v, %v), want (nil, non-nil error)", records, err)
+	}
+}
+
+func TestApiHandler_ContentTypeAndResourceCaps(t *testing.T) {
+	t.Parallel()
+
+	database := openControllerTestDB(t)
+	natBackend := nat.NewMemoryBackend()
+	apiHandler := NewApiHandler(database, nil)
+	apiHandler.SetNATBackend(natBackend)
+
+	// Reject non-JSON Content-Type with 415 Unsupported Media Type.
+	for _, tc := range []struct {
+		path string
+		ct   string
+		body string
+	}{
+		{path: "/api/v1/settings", ct: "text/plain", body: `{"lan_mode":"nat"}`},
+		{path: "/api/v1/nat", ct: "application/x-www-form-urlencoded", body: `[]`},
+		{path: "/api/v1/dns", ct: "", body: `[]`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		if tc.ct != "" {
+			req.Header.Set("Content-Type", tc.ct)
+		}
+		rec := httptest.NewRecorder()
+		apiHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Errorf("POST %s (Content-Type=%q) status = %d, want %d", tc.path, tc.ct, rec.Code, http.StatusUnsupportedMediaType)
+		}
+	}
+
+	// Enforce MaxNATMappings across /api/v1/nat and /ui/nat/add.
+	tooManyNAT := make([]NATMappingJSON, MaxNATMappings+1)
+	for i := range tooManyNAT {
+		tooManyNAT[i] = NATMappingJSON{
+			OverlayClientIP: fmt.Sprintf("10.128.%d.%d", (i+1)/250, ((i+1)%250)+1),
+			LocalLANIP:      fmt.Sprintf("192.168.%d.%d", (i+1)/250, ((i+1)%250)+1),
+		}
+	}
+	rawTooManyNAT, err := json.Marshal(tooManyNAT)
+	if err != nil {
+		t.Fatalf("marshal tooManyNAT: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/nat", strings.NewReader(string(rawTooManyNAT)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	apiHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/nat (%d entries) status = %d, want 400", len(tooManyNAT), rec.Code)
+	}
+
+	// Populate exactly MaxNATMappings, then verify /ui/nat/add rejects the next one.
+	maxNATRaw, err := json.Marshal(tooManyNAT[:MaxNATMappings])
+	if err != nil {
+		t.Fatalf("marshal maxNAT: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/nat", strings.NewReader(string(maxNATRaw)))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	apiHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/nat (%d entries) status = %d, want 200; body=%q", MaxNATMappings, rec.Code, rec.Body.String())
+	}
+
+	dh := NewDashboardHandler(database, os.DirFS(".."))
+	dh.SetNATBackend(natBackend)
+	uiRouter := mux.NewRouter()
+	dh.RegisterPages(uiRouter)
+
+	rec = postFormRequest(uiRouter, "/ui/nat/add", url.Values{
+		"overlay_client_ip": {"10.128.99.99"},
+		"local_lan_ip":      {"192.168.99.99"},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-danger") {
+		t.Errorf("POST /ui/nat/add over MaxNATMappings = (%d, %q), want alert-danger", rec.Code, rec.Body.String())
+	}
+
+	// Enforce MaxDNSRecords across /api/v1/dns and /ui/dns/add.
+	tooManyDNS := make([]DNSRecord, MaxDNSRecords+1)
+	for i := range tooManyDNS {
+		tooManyDNS[i] = DNSRecord{
+			Host:    fmt.Sprintf("host-%d", i),
+			Address: fmt.Sprintf("10.128.%d.%d", (i+1)/250, ((i+1)%250)+1),
+		}
+	}
+	rawTooManyDNS, err := json.Marshal(tooManyDNS)
+	if err != nil {
+		t.Fatalf("marshal tooManyDNS: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(string(rawTooManyDNS)))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	apiHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/dns (%d entries) status = %d, want 400", len(tooManyDNS), rec.Code)
+	}
+
+	maxDNSRaw, err := json.Marshal(tooManyDNS[:MaxDNSRecords])
+	if err != nil {
+		t.Fatalf("marshal maxDNS: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/dns", strings.NewReader(string(maxDNSRaw)))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	apiHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/dns (%d entries) status = %d, want 200; body=%q", MaxDNSRecords, rec.Code, rec.Body.String())
+	}
+
+	rec = postFormRequest(uiRouter, "/ui/dns/add", url.Values{
+		"host":    {"overflow-host"},
+		"address": {"10.128.99.99"},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alert-danger") {
+		t.Errorf("POST /ui/dns/add over MaxDNSRecords = (%d, %q), want alert-danger", rec.Code, rec.Body.String())
+	}
+
+	// Missing HX-Request and Sec-Fetch-Site on /ui/nat/add returns 403.
+	noHXReq := httptest.NewRequest(http.MethodPost, "/ui/nat/add", strings.NewReader("overlay_client_ip=10.128.0.1&local_lan_ip=192.168.1.1"))
+	noHXReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	noHXRec := httptest.NewRecorder()
+	uiRouter.ServeHTTP(noHXRec, noHXReq)
+	if noHXRec.Code != http.StatusForbidden {
+		t.Errorf("POST /ui/nat/add without HX-Request status = %d, want 403", noHXRec.Code)
 	}
 }

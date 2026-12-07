@@ -358,12 +358,15 @@ func ParseActiveSlotFromCmdline(cmdline string) (Slot, string, error) {
 	if rootDev == "" {
 		return 0, "", fmt.Errorf("%w: kernel cmdline missing root= parameter", ErrInvalidSlot)
 	}
+	if !strings.HasPrefix(rootDev, "/dev/") || strings.Contains(rootDev, "..") {
+		return 0, "", fmt.Errorf("%w: root device %q must begin with /dev/", ErrInvalidSlot, rootDev)
+	}
 
 	splitIdx := len(rootDev)
 	for splitIdx > 0 && rootDev[splitIdx-1] >= '0' && rootDev[splitIdx-1] <= '9' {
 		splitIdx--
 	}
-	if splitIdx == 0 || splitIdx == len(rootDev) {
+	if splitIdx <= len("/dev/") || splitIdx == len(rootDev) {
 		return 0, "", fmt.Errorf("%w: root device %q has no partition index", ErrInvalidSlot, rootDev)
 	}
 

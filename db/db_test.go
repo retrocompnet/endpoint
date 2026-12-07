@@ -413,3 +413,53 @@ func TestDatabaseInterruptedJournalRecovery(t *testing.T) {
 		t.Errorf("expected hot rollback journal %q to be deleted after recovery, stat err = %v", crashJournalPath, statErr)
 	}
 }
+
+func TestDatabaseFilePermissions(t *testing.T) {
+	t.Parallel()
+
+	parentDir := filepath.Join(t.TempDir(), "nested-data")
+	dbPath := filepath.Join(parentDir, "endpoint.db")
+
+	d, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("New(%q) unexpected error: %v", dbPath, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close() unexpected error: %v", err)
+	}
+
+	dirInfo, err := os.Stat(parentDir)
+	if err != nil {
+		t.Fatalf("Stat(%q) error: %v", parentDir, err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o700 {
+		t.Errorf("created parent dir mode = %04o, want 0700", got)
+	}
+
+	fileInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("Stat(%q) error: %v", dbPath, err)
+	}
+	if got := fileInfo.Mode().Perm(); got != 0o600 {
+		t.Errorf("endpoint.db mode = %04o, want 0600", got)
+	}
+
+	// Loosening permissions on an existing DB file must be tightened back to 0600 on New().
+	if err := os.Chmod(dbPath, 0o644); err != nil {
+		t.Fatalf("Chmod(%q, 0644) error: %v", dbPath, err)
+	}
+	reopened, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("New(%q) reopen error: %v", dbPath, err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("reopened.Close() error: %v", err)
+	}
+	fileInfo, err = os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("Stat(%q) after reopen error: %v", dbPath, err)
+	}
+	if got := fileInfo.Mode().Perm(); got != 0o600 {
+		t.Errorf("endpoint.db mode after reopen = %04o, want 0600", got)
+	}
+}

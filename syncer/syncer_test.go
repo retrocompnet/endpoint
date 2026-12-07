@@ -2927,12 +2927,19 @@ type failApplyBackend struct {
 	*wireguard.MemoryBackend
 	mu       sync.Mutex
 	applyErr error
+	purgeErr error
 	onApply  func([]wireguard.PeerConfig)
 }
 
 func (b *failApplyBackend) setApplyErr(err error) {
 	b.mu.Lock()
 	b.applyErr = err
+	b.mu.Unlock()
+}
+
+func (b *failApplyBackend) setPurgeErr(err error) {
+	b.mu.Lock()
+	b.purgeErr = err
 	b.mu.Unlock()
 }
 
@@ -2954,6 +2961,16 @@ func (b *failApplyBackend) ApplyPeers(peers []wireguard.PeerConfig) error {
 		return err
 	}
 	return b.MemoryBackend.ApplyPeers(peers)
+}
+
+func (b *failApplyBackend) PurgeAllPeers() error {
+	b.mu.Lock()
+	err := b.purgeErr
+	b.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return b.MemoryBackend.PurgeAllPeers()
 }
 
 func TestSyncer_AtomicSnapshotDuringApplyPeersAndOnApplyFailed(t *testing.T) {
@@ -4345,4 +4362,1683 @@ func TestSyncer_CloseWaitsForInFlightDebouncedOnApplyFailed(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("second Close() error = %v, want nil", err)
 	}
+}
+
+func TestSyncer_MarkPeerActiveRejectsUnknownPeers(t *testing.T) {
+	t.Parallel()
+
+	for _, lazy := range []bool{false, true} {
+		name := "lazy_false"
+		if lazy {
+			name = "lazy_true"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			env := startTestCoord(t, 30*time.Minute)
+			backend := wireguard.NewMemoryBackend()
+			selfPub, err := backend.EnsureKeyPair()
+			if err != nil {
+				t.Fatalf("EnsureKeyPair(self) error: %v", err)
+			}
+			peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+			if err != nil {
+				t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+			}
+
+			s, err := syncer.New(syncer.Config{
+				Client:        env.client,
+				Verifier:      env.verifier,
+				Backend:       backend,
+				SelfPubKey:    selfPub,
+				Now:           env.clock.Now,
+				LazyKeepalive: lazy,
+			})
+			if err != nil {
+				t.Fatalf("syncer.New() error: %v", err)
+			}
+
+			// Unknown keys before any table is synced must NOT be inserted into activePeers.
+			var unknownBefore [32]byte
+			unknownBefore[0] = 0xaa
+			s.MarkPeerActive(unknownBefore)
+			if s.IsPeerActive(unknownBefore) {
+				t.Fatal("IsPeerActive(unknown before sync) = true, want false")
+			}
+
+			if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+				t.Fatalf("EnrollNode(1) error: %v", err)
+			}
+			if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+				t.Fatalf("EnrollNode(2) error: %v", err)
+			}
+			if err := s.SyncOnce(ctx); err != nil {
+				t.Fatalf("SyncOnce() error: %v", err)
+			}
+
+			applyBefore := backend.ApplyCount()
+			for i := range 64 {
+				var unknown [32]byte
+				unknown[0] = byte(i + 1)
+				unknown[31] = 0xff
+				s.MarkPeerActive(unknown)
+				if s.IsPeerActive(unknown) {
+					t.Fatalf("IsPeerActive(unknown #%d) = true, want false", i)
+				}
+			}
+			s.MarkPeerActive(selfPub)
+			if s.IsPeerActive(selfPub) {
+				t.Fatal("IsPeerActive(selfPub) = true, want false")
+			}
+			if got := backend.ApplyCount(); got != applyBefore {
+				t.Fatalf("backend.ApplyCount() changed from %d to %d on unknown MarkPeerActive calls", applyBefore, got)
+			}
+
+			// Authorized peer1 MUST succeed.
+			s.MarkPeerActive(peer1Pub)
+			if !s.IsPeerActive(peer1Pub) {
+				t.Fatal("IsPeerActive(authorized peer1) = false, want true")
+			}
+		})
+	}
+}
+
+func TestSyncer_CheckLeaseRetriesFailedRevocationPersistAndBackendPurge(t *testing.T) {
+	t.Parallel()
+
+	t.Run("peer_revocation_apply_and_db_failure_notifies_and_retries", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoord(t, 30*time.Minute)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+		peer2Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer2) error: %v", err)
+		}
+
+		dbPath := filepath.Join(t.TempDir(), "endpoint.db")
+		database := openEndpointDB(t, dbPath)
+		t.Cleanup(func() {
+			if closeErr := database.Close(); closeErr != nil {
+				t.Errorf("database.Close() error: %v", closeErr)
+			}
+		})
+
+		var (
+			ktMu         sync.Mutex
+			lastNotified *rcnpb.KeyTable
+			notifyCount  atomic.Int32
+			applyFailed  atomic.Int32
+		)
+		s, err := syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			DB:         database,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+				ktMu.Lock()
+				lastNotified = proto.Clone(kt).(*rcnpb.KeyTable)
+				ktMu.Unlock()
+				notifyCount.Add(1)
+			},
+			OnApplyFailed: func() {
+				applyFailed.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(3, peer2Pub, keytable.IPv4(10, 253, 0, 3), nil, "eu-west"); err != nil {
+			t.Fatalf("EnrollNode(3) error: %v", err)
+		}
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce() error: %v", err)
+		}
+		if notifyCount.Load() != 1 {
+			t.Fatalf("initial OnKeyTableApplied count = %d, want 1", notifyCount.Load())
+		}
+
+		// Fail BOTH backend.ApplyPeers and SQLite writes during MergeRevocationCert(peer2).
+		backend.setApplyErr(errors.New("simulated wireguard apply failure"))
+		journalBlocker := dbPath + "-journal"
+		if err := os.Mkdir(journalBlocker, 0o700); err != nil {
+			t.Fatalf("os.Mkdir(%q) error: %v", journalBlocker, err)
+		}
+		defer func() { _ = os.Remove(journalBlocker) }()
+
+		revCert2, err := crdt.SignRevocationCert(env.signer, peer2Pub, 4, env.clock.Now())
+		if err != nil {
+			t.Fatalf("SignRevocationCert(peer2) error: %v", err)
+		}
+		if added, err := s.MergeRevocationCert(revCert2); err == nil || !added {
+			t.Fatalf("MergeRevocationCert(failing backend+DB) = (%v, %v), want (true, non-nil)", added, err)
+		}
+		if got := applyFailed.Load(); got != 1 {
+			t.Fatalf("OnApplyFailed count = %d, want 1", got)
+		}
+		// Downstream (e.g. pqdaemon) MUST STILL be notified immediately with the
+		// GSet-filtered KeyTable (peer2 excluded) even though backend.ApplyPeers failed!
+		if got := notifyCount.Load(); got != 2 {
+			t.Fatalf("OnKeyTableApplied count after failed ApplyPeers revocation = %d, want 2", got)
+		}
+		ktMu.Lock()
+		notified := lastNotified
+		ktMu.Unlock()
+		for _, p := range notified.GetPeers() {
+			if bytes.Equal(p.GetWgPublicKey(), peer2Pub[:]) {
+				t.Fatal("OnKeyTableApplied after failed ApplyPeers revocation still contained revoked peer2")
+			}
+		}
+
+		// While backend & DB still fail, CheckLease retries and reports error.
+		if expired, err := s.CheckLease(); expired || err == nil {
+			t.Fatalf("CheckLease(while backend+DB blocked) = (%v, %v), want (false, non-nil)", expired, err)
+		}
+		if _, ok := backend.PeerByKey(peer2Pub); !ok {
+			t.Fatal("peer2 unexpectedly removed before backend recovered")
+		}
+
+		// Recover backend while DB is still blocked: CheckLease purges peer2 from
+		// backend but still reports the DB persistence error.
+		backend.setApplyErr(nil)
+		if expired, err := s.CheckLease(); expired || err == nil {
+			t.Fatalf("CheckLease(backend recovered, DB blocked) = (%v, %v), want (false, non-nil)", expired, err)
+		}
+		if _, ok := backend.PeerByKey(peer2Pub); ok {
+			t.Fatal("revoked peer2 still in backend after CheckLease backend recovery")
+		}
+		if _, ok := backend.PeerByKey(peer1Pub); !ok {
+			t.Fatal("authorized peer1 missing from backend after CheckLease backend recovery")
+		}
+
+		// Recover DB: CheckLease persists the revocation G-Set to SQLite and clears LastError.
+		if err := os.Remove(journalBlocker); err != nil {
+			t.Fatalf("os.Remove(%q) error: %v", journalBlocker, err)
+		}
+		if expired, err := s.CheckLease(); expired || err != nil {
+			t.Fatalf("CheckLease(after DB recovery) = (%v, %v), want (false, nil)", expired, err)
+		}
+		if st := s.Status(); st.LastError != "" || st.PeerCount != 1 {
+			t.Fatalf("Status() after full recovery = %+v, want LastError=\"\" PeerCount=1", st)
+		}
+
+		// Verify revocation persisted cleanly across restart.
+		sReloaded, err := syncer.New(syncer.Config{
+			Verifier:   env.verifier,
+			Backend:    wireguard.NewMemoryBackend(),
+			DB:         database,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("syncer.New(reloaded) error: %v", err)
+		}
+		if !sReloaded.Revocations().IsRevoked(peer2Pub) {
+			t.Fatal("reloaded syncer missing persisted revocation for peer2 after CheckLease retry")
+		}
+	})
+
+	t.Run("self_revocation_purge_failure_notifies_and_retries", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoord(t, 30*time.Minute)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+
+		var (
+			selfRevokedCalls atomic.Int32
+			ktMu             sync.Mutex
+			lastNotified     *rcnpb.KeyTable
+		)
+		s, err := syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			OnSelfRevoked: func() {
+				selfRevokedCalls.Add(1)
+			},
+			OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+				ktMu.Lock()
+				lastNotified = proto.Clone(kt).(*rcnpb.KeyTable)
+				ktMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce() error: %v", err)
+		}
+
+		backend.setPurgeErr(errors.New("simulated wireguard purge failure"))
+		selfRevCert, err := crdt.SignRevocationCert(env.signer, selfPub, 3, env.clock.Now())
+		if err != nil {
+			t.Fatalf("SignRevocationCert(self) error: %v", err)
+		}
+		if added, err := s.MergeRevocationCert(selfRevCert); err == nil || !added {
+			t.Fatalf("MergeRevocationCert(self with failing PurgeAllPeers) = (%v, %v), want (true, non-nil)", added, err)
+		}
+		// OnSelfRevoked and empty-peer OnKeyTableApplied MUST fire immediately even
+		// when backend.PurgeAllPeers failed.
+		if got := selfRevokedCalls.Load(); got != 1 {
+			t.Fatalf("OnSelfRevoked calls after failed PurgeAllPeers = %d, want 1", got)
+		}
+		ktMu.Lock()
+		notifiedPeers := len(lastNotified.GetPeers())
+		ktMu.Unlock()
+		if notifiedPeers != 0 {
+			t.Fatalf("OnKeyTableApplied after self revocation had %d peers, want 0", notifiedPeers)
+		}
+
+		// While PurgeAllPeers still fails, CheckLease retries and returns error.
+		if expired, err := s.CheckLease(); expired || err == nil {
+			t.Fatalf("CheckLease(while PurgeAllPeers blocked) = (%v, %v), want (false, non-nil)", expired, err)
+		}
+
+		// Recover backend: CheckLease purges all peers and clears LastError.
+		backend.setPurgeErr(nil)
+		if expired, err := s.CheckLease(); expired || err != nil {
+			t.Fatalf("CheckLease(after PurgeAllPeers recovery) = (%v, %v), want (false, nil)", expired, err)
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after CheckLease self-revocation purge = %d, want 0", got)
+		}
+		if st := s.Status(); st.LastError != "" || st.PeerCount != 0 {
+			t.Fatalf("Status() after self-revocation purge recovery = %+v, want LastError=\"\" PeerCount=0", st)
+		}
+	})
+}
+
+func TestSyncer_TightensMonotonicLeaseToRemainingLifetime(t *testing.T) {
+	t.Parallel()
+
+	const leaseTTL = 30 * time.Minute
+
+	t.Run("aged_table_clamps_to_remaining_lifetime", func(t *testing.T) {
+		t.Parallel()
+
+		env := startTestCoord(t, leaseTTL)
+		backend := wireguard.NewMemoryBackend()
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), nil, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+
+		// Endpoint receives the 30m KeyTable 25m after issuance (only 5m remaining).
+		t0 := env.clock.Now()
+		wallClk := &testClock{now: t0.Add(25 * time.Minute)}
+		monoClk := &testMonoClock{elapsed: time.Minute}
+
+		s, err := syncer.New(syncer.Config{
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        wallClk.Now,
+			MonoNow:    monoClk.Now,
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		if err := s.ApplySignedTable(skt); err != nil {
+			t.Fatalf("ApplySignedTable(aged 25m/30m) error: %v", err)
+		}
+
+		// Jump wall clock backwards to 1970 to simulate NTP downgrade / RTC reset.
+		wallClk.mu.Lock()
+		wallClk.now = time.Unix(0, 0).UTC()
+		wallClk.mu.Unlock()
+
+		// Right at the 5m remaining boundary, lease is still valid.
+		monoClk.Advance(5 * time.Minute)
+		if expired, err := s.CheckLease(); err != nil || expired {
+			t.Fatalf("CheckLease(at 5m remaining boundary) = (%v, %v), want (false, nil)", expired, err)
+		}
+
+		// 1 second past the 5m remaining lifetime MUST expire fail-closed (not wait 30m!).
+		monoClk.Advance(time.Second)
+		if expired, err := s.CheckLease(); err != nil || !expired {
+			t.Fatalf("CheckLease(past 5m remaining lifetime) = (%v, %v), want (true, nil)", expired, err)
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after tightened lease expiry = %d, want 0", got)
+		}
+	})
+
+	t.Run("rtc_less_1970_clock_uses_full_nominal_lifetime", func(t *testing.T) {
+		t.Parallel()
+
+		env := startTestCoord(t, leaseTTL)
+		backend := wireguard.NewMemoryBackend()
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), nil, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+
+		// RTC-less endpoint boots at 1970 (< IssuedAtUnix): uses full 30m nominal duration.
+		wallClk := &testClock{now: time.Unix(0, 0).UTC()}
+		monoClk := &testMonoClock{elapsed: time.Minute}
+
+		s, err := syncer.New(syncer.Config{
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        wallClk.Now,
+			MonoNow:    monoClk.Now,
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		if err := s.ApplySignedTable(skt); err != nil {
+			t.Fatalf("ApplySignedTable(1970 clock) error: %v", err)
+		}
+
+		monoClk.Advance(29 * time.Minute)
+		if expired, err := s.CheckLease(); err != nil || expired {
+			t.Fatalf("CheckLease(29m elapsed on 1970 clock) = (%v, %v), want (false, nil)", expired, err)
+		}
+
+		monoClk.Advance(2 * time.Minute)
+		if expired, err := s.CheckLease(); err != nil || !expired {
+			t.Fatalf("CheckLease(31m elapsed on 1970 clock) = (%v, %v), want (true, nil)", expired, err)
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after 31m expiry = %d, want 0", got)
+		}
+	})
+}
+
+func TestSyncer_ConcurrentFailingSetPeerPSKNoABBADeadlock(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const leaseTTL = 30 * time.Minute
+	env := startTestCoord(t, leaseTTL)
+	memBackend := wireguard.NewMemoryBackend()
+	backend := &failApplyBackend{MemoryBackend: memBackend}
+
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+	}
+
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	skt, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west")
+	if err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+
+	// Simulate pqdaemon.callbackMu acquired by OnKeyTableApplied / OnLeaseExpired
+	// / OnSelfRevoked while also held around SetPeerPSK calls (notifyPSKUpdated).
+	var (
+		pqdCallbackMu    sync.Mutex
+		s                *syncer.Syncer
+		applyFailedCount atomic.Int64
+	)
+
+	s, err = syncer.New(syncer.Config{
+		Client:     env.client,
+		Verifier:   env.verifier,
+		Backend:    backend,
+		SelfPubKey: selfPub,
+		Now:        env.clock.Now,
+		OnKeyTableApplied: func(_ *rcnpb.KeyTable) {
+			pqdCallbackMu.Lock()
+			defer pqdCallbackMu.Unlock()
+		},
+		OnLeaseExpired: func() {
+			pqdCallbackMu.Lock()
+			defer pqdCallbackMu.Unlock()
+		},
+		OnSelfRevoked: func() {
+			pqdCallbackMu.Lock()
+			defer pqdCallbackMu.Unlock()
+		},
+		OnApplyFailed: func() {
+			applyFailedCount.Add(1)
+			_ = s.IsAuthorizedPeer(peerPub)
+		},
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("s.Close() error: %v", closeErr)
+		}
+	})
+
+	if err := s.ApplySignedTable(skt); err != nil {
+		t.Fatalf("ApplySignedTable(initial) error: %v", err)
+	}
+
+	const iterations = 150
+	var (
+		wg                 sync.WaitGroup
+		done               = make(chan struct{})
+		firstSetPSKFailed  = make(chan struct{})
+		signalSetPSKFailed sync.Once
+	)
+
+	// Goroutine 1: holds pqdCallbackMu -> s.SetPeerPSK -> s.invokeOnApplyFailed.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var psk [32]byte
+		for i := range iterations {
+			psk[0] = byte(i + 1)
+			if i%2 == 0 {
+				backend.setApplyErr(errors.New("simulated concurrent PSK apply failure"))
+			} else {
+				backend.setApplyErr(nil)
+			}
+			pqdCallbackMu.Lock()
+			setErr := s.SetPeerPSK(peerPub, psk)
+			pqdCallbackMu.Unlock()
+			if setErr != nil && !errors.Is(setErr, keytable.ErrLeaseExpired) && !errors.Is(setErr, syncer.ErrPeerNotActive) && applyFailedCount.Load() > 0 {
+				signalSetPSKFailed.Do(func() { close(firstSetPSKFailed) })
+			}
+		}
+	}()
+
+	// Goroutine 2: holds s.callbackMu -> OnKeyTableApplied -> pqdCallbackMu.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			nextSKT, refreshErr := env.store.RefreshLease()
+			if refreshErr != nil {
+				t.Errorf("RefreshLease(%d) error: %v", i, refreshErr)
+				return
+			}
+			_ = s.ApplySignedTable(nextSKT)
+		}
+	}()
+
+	// Goroutine 3: holds s.callbackMu -> CheckLease (with occasional lease expiry -> OnLeaseExpired -> pqdCallbackMu).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iterations {
+			if i == iterations/2 {
+				select {
+				case <-firstSetPSKFailed:
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
+				env.clock.Advance(leaseTTL + time.Second)
+			}
+			_, _ = s.CheckLease()
+		}
+	}()
+
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for concurrent SetPeerPSK / ApplySignedTable / CheckLease (possible ABBA deadlock)")
+	}
+
+	if got := applyFailedCount.Load(); got == 0 {
+		t.Fatal("OnApplyFailed was never invoked during concurrent stress test")
+	}
+}
+
+func TestSyncer_SelfRevokedTableFailingPurgeAllPeersFailsClosedAndRetries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("checklease_retry_with_db", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoord(t, 30*time.Minute)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+
+		dbPath := filepath.Join(t.TempDir(), "endpoint.db")
+		database := openEndpointDB(t, dbPath)
+		t.Cleanup(func() {
+			if closeErr := database.Close(); closeErr != nil {
+				t.Errorf("database.Close() error: %v", closeErr)
+			}
+		})
+
+		var selfRevokedCalls atomic.Int32
+		s, err := syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			DB:         database,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			OnSelfRevoked: func() {
+				selfRevokedCalls.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := s.Close(); closeErr != nil {
+				t.Errorf("s.Close() error: %v", closeErr)
+			}
+		})
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce(initial) error: %v", err)
+		}
+
+		var psk [32]byte
+		psk[0] = 0x42
+		if err := s.SetPeerPSK(peer1Pub, psk); err != nil {
+			t.Fatalf("SetPeerPSK(peer1) error: %v", err)
+		}
+		s.MarkPeerActive(peer1Pub)
+
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- s.WaitForEpoch(ctx, 3)
+		}()
+
+		// Fail BOTH PurgeAllPeers and SQLite writes during self-revocation table apply.
+		backend.setPurgeErr(errors.New("simulated wireguard purge failure"))
+		journalBlocker := dbPath + "-journal"
+		if err := os.Mkdir(journalBlocker, 0o700); err != nil {
+			t.Fatalf("os.Mkdir(%q) error: %v", journalBlocker, err)
+		}
+		defer func() { _ = os.Remove(journalBlocker) }()
+
+		revokedSKT, err := env.store.RevokeNode(1)
+		if err != nil {
+			t.Fatalf("RevokeNode(1) error: %v", err)
+		}
+		if err := s.ApplySignedTable(revokedSKT); err == nil {
+			t.Fatal("ApplySignedTable(self revoked with failing PurgeAllPeers+DB) = nil, want error")
+		}
+
+		// In-memory authorization/peer/PSK/active state MUST be cleared fail-closed
+		// immediately, and OnSelfRevoked MUST have fired so pqdaemon & wgBridge purge.
+		if got := selfRevokedCalls.Load(); got != 1 {
+			t.Fatalf("OnSelfRevoked count = %d, want 1", got)
+		}
+		if s.IsAuthorizedPeer(peer1Pub) {
+			t.Fatal("IsAuthorizedPeer(peer1) = true after self-revocation with failing PurgeAllPeers, want false")
+		}
+		if s.IsPeerActive(peer1Pub) {
+			t.Fatal("IsPeerActive(peer1) = true after self-revocation with failing PurgeAllPeers, want false")
+		}
+		if err := s.SetPeerPSK(peer1Pub, psk); !errors.Is(err, syncer.ErrPeerNotActive) {
+			t.Fatalf("SetPeerPSK(peer1) after self-revocation = %v, want %v", err, syncer.ErrPeerNotActive)
+		}
+		if st := s.Status(); st.Epoch != 3 || st.PeerCount != 0 || st.PSKPeerCount != 0 || st.LastError == "" {
+			t.Fatalf("Status() after failed self-revocation purge = %+v, want Epoch=3 PeerCount=0 PSKPeerCount=0 LastError!=empty", st)
+		}
+		select {
+		case err := <-waitErrCh:
+			t.Fatalf("WaitForEpoch(3) unblocked prematurely while PurgeAllPeers failed: %v", err)
+		default:
+		}
+
+		// While both fail, CheckLease retries and keeps returning error.
+		if expired, err := s.CheckLease(); expired || err == nil {
+			t.Fatalf("CheckLease(while PurgeAllPeers+DB failing) = (%v, %v), want (false, non-nil)", expired, err)
+		}
+		if got := len(backend.Peers()); got == 0 {
+			t.Fatal("backend.Peers() unexpectedly empty before PurgeAllPeers recovered")
+		}
+
+		// Recover PurgeAllPeers while DB is still blocked: backend is purged, DB error persists.
+		backend.setPurgeErr(nil)
+		if expired, err := s.CheckLease(); expired || err == nil {
+			t.Fatalf("CheckLease(PurgeAllPeers recovered, DB blocked) = (%v, %v), want (false, non-nil)", expired, err)
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after PurgeAllPeers recovery = %d, want 0", got)
+		}
+		select {
+		case err := <-waitErrCh:
+			t.Fatalf("WaitForEpoch(3) unblocked prematurely while DB still blocked: %v", err)
+		default:
+		}
+
+		// Recover DB: CheckLease persists epoch 3, clears LastError, and unblocks WaitForEpoch(3).
+		if err := os.Remove(journalBlocker); err != nil {
+			t.Fatalf("os.Remove(%q) error: %v", journalBlocker, err)
+		}
+		if expired, err := s.CheckLease(); expired || err != nil {
+			t.Fatalf("CheckLease(after full recovery) = (%v, %v), want (false, nil)", expired, err)
+		}
+		if got := database.GetKeyString(syncer.LastSeenEpochSettingKey); got != "3" {
+			t.Fatalf("SQLite %s = %q, want %q", syncer.LastSeenEpochSettingKey, got, "3")
+		}
+		if st := s.Status(); st.Epoch != 3 || st.PeerCount != 0 || st.LastError != "" {
+			t.Fatalf("Status() after full recovery = %+v, want Epoch=3 PeerCount=0 LastError=\"\"", st)
+		}
+		select {
+		case err := <-waitErrCh:
+			if err != nil {
+				t.Fatalf("WaitForEpoch(3) error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("WaitForEpoch(3) remained blocked after PurgeAllPeers + DB recovery")
+		}
+	})
+
+	t.Run("watch_reconnect_retry_without_db", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoord(t, 30*time.Minute)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+
+		watchClient := &recordingWatchClient{
+			CoordinationClient: env.client,
+			reqEpochs:          make(chan uint64, 64),
+		}
+		var selfRevokedCalls atomic.Int32
+		s, err := syncer.New(syncer.Config{
+			Client:           watchClient,
+			Verifier:         env.verifier,
+			Backend:          backend,
+			SelfPubKey:       selfPub,
+			Now:              env.clock.Now,
+			UseDeltaSync:     true,
+			WatchdogInterval: time.Hour, // Recovery must come from watch reconnect.
+			BackoffBase:      5 * time.Millisecond,
+			BackoffMax:       20 * time.Millisecond,
+			OnSelfRevoked: func() {
+				selfRevokedCalls.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		runCtx, runCancel := context.WithCancel(ctx)
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			_ = s.Run(runCtx)
+		}()
+		defer func() {
+			runCancel()
+			<-runDone
+		}()
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+		if err := s.WaitForEpoch(ctx, 2); err != nil {
+			t.Fatalf("WaitForEpoch(2) error: %v", err)
+		}
+
+	drainLoop:
+		for {
+			select {
+			case <-watchClient.reqEpochs:
+			default:
+				break drainLoop
+			}
+		}
+
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- s.WaitForEpoch(ctx, 3)
+		}()
+
+		backend.setPurgeErr(errors.New("simulated wireguard purge failure"))
+		if _, err := env.store.RevokeNode(1); err != nil {
+			t.Fatalf("RevokeNode(1) error: %v", err)
+		}
+
+		// Stream must break out and reconnect requesting LastSeenEpoch == 0.
+		select {
+		case reqEpoch := <-watchClient.reqEpochs:
+			if reqEpoch != 0 {
+				t.Fatalf("reconnect requested LastSeenEpoch = %d, want 0", reqEpoch)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("stream did not reconnect after self-revocation PurgeAllPeers failure")
+		}
+
+		if selfRevokedCalls.Load() < 1 {
+			t.Fatal("OnSelfRevoked was not invoked on self-revocation PurgeAllPeers failure")
+		}
+		if s.IsAuthorizedPeer(peer1Pub) {
+			t.Fatal("IsAuthorizedPeer(peer1) = true while PurgeAllPeers failed, want false")
+		}
+
+		// Recover PurgeAllPeers: reconnect loop completes purge and unblocks WaitForEpoch(3).
+		backend.setPurgeErr(nil)
+		select {
+		case err := <-waitErrCh:
+			if err != nil {
+				t.Fatalf("WaitForEpoch(3) error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("WaitForEpoch(3) remained blocked after PurgeAllPeers recovery on stream reconnect")
+		}
+
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after stream reconnect recovery = %d, want 0", got)
+		}
+		if st := s.Status(); st.Epoch != 3 || st.PeerCount != 0 || st.LastError != "" {
+			t.Fatalf("Status() after stream reconnect recovery = %+v, want Epoch=3 PeerCount=0 LastError=\"\"", st)
+		}
+	})
+}
+
+func TestSyncer_ExpiredLeaseFailingPurgeAllPeersFailsClosedAndRetries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("checklease_expired_failing_purge", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		const leaseTTL = 30 * time.Minute
+		env := startTestCoord(t, leaseTTL)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+
+		var (
+			leaseExpiredCalls atomic.Int32
+			ktAppliedCalls    atomic.Int32
+		)
+		s, err := syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			OnLeaseExpired: func() {
+				leaseExpiredCalls.Add(1)
+			},
+			OnKeyTableApplied: func(_ *rcnpb.KeyTable) {
+				ktAppliedCalls.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := s.Close(); closeErr != nil {
+				t.Errorf("s.Close() error: %v", closeErr)
+			}
+		})
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce() error: %v", err)
+		}
+		var psk [32]byte
+		psk[0] = 0x77
+		if err := s.SetPeerPSK(peer1Pub, psk); err != nil {
+			t.Fatalf("SetPeerPSK(peer1) error: %v", err)
+		}
+		s.MarkPeerActive(peer1Pub)
+
+		// Advance past lease expiry while PurgeAllPeers fails.
+		env.clock.Advance(leaseTTL + time.Minute)
+		backend.setPurgeErr(errors.New("simulated expired purge failure"))
+
+		if expired, err := s.CheckLease(); !expired || err == nil {
+			t.Fatalf("CheckLease(expired with failing PurgeAllPeers) = (%v, %v), want (true, non-nil)", expired, err)
+		}
+		if got := leaseExpiredCalls.Load(); got != 1 {
+			t.Fatalf("OnLeaseExpired calls = %d, want 1", got)
+		}
+		if got := ktAppliedCalls.Load(); got != 1 {
+			t.Fatalf("OnKeyTableApplied calls = %d, want 1 (must not fire on lease expiry)", got)
+		}
+		if st := s.Status(); !st.LeaseExpired || st.PeerCount != 0 || st.PSKPeerCount != 0 || st.LastError == "" {
+			t.Fatalf("Status() after failed expired PurgeAllPeers = %+v, want LeaseExpired=true PeerCount=0 PSKPeerCount=0 LastError!=empty", st)
+		}
+		if s.IsAuthorizedPeer(peer1Pub) {
+			t.Fatal("IsAuthorizedPeer(peer1) = true after expired lease with failing PurgeAllPeers, want false")
+		}
+		if s.IsPeerActive(peer1Pub) {
+			t.Fatal("IsPeerActive(peer1) = true after expired lease with failing PurgeAllPeers, want false")
+		}
+		if err := s.SetPeerPSK(peer1Pub, psk); !errors.Is(err, keytable.ErrLeaseExpired) {
+			t.Fatalf("SetPeerPSK(peer1) after expired lease = %v, want %v", err, keytable.ErrLeaseExpired)
+		}
+
+		// While PurgeAllPeers still fails, CheckLease retries and keeps returning error.
+		if expired, err := s.CheckLease(); !expired || err == nil {
+			t.Fatalf("CheckLease(2nd while PurgeAllPeers failing) = (%v, %v), want (true, non-nil)", expired, err)
+		}
+
+		// Recover PurgeAllPeers: CheckLease completes backend purge cleanly.
+		backend.setPurgeErr(nil)
+		if expired, err := s.CheckLease(); !expired || err != nil {
+			t.Fatalf("CheckLease(after PurgeAllPeers recovery) = (%v, %v), want (true, nil)", expired, err)
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after expired purge recovery = %d, want 0", got)
+		}
+		if st := s.Status(); !st.LeaseExpired || st.LastError != keytable.ErrLeaseExpired.Error() {
+			t.Fatalf("Status() after expired purge recovery = %+v, want LeaseExpired=true LastError=%q", st, keytable.ErrLeaseExpired.Error())
+		}
+	})
+
+	t.Run("merge_revocation_cert_expired_failing_purge", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		const leaseTTL = 30 * time.Minute
+		env := startTestCoord(t, leaseTTL)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+		peer2Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer2) error: %v", err)
+		}
+
+		var (
+			leaseExpiredCalls atomic.Int32
+			ktAppliedCalls    atomic.Int32
+		)
+		s, err := syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			OnLeaseExpired: func() {
+				leaseExpiredCalls.Add(1)
+			},
+			OnKeyTableApplied: func(_ *rcnpb.KeyTable) {
+				ktAppliedCalls.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := s.Close(); closeErr != nil {
+				t.Errorf("s.Close() error: %v", closeErr)
+			}
+		})
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+		if _, err := env.store.EnrollNode(3, peer2Pub, keytable.IPv4(10, 253, 0, 3), nil, "eu-west"); err != nil {
+			t.Fatalf("EnrollNode(3) error: %v", err)
+		}
+		if err := s.SyncOnce(ctx); err != nil {
+			t.Fatalf("SyncOnce() error: %v", err)
+		}
+		if got := ktAppliedCalls.Load(); got != 1 {
+			t.Fatalf("initial OnKeyTableApplied calls = %d, want 1", got)
+		}
+
+		// Advance past lease expiry, fail PurgeAllPeers, and merge a peer2 revocation cert.
+		env.clock.Advance(leaseTTL + time.Minute)
+		backend.setPurgeErr(errors.New("simulated expired revocation purge failure"))
+
+		revCert2, err := crdt.SignRevocationCert(env.signer, peer2Pub, 4, env.clock.Now())
+		if err != nil {
+			t.Fatalf("SignRevocationCert(peer2) error: %v", err)
+		}
+		if added, err := s.MergeRevocationCert(revCert2); !added || err == nil {
+			t.Fatalf("MergeRevocationCert(expired with failing PurgeAllPeers) = (%v, %v), want (true, non-nil)", added, err)
+		}
+
+		// MUST fail closed: LeaseExpired=true, in-memory peers cleared,
+		// OnLeaseExpired invoked, and OnKeyTableApplied NEVER invoked!
+		if got := leaseExpiredCalls.Load(); got != 1 {
+			t.Fatalf("OnLeaseExpired calls = %d, want 1", got)
+		}
+		if got := ktAppliedCalls.Load(); got != 1 {
+			t.Fatalf("OnKeyTableApplied calls = %d, want 1 (must NEVER fire on expired branch)", got)
+		}
+		if st := s.Status(); !st.LeaseExpired || st.PeerCount != 0 || st.PSKPeerCount != 0 || st.LastError == "" {
+			t.Fatalf("Status() after expired MergeRevocationCert with failed purge = %+v, want LeaseExpired=true PeerCount=0 PSKPeerCount=0 LastError!=empty", st)
+		}
+		if s.IsAuthorizedPeer(peer1Pub) || s.IsAuthorizedPeer(peer2Pub) {
+			t.Fatal("IsAuthorizedPeer returned true after expired MergeRevocationCert with failed purge")
+		}
+
+		// Recover PurgeAllPeers: CheckLease retries and purges all peers from backend.
+		backend.setPurgeErr(nil)
+		if expired, err := s.CheckLease(); !expired || err != nil {
+			t.Fatalf("CheckLease(after PurgeAllPeers recovery) = (%v, %v), want (true, nil)", expired, err)
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after CheckLease recovery = %d, want 0", got)
+		}
+		if st := s.Status(); !st.LeaseExpired || st.LastError != keytable.ErrLeaseExpired.Error() {
+			t.Fatalf("Status() after CheckLease recovery = %+v, want LeaseExpired=true LastError=%q", st, keytable.ErrLeaseExpired.Error())
+		}
+	})
+}
+
+func TestSyncer_CRDTSelfRevocationFailingPurgeAllPeersClearsInMemoryState(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	env := startTestCoord(t, 30*time.Minute)
+	memBackend := wireguard.NewMemoryBackend()
+	backend := &failApplyBackend{MemoryBackend: memBackend}
+
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+	}
+
+	var (
+		selfRevokedCalls atomic.Int32
+		applyCalls       atomic.Int32
+		ktMu             sync.Mutex
+		lastNotified     *rcnpb.KeyTable
+	)
+	backend.setOnApply(func(_ []wireguard.PeerConfig) {
+		applyCalls.Add(1)
+	})
+
+	s, err := syncer.New(syncer.Config{
+		Client:     env.client,
+		Verifier:   env.verifier,
+		Backend:    backend,
+		SelfPubKey: selfPub,
+		Now:        env.clock.Now,
+		OnSelfRevoked: func() {
+			selfRevokedCalls.Add(1)
+		},
+		OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+			ktMu.Lock()
+			lastNotified = proto.Clone(kt).(*rcnpb.KeyTable)
+			ktMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("s.Close() error: %v", closeErr)
+		}
+	})
+
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce() error: %v", err)
+	}
+
+	var psk [32]byte
+	psk[0] = 0x5A
+	if err := s.SetPeerPSK(peer1Pub, psk); err != nil {
+		t.Fatalf("SetPeerPSK(peer1) error: %v", err)
+	}
+	s.MarkPeerActive(peer1Pub)
+
+	if st := s.Status(); st.PeerCount != 1 || st.PSKPeerCount != 1 {
+		t.Fatalf("Status() before CRDT self-revocation = %+v, want PeerCount=1 PSKPeerCount=1", st)
+	}
+	if !s.IsAuthorizedPeer(peer1Pub) || !s.IsPeerActive(peer1Pub) {
+		t.Fatal("peer1 expected authorized and active before CRDT self-revocation")
+	}
+
+	// Fail backend.PurgeAllPeers during out-of-band CRDT self-revocation.
+	backend.setPurgeErr(errors.New("simulated wireguard purge failure"))
+	selfRevCert, err := crdt.SignRevocationCert(env.signer, selfPub, 3, env.clock.Now())
+	if err != nil {
+		t.Fatalf("SignRevocationCert(self) error: %v", err)
+	}
+	if added, err := s.MergeRevocationCert(selfRevCert); err == nil || !added {
+		t.Fatalf("MergeRevocationCert(self with failing PurgeAllPeers) = (%v, %v), want (true, non-nil)", added, err)
+	}
+
+	// Fail-closed invariant: even though PurgeAllPeers failed, all in-memory
+	// PSKs, active peers, base/effective peers, and peerSet MUST be cleared
+	// immediately and OnSelfRevoked MUST have fired.
+	if got := selfRevokedCalls.Load(); got != 1 {
+		t.Fatalf("OnSelfRevoked calls = %d, want 1", got)
+	}
+	ktMu.Lock()
+	notifiedPeers := len(lastNotified.GetPeers())
+	ktMu.Unlock()
+	if notifiedPeers != 0 {
+		t.Fatalf("OnKeyTableApplied after CRDT self-revocation had %d peers, want 0", notifiedPeers)
+	}
+	if st := s.Status(); st.PeerCount != 0 || st.PSKPeerCount != 0 || st.LastError == "" {
+		t.Fatalf("Status() after failed CRDT self-revocation purge = %+v, want PeerCount=0 PSKPeerCount=0 LastError!=empty", st)
+	}
+	if s.IsAuthorizedPeer(peer1Pub) {
+		t.Fatal("IsAuthorizedPeer(peer1) = true after CRDT self-revocation with failing PurgeAllPeers, want false")
+	}
+	if s.IsPeerActive(peer1Pub) {
+		t.Fatal("IsPeerActive(peer1) = true after CRDT self-revocation with failing PurgeAllPeers, want false")
+	}
+	if err := s.SetPeerPSK(peer1Pub, psk); !errors.Is(err, syncer.ErrPeerNotActive) {
+		t.Fatalf("SetPeerPSK(peer1) after CRDT self-revocation = %v, want %v", err, syncer.ErrPeerNotActive)
+	}
+	callsBeforeReapply := applyCalls.Load()
+	if err := s.ReapplyPeers(); err != nil {
+		t.Fatalf("ReapplyPeers() after CRDT self-revocation error: %v", err)
+	}
+	if applyCalls.Load() != callsBeforeReapply {
+		t.Fatal("ReapplyPeers() invoked backend.ApplyPeers even though basePeers should be empty after CRDT self-revocation")
+	}
+
+	// Because pendingRevocationPurge is set, CheckLease MUST keep retrying
+	// PurgeAllPeers even though in-memory state is already empty.
+	if expired, err := s.CheckLease(); expired || err == nil {
+		t.Fatalf("CheckLease(while PurgeAllPeers still failing) = (%v, %v), want (false, non-nil)", expired, err)
+	}
+	if got := len(backend.Peers()); got == 0 {
+		t.Fatal("backend.Peers() unexpectedly empty before PurgeAllPeers recovered")
+	}
+
+	// Recover PurgeAllPeers: CheckLease completes backend purge and clears LastError.
+	backend.setPurgeErr(nil)
+	if expired, err := s.CheckLease(); expired || err != nil {
+		t.Fatalf("CheckLease(after PurgeAllPeers recovery) = (%v, %v), want (false, nil)", expired, err)
+	}
+	if got := len(backend.Peers()); got != 0 {
+		t.Fatalf("backend.Peers() after CheckLease recovery = %d, want 0", got)
+	}
+	if st := s.Status(); st.LastError != "" || st.PeerCount != 0 || st.PSKPeerCount != 0 {
+		t.Fatalf("Status() after CheckLease recovery = %+v, want LastError=\"\" PeerCount=0 PSKPeerCount=0", st)
+	}
+}
+
+type failOnPSKBackend struct {
+	*wireguard.MemoryBackend
+	failPSK    [32]byte
+	applyDelay time.Duration
+}
+
+func (b *failOnPSKBackend) ApplyPeers(peers []wireguard.PeerConfig) error {
+	for _, p := range peers {
+		if p.PresharedKey == b.failPSK {
+			return errors.New("simulated PSK apply failure")
+		}
+	}
+	if b.applyDelay > 0 {
+		time.Sleep(b.applyDelay)
+	}
+	return b.MemoryBackend.ApplyPeers(peers)
+}
+
+func TestSyncer_OnApplyFailedCannotInterleaveBetweenEndpointOverrideAndCommit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("on_apply_failed_blocks_endpoint_override_until_done", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoord(t, 30*time.Minute)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+		peer2Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer2) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt1, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+
+		var (
+			bridgeMu             sync.Mutex
+			allocated            = make(map[[32]byte]bool)
+			prunedCount          atomic.Int32
+			s                    *syncer.Syncer
+			onApplyFailedStarted = make(chan struct{})
+			releaseOnApplyFailed = make(chan struct{})
+			peer2OverrideCalled  = make(chan struct{})
+			startedOnce          sync.Once
+			peer2OverrideOnce    sync.Once
+		)
+
+		s, err = syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			EndpointOverride: func(peer wireguard.PeerConfig) []string {
+				bridgeMu.Lock()
+				allocated[peer.PublicKey] = true
+				bridgeMu.Unlock()
+				if peer.PublicKey == peer2Pub {
+					peer2OverrideOnce.Do(func() { close(peer2OverrideCalled) })
+				}
+				return []string{"127.0.0.1:51820"}
+			},
+			OnApplyFailed: func() {
+				startedOnce.Do(func() { close(onApplyFailedStarted) })
+				select {
+				case <-releaseOnApplyFailed:
+				case <-ctx.Done():
+					return
+				}
+				// Simulate wgBridge.PruneUnauthorized(): wgBridge.mu -> s.mu.
+				bridgeMu.Lock()
+				for pub := range allocated {
+					if !s.IsAuthorizedPeer(pub) {
+						delete(allocated, pub)
+						prunedCount.Add(1)
+					}
+				}
+				bridgeMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := s.Close(); closeErr != nil {
+				t.Errorf("s.Close() error: %v", closeErr)
+			}
+		})
+
+		if err := s.ApplySignedTable(skt1); err != nil {
+			t.Fatalf("ApplySignedTable(skt1) error: %v", err)
+		}
+
+		skt2, err := env.store.EnrollNode(3, peer2Pub, keytable.IPv4(10, 253, 0, 3), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.3", Port: 51820}}, "eu-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(3) error: %v", err)
+		}
+
+		// Trigger a failing SetPeerPSK that releases s.applyMu and enters
+		// OnApplyFailed (holding s.applyFailedMu).
+		backend.setApplyErr(errors.New("simulated PSK apply failure"))
+		var psk [32]byte
+		psk[0] = 0x11
+		setPSKErrCh := make(chan error, 1)
+		go func() {
+			setPSKErrCh <- s.SetPeerPSK(peer1Pub, psk)
+		}()
+
+		select {
+		case <-onApplyFailedStarted:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for SetPeerPSK to enter OnApplyFailed")
+		}
+
+		// Allow the upcoming ApplySignedTable(skt2) backend call to succeed and
+		// launch ApplySignedTable concurrently while OnApplyFailed is still running.
+		backend.setApplyErr(nil)
+		applyErrCh := make(chan error, 1)
+		go func() {
+			applyErrCh <- s.ApplySignedTable(skt2)
+		}()
+
+		// applyVerifiedTableLocked MUST NOT invoke EndpointOverride(peer2) while
+		// OnApplyFailed is executing; otherwise OnApplyFailed's PruneUnauthorized
+		// could prune peer2 before s.mu commits peer2 into s.peerSet.
+		select {
+		case <-peer2OverrideCalled:
+			close(releaseOnApplyFailed)
+			t.Fatal("EndpointOverride(peer2) ran concurrently with active OnApplyFailed")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Release OnApplyFailed and verify both operations complete cleanly with
+		// peer2 allocated, authorized, and never pruned.
+		close(releaseOnApplyFailed)
+
+		select {
+		case setErr := <-setPSKErrCh:
+			if setErr == nil {
+				t.Fatal("SetPeerPSK() = nil, want error")
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for SetPeerPSK")
+		}
+		select {
+		case applyErr := <-applyErrCh:
+			if applyErr != nil {
+				t.Fatalf("ApplySignedTable(skt2) error: %v", applyErr)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for ApplySignedTable(skt2)")
+		}
+		select {
+		case <-peer2OverrideCalled:
+		default:
+			t.Fatal("EndpointOverride(peer2) was never called after OnApplyFailed completed")
+		}
+		if got := prunedCount.Load(); got != 0 {
+			t.Fatalf("PruneUnauthorized pruned %d peers, want 0", got)
+		}
+		bridgeMu.Lock()
+		peer2Allocated := allocated[peer2Pub]
+		bridgeMu.Unlock()
+		if !peer2Allocated || !s.IsAuthorizedPeer(peer2Pub) {
+			t.Fatalf("peer2 state after ApplySignedTable = (allocated=%v, authorized=%v), want (true, true)", peer2Allocated, s.IsAuthorizedPeer(peer2Pub))
+		}
+	})
+
+	t.Run("table_apply_failure_releases_applyFailedMu_before_OnApplyFailed", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoord(t, 30*time.Minute)
+		memBackend := wireguard.NewMemoryBackend()
+		backend := &failApplyBackend{MemoryBackend: memBackend}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+
+		var (
+			bridgeMu    sync.Mutex
+			allocated   = make(map[[32]byte]bool)
+			applyFailed atomic.Int32
+			s           *syncer.Syncer
+		)
+		s, err = syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			EndpointOverride: func(peer wireguard.PeerConfig) []string {
+				bridgeMu.Lock()
+				allocated[peer.PublicKey] = true
+				bridgeMu.Unlock()
+				return []string{"127.0.0.1:51820"}
+			},
+			OnApplyFailed: func() {
+				applyFailed.Add(1)
+				bridgeMu.Lock()
+				for pub := range allocated {
+					if !s.IsAuthorizedPeer(pub) {
+						delete(allocated, pub)
+					}
+				}
+				bridgeMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := s.Close(); closeErr != nil {
+				t.Errorf("s.Close() error: %v", closeErr)
+			}
+		})
+
+		backend.setApplyErr(errors.New("simulated table ApplyPeers failure"))
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.ApplySignedTable(skt)
+		}()
+
+		select {
+		case applyErr := <-errCh:
+			if applyErr == nil {
+				t.Fatal("ApplySignedTable(failing ApplyPeers) = nil, want error")
+			}
+		case <-ctx.Done():
+			t.Fatal("ApplySignedTable deadlocked invoking OnApplyFailed on ApplyPeers failure")
+		}
+		if got := applyFailed.Load(); got != 1 {
+			t.Fatalf("OnApplyFailed calls = %d, want 1", got)
+		}
+		bridgeMu.Lock()
+		stillAllocated := allocated[peer1Pub]
+		bridgeMu.Unlock()
+		if stillAllocated {
+			t.Fatal("peer1 allocation was not pruned by OnApplyFailed after failed ApplySignedTable")
+		}
+	})
+
+	t.Run("concurrent_apply_table_and_failing_set_peer_psk_never_prunes_new_peer", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		env := startTestCoord(t, 30*time.Minute)
+		failPSK := [32]byte{0: 0xFE}
+		backend := &failOnPSKBackend{
+			MemoryBackend: wireguard.NewMemoryBackend(),
+			failPSK:       failPSK,
+			applyDelay:    200 * time.Microsecond,
+		}
+
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer1Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer1) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt1, err := env.store.EnrollNode(2, peer1Pub, keytable.IPv4(10, 253, 0, 2), []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+
+		var (
+			pqdCallbackMu    sync.Mutex
+			bridgeMu         sync.Mutex
+			allocated        = make(map[[32]byte]bool)
+			applyFailedCount atomic.Int64
+			prunedCount      atomic.Int64
+			s                *syncer.Syncer
+		)
+
+		s, err = syncer.New(syncer.Config{
+			Client:     env.client,
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        env.clock.Now,
+			OnKeyTableApplied: func(_ *rcnpb.KeyTable) {
+				pqdCallbackMu.Lock()
+				defer pqdCallbackMu.Unlock()
+			},
+			EndpointOverride: func(peer wireguard.PeerConfig) []string {
+				bridgeMu.Lock()
+				allocated[peer.PublicKey] = true
+				bridgeMu.Unlock()
+				return []string{"127.0.0.1:51820"}
+			},
+			OnApplyFailed: func() {
+				applyFailedCount.Add(1)
+				bridgeMu.Lock()
+				for pub := range allocated {
+					if !s.IsAuthorizedPeer(pub) {
+						delete(allocated, pub)
+						prunedCount.Add(1)
+					}
+				}
+				bridgeMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := s.Close(); closeErr != nil {
+				t.Errorf("s.Close() error: %v", closeErr)
+			}
+		})
+
+		if err := s.ApplySignedTable(skt1); err != nil {
+			t.Fatalf("ApplySignedTable(skt1) error: %v", err)
+		}
+
+		// Pre-enroll 25 successive KeyTables adding one brand-new peer each.
+		const tableCount = 25
+		tables := make([]*rcnpb.SignedKeyTable, 0, tableCount)
+		for i := range tableCount {
+			newPeerPub, keyErr := wireguard.NewMemoryBackend().EnsureKeyPair()
+			if keyErr != nil {
+				t.Fatalf("EnsureKeyPair(newPeer %d) error: %v", i, keyErr)
+			}
+			skt, enrollErr := env.store.EnrollNode(
+				uint64(3+i),
+				newPeerPub,
+				keytable.IPv4(10, 253, 1, byte(1+i)),
+				[]*rcnpb.UnderlayEndpoint{{Host: "198.51.100.10", Port: uint32(51820 + i)}},
+				"eu-west",
+			)
+			if enrollErr != nil {
+				t.Fatalf("EnrollNode(%d) error: %v", 3+i, enrollErr)
+			}
+			tables = append(tables, skt)
+		}
+
+		var (
+			wg                 sync.WaitGroup
+			done               = make(chan struct{})
+			stopPSKCh          = make(chan struct{})
+			firstPSKFailed     = make(chan struct{})
+			signalPSKFailedOne sync.Once
+		)
+
+		// Goroutine 1: continuously fails SetPeerPSK while holding pqdCallbackMu,
+		// triggering OnApplyFailed -> wgBridge.PruneUnauthorized().
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopPSKCh:
+					return
+				default:
+				}
+				pqdCallbackMu.Lock()
+				_ = s.SetPeerPSK(peer1Pub, failPSK)
+				pqdCallbackMu.Unlock()
+				if applyFailedCount.Load() > 0 {
+					signalPSKFailedOne.Do(func() { close(firstPSKFailed) })
+				}
+			}
+		}()
+
+		// Goroutine 2: applies successive tables that allocate new peers in
+		// EndpointOverride, pause briefly in ApplyPeers, and commit under s.mu.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(stopPSKCh)
+			select {
+			case <-firstPSKFailed:
+			case <-ctx.Done():
+				return
+			}
+			for i, skt := range tables {
+				if applyErr := s.ApplySignedTable(skt); applyErr != nil {
+					t.Errorf("ApplySignedTable(%d) error: %v", i, applyErr)
+					return
+				}
+			}
+		}()
+
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for concurrent ApplySignedTable + failing SetPeerPSK (possible deadlock)")
+		}
+
+		if got := applyFailedCount.Load(); got == 0 {
+			t.Fatal("OnApplyFailed was never invoked during concurrent interleaving test")
+		}
+		if got := prunedCount.Load(); got != 0 {
+			t.Fatalf("OnApplyFailed interleaved between applyEndpointOverrides and s.mu commit, pruning %d newly allocated peers", got)
+		}
+	})
 }

@@ -66,7 +66,66 @@ var (
 	ErrInvalidSTUNAddr   = errors.New("traversal: discovered STUN underlay address is invalid")
 	ErrMissingRelayAddr  = errors.New("traversal: relay address is required")
 	ErrRelayNotConnected = errors.New("traversal: blind relay is not connected")
+
+	ipv6GlobalUnicastPrefix = netip.MustParsePrefix("2000::/3")
+	ipv6ULALanPrefix        = netip.MustParsePrefix("fc00::/7")
+
+	disallowedUnderlayPrefixesIPv4 = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("10.128.0.0/10"),
+		netip.MustParsePrefix("10.253.0.0/16"),
+		netip.MustParsePrefix("10.254.0.0/16"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+
+	// IANA special-purpose allocations carved out of 2000::/3.
+	disallowedUnderlayPrefixesIPv6Global = []netip.Prefix{
+		netip.MustParsePrefix("2001::/23"),     // Teredo, PCP, benchmarking, AMT, AS112, ORCHID, ORCHIDv2, DRIP
+		netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 Documentation
+		netip.MustParsePrefix("2002::/16"),     // RFC 3056 6to4
+		netip.MustParsePrefix("3fff::/20"),     // RFC 9637 Documentation
+	}
+	ipv4BroadcastAddr = netip.MustParseAddr("255.255.255.255")
 )
+
+func isValidUnderlayAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() ||
+		addr.IsUnspecified() ||
+		addr.IsMulticast() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr == ipv4BroadcastAddr {
+		return false
+	}
+	if addr.Is6() {
+		if ipv6ULALanPrefix.Contains(addr) {
+			return true
+		}
+		if !ipv6GlobalUnicastPrefix.Contains(addr) {
+			return false
+		}
+		for _, p := range disallowedUnderlayPrefixesIPv6Global {
+			if p.Contains(addr) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, p := range disallowedUnderlayPrefixesIPv4 {
+		if p.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
 
 // PathMode identifies the active transport path selected for a remote peer.
 type PathMode int
@@ -208,7 +267,13 @@ func (r *STUNRefresher) RefreshOnce(ctx context.Context) (netip.AddrPort, bool, 
 		r.setLastError(ErrInvalidSTUNAddr.Error())
 		return netip.AddrPort{}, false, ErrInvalidSTUNAddr
 	}
-	discovered = netip.AddrPortFrom(discovered.Addr().Unmap(), discovered.Port())
+	unmapped := discovered.Addr().Unmap().WithZone("")
+	if !isValidUnderlayAddr(unmapped) {
+		err := fmt.Errorf("%w: disallowed underlay IP %s", ErrInvalidSTUNAddr, unmapped)
+		r.setLastError(err.Error())
+		return netip.AddrPort{}, false, err
+	}
+	discovered = netip.AddrPortFrom(unmapped, discovered.Port())
 	published := discovered
 	if r.advertisedPort > 0 {
 		published = netip.AddrPortFrom(discovered.Addr(), r.advertisedPort)

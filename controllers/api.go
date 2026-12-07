@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -53,10 +54,20 @@ const (
 	// of subscriber-configured local DNS A records.
 	DNSRecordsSettingKey = "dns.records_json"
 
+	// MaxNATMappings caps the maximum number of 1:1 NAT mappings persisted and
+	// applied to nftables.
+	MaxNATMappings = 256
+
+	// MaxDNSRecords caps the maximum number of local subscriber DNS A records
+	// persisted and served by the endpoint DNS ZoneStore.
+	MaxDNSRecords = 1024
+
 	maxSettingsBodyBytes = 64 * 1024
 	maxNATBodyBytes      = 1024 * 1024
 	maxDNSBodyBytes      = 1024 * 1024
 )
+
+var errUnsupportedMediaType = errors.New("Content-Type must be application/json")
 
 var allowedSettingsKeys = []string{
 	"dns_zone",
@@ -247,7 +258,19 @@ func writeJSONError(w http.ResponseWriter, statusCode int, msg string) {
 	}
 }
 
+func writeDecodeJSONError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errUnsupportedMediaType) {
+		writeJSONError(w, http.StatusUnsupportedMediaType, err.Error())
+		return
+	}
+	writeJSONError(w, http.StatusBadRequest, err.Error())
+}
+
 func decodeStrictJSONBody(r *http.Request, maxBytes int64, dst any, disallowUnknown bool) error {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return errUnsupportedMediaType
+	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
 		return fmt.Errorf("read request body: %w", err)
@@ -468,7 +491,7 @@ func (h *ApiHandler) settings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var updates map[string]string
 		if err := decodeStrictJSONBody(r, maxSettingsBodyBytes, &updates, false); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeDecodeJSONError(w, err)
 			return
 		}
 		if updates == nil {
@@ -506,6 +529,9 @@ func (h *ApiHandler) settings(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseNATMappingsJSON(raw []NATMappingJSON) ([]wireguard.NATMapping, error) {
+	if len(raw) > MaxNATMappings {
+		return nil, fmt.Errorf("NAT mapping count %d exceeds maximum %d", len(raw), MaxNATMappings)
+	}
 	mappings := make([]wireguard.NATMapping, 0, len(raw))
 	for _, entry := range raw {
 		addr, err := netip.ParseAddr(entry.OverlayClientIP)
@@ -599,7 +625,7 @@ func (h *ApiHandler) natMappings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req []NATMappingJSON
 		if err := decodeStrictJSONBody(r, maxNATBodyBytes, &req, true); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeDecodeJSONError(w, err)
 			return
 		}
 		if req == nil {
@@ -667,6 +693,9 @@ func parseDNSRecordAddress(raw string) (uint32, error) {
 }
 
 func validateDNSRecords(raw []DNSRecord) ([]DNSRecord, error) {
+	if len(raw) > MaxDNSRecords {
+		return nil, fmt.Errorf("DNS record count %d exceeds maximum %d", len(raw), MaxDNSRecords)
+	}
 	seen := make(map[DNSRecord]struct{}, len(raw))
 	out := make([]DNSRecord, 0, len(raw))
 	for _, entry := range raw {
@@ -768,7 +797,7 @@ func (h *ApiHandler) dnsRecords(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req []DNSRecord
 		if err := decodeStrictJSONBody(r, maxDNSBodyBytes, &req, true); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeDecodeJSONError(w, err)
 			return
 		}
 		if req == nil {

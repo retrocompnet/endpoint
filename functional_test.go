@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1025,8 +1027,18 @@ func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
 			pqRotateInterval: time.Minute,
 			stunAddr:         stunUDP.LocalAddr().String(),
 			stunInterval:     200 * time.Millisecond,
-			relayAddr:        relayPC.LocalAddr().String(),
-			useMockBackends:  true,
+			stunDiscoverFn: func(probeCtx context.Context, addr string) (netip.AddrPort, error) {
+				discovered, err := stun.DiscoverUnderlay(probeCtx, addr)
+				if err != nil {
+					return netip.AddrPort{}, err
+				}
+				if discovered.Addr().IsLoopback() {
+					return netip.AddrPortFrom(netip.MustParseAddr("198.51.100.42"), discovered.Port()), nil
+				}
+				return discovered, nil
+			},
+			relayAddr:       relayPC.LocalAddr().String(),
+			useMockBackends: true,
 		})
 	}()
 
@@ -1074,8 +1086,8 @@ func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
 		cancelRun()
 		t.Fatalf("unmarshal /api/v1/status: %v", err)
 	}
-	if st.STUNUnderlay != "127.0.0.1:51820" {
-		t.Errorf("GET /api/v1/status stun_underlay = %q, want %q", st.STUNUnderlay, "127.0.0.1:51820")
+	if st.STUNUnderlay != "198.51.100.42:51820" {
+		t.Errorf("GET /api/v1/status stun_underlay = %q, want %q", st.STUNUnderlay, "198.51.100.42:51820")
 	}
 	if !st.RelayConnected {
 		t.Errorf("GET /api/v1/status relay_connected = false, want true")
@@ -1353,7 +1365,13 @@ func (a functionalStaticNodeAuth) AuthenticateNode(_ context.Context) (uint64, e
 func httpPostForm(t *testing.T, client *http.Client, targetURL string, values url.Values) (int, http.Header, []byte) {
 	t.Helper()
 
-	resp, err := client.PostForm(targetURL, values)
+	req, err := http.NewRequest(http.MethodPost, targetURL, strings.NewReader(values.Encode()))
+	if err != nil {
+		t.Fatalf("NewRequest POST %q error: %v", targetURL, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("HX-Request", "true")
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("POST %q error: %v", targetURL, err)
 	}
@@ -2321,35 +2339,38 @@ func TestOverlayAccessRestrictionMiddleware(t *testing.T) {
 		natBackend: natBackend,
 	})
 
-	doReq := func(remoteAddr, method, target, body, contentType string) *httptest.ResponseRecorder {
+	doReq := func(remoteAddr, host, method, target, body, contentType string, headers map[string]string) *httptest.ResponseRecorder {
 		var rdr io.Reader
 		if body != "" {
 			rdr = strings.NewReader(body)
 		}
 		req := httptest.NewRequest(method, target, rdr)
 		req.RemoteAddr = remoteAddr
+		req.Host = host
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
 		}
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		return rec
 	}
 
-	// Overlay source IPs (mgmt 10.253.0.0/16, client 10.128.0.0/10, service 10.254.0.0/16,
-	// plus IPv4-mapped IPv6 form) may only GET/HEAD /metrics and /api/v1/health.
-	overlayAddrs := []string{
+	// Management overlay subnet (10.253.0.0/16, including IPv4-mapped IPv6 form)
+	// may ONLY GET/HEAD /metrics and /api/v1/health; all admin routes and dirty
+	// paths like //settings MUST return 403 (never 301).
+	mgmtOverlayAddrs := []string{
 		"10.253.0.2:12345",
-		"10.128.0.5:54321",
-		"10.254.0.10:44444",
 		"[::ffff:10.253.0.2]:12345",
 	}
-	for _, remote := range overlayAddrs {
+	for _, remote := range mgmtOverlayAddrs {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			for _, allowed := range []string{"/metrics", "/api/v1/health"} {
-				rec := doReq(remote, method, allowed, "", "")
+				rec := doReq(remote, "10.253.0.1", method, allowed, "", "", nil)
 				if rec.Code != http.StatusOK {
-					t.Errorf("%s %s from overlay %s = %d, want 200", method, allowed, remote, rec.Code)
+					t.Errorf("%s %s from mgmt overlay %s = %d, want 200", method, allowed, remote, rec.Code)
 				}
 			}
 		}
@@ -2359,11 +2380,14 @@ func TestOverlayAccessRestrictionMiddleware(t *testing.T) {
 			path        string
 			body        string
 			contentType string
+			headers     map[string]string
 		}{
 			{method: http.MethodGet, path: "/"},
+			{method: http.MethodGet, path: "//settings"},
+			{method: http.MethodGet, path: "//metrics"},
 			{method: http.MethodGet, path: "/api/v1/nat"},
 			{method: http.MethodPost, path: "/api/v1/nat", body: `[{"overlay_client_ip":"10.128.0.5","local_lan_ip":"192.168.1.5"}]`, contentType: "application/json"},
-			{method: http.MethodPost, path: "/ui/nat/add", body: "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", contentType: "application/x-www-form-urlencoded"},
+			{method: http.MethodPost, path: "/ui/nat/add", body: "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", contentType: "application/x-www-form-urlencoded", headers: map[string]string{"HX-Request": "true"}},
 			{method: http.MethodGet, path: "/api/v1/settings"},
 			{method: http.MethodPost, path: "/api/v1/settings", body: `{"lan_mode":"nat"}`, contentType: "application/json"},
 			{method: http.MethodGet, path: "/api/v1/dns"},
@@ -2372,9 +2396,30 @@ func TestOverlayAccessRestrictionMiddleware(t *testing.T) {
 			{method: http.MethodGet, path: "/nonexistent"},
 		}
 		for _, tc := range blocked {
-			rec := doReq(remote, tc.method, tc.path, tc.body, tc.contentType)
+			rec := doReq(remote, "10.253.0.1", tc.method, tc.path, tc.body, tc.contentType, tc.headers)
 			if rec.Code != http.StatusForbidden {
-				t.Errorf("%s %s from overlay %s = %d, want 403", tc.method, tc.path, remote, rec.Code)
+				t.Errorf("%s %s from mgmt overlay %s = %d, want 403", tc.method, tc.path, remote, rec.Code)
+			}
+		}
+	}
+
+	// Non-management overlay IPs (client 10.128.0.0/10, service 10.254.0.0/16),
+	// public WAN IPv4/IPv6 IPs, and unparseable RemoteAddr are rejected fail-closed
+	// with 403 on ALL routes including /metrics and /api/v1/health.
+	untrustedAddrs := []string{
+		"10.128.0.5:54321",
+		"10.254.0.10:44444",
+		"203.0.113.5:12345",
+		"8.8.8.8:12345",
+		"[2001:db8::1]:12345",
+		"not-a-valid-ip",
+		"",
+	}
+	for _, remote := range untrustedAddrs {
+		for _, path := range []string{"/", "//settings", "/metrics", "/api/v1/health", "/api/v1/settings"} {
+			rec := doReq(remote, "127.0.0.1", http.MethodGet, path, "", "", nil)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("GET %s from untrusted %q = %d, want 403", path, remote, rec.Code)
 			}
 		}
 	}
@@ -2383,25 +2428,256 @@ func TestOverlayAccessRestrictionMiddleware(t *testing.T) {
 		t.Fatalf("overlay requests mutated NAT backend: len=%d, want 0", got)
 	}
 
-	// LAN IP (192.168.1.50:12345) retains full management access.
+	// Trusted LAN IPs (loopback IPv4/IPv6, RFC 1918 excluding RCN overlay,
+	// IPv6 ULA/link-local) retain full management access.
+	for _, trusted := range []string{
+		"127.0.0.1:12345",
+		"[::1]:12345",
+		"192.168.1.50:12345",
+		"172.16.10.5:12345",
+		"10.0.0.5:12345",
+		"[fd00::1]:12345",
+		"[fe80::1%eth0]:12345",
+	} {
+		if !isTrustedLANClientAddr(trusted) {
+			t.Errorf("isTrustedLANClientAddr(%q) = false, want true", trusted)
+		}
+		if rec := doReq(trusted, "192.168.1.1", http.MethodGet, "/api/v1/settings", "", "", nil); rec.Code != http.StatusOK {
+			t.Errorf("GET /api/v1/settings from trusted LAN %s = %d, want 200", trusted, rec.Code)
+		}
+	}
+	for _, untrusted := range untrustedAddrs {
+		if isTrustedLANClientAddr(untrusted) {
+			t.Errorf("isTrustedLANClientAddr(%q) = true, want false", untrusted)
+		}
+	}
+
 	const lanAddr = "192.168.1.50:12345"
-	if rec := doReq(lanAddr, http.MethodGet, "/metrics", "", ""); rec.Code != http.StatusOK {
+	if rec := doReq(lanAddr, "192.168.1.1", http.MethodGet, "/metrics", "", "", nil); rec.Code != http.StatusOK {
 		t.Errorf("GET /metrics from LAN = %d, want 200", rec.Code)
 	}
-	if rec := doReq(lanAddr, http.MethodGet, "/api/v1/health", "", ""); rec.Code != http.StatusOK {
+	if rec := doReq(lanAddr, "192.168.1.1", http.MethodGet, "/api/v1/health", "", "", nil); rec.Code != http.StatusOK {
 		t.Errorf("GET /api/v1/health from LAN = %d, want 200", rec.Code)
 	}
-	if rec := doReq(lanAddr, http.MethodGet, "/api/v1/nat", "", ""); rec.Code != http.StatusOK {
+	if rec := doReq(lanAddr, "192.168.1.1", http.MethodGet, "/api/v1/nat", "", "", nil); rec.Code != http.StatusOK {
 		t.Errorf("GET /api/v1/nat from LAN = %d, want 200", rec.Code)
 	}
-	if rec := doReq(lanAddr, http.MethodGet, "/api/v1/settings", "", ""); rec.Code != http.StatusOK {
-		t.Errorf("GET /api/v1/settings from LAN = %d, want 200", rec.Code)
-	}
-	if rec := doReq(lanAddr, http.MethodPost, "/ui/nat/add", "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", "application/x-www-form-urlencoded"); rec.Code != http.StatusOK {
+	if rec := doReq(lanAddr, "192.168.1.1", http.MethodPost, "/ui/nat/add", "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", "application/x-www-form-urlencoded", map[string]string{"HX-Request": "true"}); rec.Code != http.StatusOK {
 		t.Errorf("POST /ui/nat/add from LAN = %d, want 200; body=%q", rec.Code, rec.Body.String())
 	}
 	if got := len(natBackend.Mappings()); got != 1 {
 		t.Errorf("LAN POST /ui/nat/add mappings len = %d, want 1", got)
+	}
+}
+
+func TestEndpointHTTPSecurityCSRFAndDNSRebinding(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "endpoint.db")
+	database, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("database.Close() error: %v", err)
+		}
+	})
+
+	natBackend := nat.NewMemoryBackend()
+	handler := newRouter(routerDeps{
+		database:   database,
+		natBackend: natBackend,
+	})
+
+	send := func(method, host, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.RemoteAddr = "192.168.1.50:54321"
+		req.Host = host
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. DNS rebinding: arbitrary external Host headers must be rejected with 403.
+	for _, badHost := range []string{"evil.com", "evil.com:80", "attacker.example.org", "", "foo..local"} {
+		rec := send(http.MethodGet, badHost, "/api/v1/settings", "", nil)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("GET /api/v1/settings Host=%q status = %d, want 403", badHost, rec.Code)
+		}
+	}
+	// Allowed Host values: IP literals, localhost, *.local, *.i.retrocomp.network.
+	for _, goodHost := range []string{
+		"127.0.0.1:8080",
+		"192.168.1.1",
+		"[::1]:8080",
+		"localhost",
+		"localhost:8080",
+		"rcn-endpoint.local",
+		"box.user.i.retrocomp.network",
+	} {
+		rec := send(http.MethodGet, goodHost, "/api/v1/settings", "", nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET /api/v1/settings Host=%q status = %d, want 200", goodHost, rec.Code)
+		}
+	}
+
+	// 2. CSRF cross-site Origin / Sec-Fetch-Site / Referer rejected with 403.
+	csrfCases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{
+			name: "cross_site_origin",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Origin":       "http://evil.com",
+			},
+		},
+		{
+			name: "null_origin",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Origin":       "null",
+			},
+		},
+		{
+			name: "cross_site_sec_fetch_site",
+			headers: map[string]string{
+				"Content-Type":   "application/json",
+				"Sec-Fetch-Site": "cross-site",
+			},
+		},
+		{
+			name: "cross_site_referer",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Referer":      "http://evil.com/attack.html",
+			},
+		},
+		{
+			name: "cross_scheme_https_origin_on_http",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Origin":       "https://192.168.1.1:443",
+			},
+		},
+		{
+			name: "cross_scheme_https_referer_on_http",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Referer":      "https://192.168.1.1:443/settings",
+			},
+		},
+	}
+	for _, tc := range csrfCases {
+		t.Run(tc.name, func(t *testing.T) {
+			host := "192.168.1.1:8080"
+			if strings.HasPrefix(tc.name, "cross_scheme_") {
+				host = "192.168.1.1:80"
+			}
+			rec := send(http.MethodPost, host, "/api/v1/settings", `{"lan_mode":"nat"}`, tc.headers)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("POST /api/v1/settings (%s) status = %d, want 403", tc.name, rec.Code)
+			}
+		})
+	}
+
+	// Cross-scheme http Origin/Referer on an HTTPS request must also be rejected,
+	// while same-scheme https Origin on an HTTPS request succeeds.
+	sendTLS := func(host string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/settings", strings.NewReader(`{"lan_mode":"nat"}`))
+		req.RemoteAddr = "192.168.1.50:54321"
+		req.Host = host
+		req.TLS = &tls.ConnectionState{}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, tc := range []struct {
+		name    string
+		host    string
+		headers map[string]string
+		want    int
+	}{
+		{
+			name: "http_origin_on_https",
+			host: "192.168.1.1:443",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Origin":       "http://192.168.1.1:80",
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "http_referer_on_https",
+			host: "192.168.1.1:443",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Referer":      "http://192.168.1.1:80/settings",
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "https_origin_on_https",
+			host: "192.168.1.1:443",
+			headers: map[string]string{
+				"Content-Type": "application/json",
+				"Origin":       "https://192.168.1.1",
+			},
+			want: http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := sendTLS(tc.host, tc.headers)
+			if rec.Code != tc.want {
+				t.Errorf("POST /api/v1/settings (%s) status = %d, want %d; body=%q", tc.name, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	// Same-origin Origin + Sec-Fetch-Site succeeds.
+	rec := send(http.MethodPost, "192.168.1.1:8080", "/api/v1/settings", `{"lan_mode":"nat"}`, map[string]string{
+		"Content-Type":   "application/json",
+		"Origin":         "http://192.168.1.1:8080",
+		"Sec-Fetch-Site": "same-origin",
+	})
+	if rec.Code != http.StatusOK {
+		t.Errorf("POST /api/v1/settings (same-origin) status = %d, want 200; body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 3. text/plain no-cors fetch JSON POST rejected with 415 Unsupported Media Type.
+	rec = send(http.MethodPost, "192.168.1.1", "/api/v1/settings", `{"lan_mode":"static"}`, map[string]string{
+		"Content-Type": "text/plain",
+	})
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("POST /api/v1/settings (text/plain) status = %d, want 415", rec.Code)
+	}
+
+	// 4. /ui/nat/add form POST without HX-Request or Sec-Fetch-Site: same-origin rejected with 403.
+	rec = send(http.MethodPost, "192.168.1.1", "/ui/nat/add", "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("POST /ui/nat/add without HX-Request status = %d, want 403", rec.Code)
+	}
+	if len(natBackend.Mappings()) != 0 {
+		t.Errorf("NAT mappings mutated after rejected /ui/nat/add: len=%d, want 0", len(natBackend.Mappings()))
+	}
+
+	// With Sec-Fetch-Site: same-origin (or HX-Request: true), /ui/nat/add succeeds.
+	rec = send(http.MethodPost, "192.168.1.1", "/ui/nat/add", "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Sec-Fetch-Site": "same-origin",
+	})
+	if rec.Code != http.StatusOK {
+		t.Errorf("POST /ui/nat/add with Sec-Fetch-Site: same-origin status = %d, want 200", rec.Code)
 	}
 }
 

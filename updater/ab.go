@@ -29,6 +29,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -45,6 +47,12 @@ const (
 	posixFadvDontNeed = 4      // POSIX_FADV_DONTNEED on Linux
 	blkFlshBuf        = 0x1261 // BLKFLSBUF ioctl on Linux block devices
 )
+
+// abFlashMu serializes full A/B slot flash operations (from initial uboot.dat
+// check through slot write, read-back verification, and uboot.dat switch) so
+// concurrent calls cannot interleave slot writes. Lock order: abFlashMu before
+// ubootMu.
+var abFlashMu sync.Mutex
 
 // ubootMu serializes /uboot remounts and uboot.dat reads/writes across A/B
 // updates and boot confirmation so concurrent calls cannot leave /uboot
@@ -112,8 +120,15 @@ func validateABFlashConfig(cfg ABFlashConfig) error {
 	if cfg.SlotAPath == "" || cfg.SlotBPath == "" || cfg.UbootDatPath == "" {
 		return fmt.Errorf("%w: slot paths and uboot.dat path are required", ErrInvalidABConfig)
 	}
-	if cfg.SlotAPath == cfg.SlotBPath {
+	cleanA := filepath.Clean(cfg.SlotAPath)
+	cleanB := filepath.Clean(cfg.SlotBPath)
+	if cleanA == cleanB {
 		return fmt.Errorf("%w: slot A and slot B paths must be distinct", ErrInvalidABConfig)
+	}
+	if statA, errA := os.Stat(cleanA); errA == nil {
+		if statB, errB := os.Stat(cleanB); errB == nil && os.SameFile(statA, statB) {
+			return fmt.Errorf("%w: slot A and slot B paths resolve to the same file", ErrInvalidABConfig)
+		}
 	}
 	return nil
 }
@@ -165,6 +180,41 @@ func ResolveLiveABFlashConfig(
 // On any verification, decompression, I/O, or read-back failure, neither the
 // active slot nor uboot.dat is modified.
 func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *ReleaseManifest, gzippedRootfs []byte) (Slot, error) {
+	return applySignedABUpdateFromReader(ctx, cfg, manifest, bytes.NewReader(gzippedRootfs))
+}
+
+// ApplySignedABUpdateFromFile behaves like ApplySignedABUpdate while streaming
+// the verified gzipped rootfs artifact directly from artifactPath without
+// buffering the full compressed image in memory.
+func ApplySignedABUpdateFromFile(ctx context.Context, cfg ABFlashConfig, manifest *ReleaseManifest, artifactPath string) (Slot, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := validateABFlashConfig(cfg); err != nil {
+		return 0, err
+	}
+	if artifactPath == "" {
+		return 0, fmt.Errorf("%w: artifact path is required", ErrInvalidManifest)
+	}
+	f, err := os.OpenFile(artifactPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open verified artifact %q: %w", artifactPath, err)
+	}
+	defer func() {
+		// Read-only handle; close error cannot affect flashed slot integrity.
+		_ = f.Close()
+	}()
+	st, err := f.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("stat verified artifact %q: %w", artifactPath, err)
+	}
+	if !st.Mode().IsRegular() {
+		return 0, fmt.Errorf("%w: artifact %q must be a regular file", ErrInvalidManifest, artifactPath)
+	}
+	return applySignedABUpdateFromReader(ctx, cfg, manifest, f)
+}
+
+func applySignedABUpdateFromReader(ctx context.Context, cfg ABFlashConfig, manifest *ReleaseManifest, src io.ReadSeeker) (Slot, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -172,10 +222,24 @@ func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *Relea
 		return 0, err
 	}
 
-	// Step 1: Fail-closed CRYPTO_SUITE_VERSION_V1 signature + SHA-384 verification
-	// BEFORE touching any block device or uboot.dat.
-	if err := VerifyReleaseManifest(cfg.Verifier, manifest, gzippedRootfs); err != nil {
+	// Serialize the full verification + flash sequence (signature/digest check
+	// -> initial uboot.dat check -> single-pass compressed-hash + slot write
+	// -> single-FD read-back -> uboot.dat flip) so concurrent calls cannot
+	// interleave writes to the inactive slot.
+	abFlashMu.Lock()
+	defer abFlashMu.Unlock()
+
+	// Step 1: Fail-closed CRYPTO_SUITE_VERSION_V1 signature + pre-flash SHA-384
+	// verification BEFORE touching any block device or uboot.dat.
+	wantDigest, err := verifyManifestSignature(cfg.Verifier, manifest)
+	if err != nil {
 		return 0, err
+	}
+	if err := verifyArtifactReaderDigest(manifest, wantDigest, src); err != nil {
+		return 0, err
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return 0, fmt.Errorf("rewind verified artifact stream: %w", err)
 	}
 
 	// Step 1.5: Refuse to flash the inactive slot unless uboot.dat confirms the
@@ -193,9 +257,9 @@ func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *Relea
 
 	// Step 2: Always target the inactive slot; never write to ActiveSlot.
 	targetSlot := cfg.ActiveSlot.Other()
-	targetPath := cfg.SlotBPath
+	targetPath := filepath.Clean(cfg.SlotBPath)
 	if targetSlot == SlotA {
-		targetPath = cfg.SlotAPath
+		targetPath = filepath.Clean(cfg.SlotAPath)
 	}
 
 	maxImageBytes := cfg.MaxImageBytes
@@ -203,18 +267,11 @@ func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *Relea
 		maxImageBytes = DefaultMaxRootfsBytes
 	}
 
-	// Step 3: Decompress gzippedRootfs with a strict size cap, stream to target,
-	// compute SHA-384 while writing, and fsync.
-	written, writtenDigest, err := flashAndVerifySlot(ctx, targetPath, gzippedRootfs, maxImageBytes)
-	if err != nil {
-		return 0, err
-	}
-	if written == 0 {
-		return 0, fmt.Errorf("%w: decompressed rootfs image is empty", ErrInvalidManifest)
-	}
-
-	// Step 4: Read back written bytes and confirm SHA-384 matches before switching.
-	if err := verifySlotReadBack(ctx, targetPath, written, writtenDigest); err != nil {
+	// Steps 3 & 4: Verify exact compressed bytes against manifest.SizeBytes and
+	// manifest.SHA384Hex in the same pass as decompression with a strict size cap,
+	// stream to target, fsync, evict page cache, seek back to 0, and verify
+	// read-back SHA-384 directly on the already-opened target FD.
+	if err := flashAndVerifySlot(ctx, targetPath, src, maxImageBytes, manifest.SizeBytes, wantDigest); err != nil {
 		return 0, err
 	}
 
@@ -260,10 +317,40 @@ func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *Relea
 	return targetSlot, nil
 }
 
-func flashAndVerifySlot(ctx context.Context, targetPath string, gzippedRootfs []byte, maxImageBytes int64) (int64, []byte, error) {
-	gz, err := gzip.NewReader(bytes.NewReader(gzippedRootfs))
+type byteCountWriter struct {
+	n int64
+}
+
+func (c *byteCountWriter) Write(p []byte) (int, error) {
+	c.n += int64(len(p))
+	return len(p), nil
+}
+
+func flashAndVerifySlot(
+	ctx context.Context,
+	targetPath string,
+	src io.Reader,
+	maxImageBytes int64,
+	wantCompressedSize int64,
+	wantCompressedDigest []byte,
+) error {
+	if src == nil {
+		return fmt.Errorf("%w: artifact reader is nil", ErrInvalidManifest)
+	}
+	if wantCompressedSize < 0 || wantCompressedSize > MaxArtifactBytes || len(wantCompressedDigest) != sha512.Size384 {
+		return fmt.Errorf("%w: invalid compressed artifact digest parameters", ErrInvalidManifest)
+	}
+
+	compressedHasher := sha512.New384()
+	var compressedCounter byteCountWriter
+	compressedTee := io.TeeReader(
+		io.LimitReader(src, wantCompressedSize+1),
+		io.MultiWriter(compressedHasher, &compressedCounter),
+	)
+
+	gz, err := gzip.NewReader(compressedTee)
 	if err != nil {
-		return 0, nil, fmt.Errorf("open gzip rootfs: %w", err)
+		return fmt.Errorf("open gzip rootfs: %w", err)
 	}
 	gzClosed := false
 	defer func() {
@@ -273,9 +360,15 @@ func flashAndVerifySlot(ctx context.Context, targetPath string, gzippedRootfs []
 		}
 	}()
 
-	targetFile, err := os.OpenFile(targetPath, os.O_RDWR|os.O_CREATE, 0o600)
+	targetPath = filepath.Clean(targetPath)
+	isDevPath := strings.HasPrefix(targetPath, "/dev/")
+	openFlags := os.O_RDWR | syscall.O_NOFOLLOW
+	if !isDevPath {
+		openFlags |= os.O_CREATE
+	}
+	targetFile, err := os.OpenFile(targetPath, openFlags, 0o600)
 	if err != nil {
-		return 0, nil, fmt.Errorf("open target slot: %w", err)
+		return fmt.Errorf("open target slot: %w", err)
 	}
 	targetClosed := false
 	defer func() {
@@ -287,7 +380,14 @@ func flashAndVerifySlot(ctx context.Context, targetPath string, gzippedRootfs []
 
 	stat, err := targetFile.Stat()
 	if err != nil {
-		return 0, nil, fmt.Errorf("stat target slot: %w", err)
+		return fmt.Errorf("stat target slot: %w", err)
+	}
+	if isDevPath {
+		if stat.Mode()&os.ModeDevice == 0 || stat.Mode()&os.ModeCharDevice != 0 {
+			return fmt.Errorf("%w: target path %q is not a block device", ErrInvalidABConfig, targetPath)
+		}
+	} else if !stat.Mode().IsRegular() {
+		return fmt.Errorf("%w: target path %q must be a regular file", ErrInvalidABConfig, targetPath)
 	}
 
 	limited := io.LimitReader(gz, maxImageBytes+1)
@@ -297,17 +397,17 @@ func flashAndVerifySlot(ctx context.Context, targetPath string, gzippedRootfs []
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return 0, nil, err
+			return err
 		}
 		n, readErr := limited.Read(buf)
 		if n > 0 {
 			written += int64(n)
 			if written > maxImageBytes {
-				return 0, nil, fmt.Errorf("%w: exceeded %d bytes", ErrImageTooLarge, maxImageBytes)
+				return fmt.Errorf("%w: exceeded %d bytes", ErrImageTooLarge, maxImageBytes)
 			}
 			chunk := buf[:n]
 			if _, writeErr := targetFile.Write(chunk); writeErr != nil {
-				return 0, nil, fmt.Errorf("write target slot: %w", writeErr)
+				return fmt.Errorf("write target slot: %w", writeErr)
 			}
 			// hash.Hash.Write never returns an error.
 			_, _ = hasher.Write(chunk)
@@ -316,30 +416,60 @@ func flashAndVerifySlot(ctx context.Context, targetPath string, gzippedRootfs []
 			break
 		}
 		if readErr != nil {
-			return 0, nil, fmt.Errorf("decompress gzip rootfs: %w", readErr)
+			if compressedCounter.n > wantCompressedSize {
+				return fmt.Errorf("%w: %w: compressed stream exceeded manifest size %d bytes", ErrArtifactTooLarge, ErrSizeMismatch, wantCompressedSize)
+			}
+			return fmt.Errorf("decompress gzip rootfs: %w", readErr)
 		}
 	}
 
 	gzClosed = true
 	if err := gz.Close(); err != nil {
-		return 0, nil, fmt.Errorf("verify gzip trailer: %w", err)
+		return fmt.Errorf("verify gzip trailer: %w", err)
+	}
+	// Drain any remaining bytes up to wantCompressedSize+1 so the compressed
+	// byte count and SHA-384 digest cover the full input stream.
+	if _, err := io.Copy(io.Discard, compressedTee); err != nil {
+		return fmt.Errorf("drain compressed rootfs stream: %w", err)
+	}
+	if compressedCounter.n > wantCompressedSize {
+		return fmt.Errorf("%w: %w: compressed stream exceeded manifest size %d bytes", ErrArtifactTooLarge, ErrSizeMismatch, wantCompressedSize)
+	}
+	if compressedCounter.n != wantCompressedSize {
+		return fmt.Errorf("%w: got %d compressed bytes, manifest expects %d", ErrSizeMismatch, compressedCounter.n, wantCompressedSize)
+	}
+	if subtle.ConstantTimeCompare(compressedHasher.Sum(nil), wantCompressedDigest) != 1 {
+		return ErrHashMismatch
+	}
+	if written == 0 {
+		return fmt.Errorf("%w: decompressed rootfs image is empty", ErrInvalidManifest)
 	}
 
 	if stat.Mode().IsRegular() {
 		if err := targetFile.Truncate(written); err != nil {
-			return 0, nil, fmt.Errorf("truncate target slot image: %w", err)
+			return fmt.Errorf("truncate target slot image: %w", err)
 		}
 	}
 
 	if err := targetFile.Sync(); err != nil {
-		return 0, nil, fmt.Errorf("fsync target slot: %w", err)
+		return fmt.Errorf("fsync target slot: %w", err)
+	}
+
+	// Single-FD read-back: drop page cache on the already-opened target FD,
+	// seek back to offset 0, and verify SHA-384 without reopening by path.
+	dropPageCache(targetFile, written)
+	if _, err := targetFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek target slot for read-back: %w", err)
+	}
+	if err := verifySlotReadBackFD(ctx, targetFile, written, hasher.Sum(nil)); err != nil {
+		return err
 	}
 
 	targetClosed = true
 	if err := targetFile.Close(); err != nil {
-		return 0, nil, fmt.Errorf("close target slot: %w", err)
+		return fmt.Errorf("close target slot: %w", err)
 	}
-	return written, hasher.Sum(nil), nil
+	return nil
 }
 
 func dropPageCache(f *os.File, length int64) {
@@ -364,18 +494,7 @@ func dropPageCache(f *os.File, length int64) {
 	})
 }
 
-func verifySlotReadBack(ctx context.Context, targetPath string, written int64, wantDigest []byte) error {
-	f, err := os.Open(targetPath)
-	if err != nil {
-		return fmt.Errorf("reopen target slot for read-back: %w", err)
-	}
-	defer func() {
-		// Read-only handle; close error cannot affect verified digest.
-		_ = f.Close()
-	}()
-
-	dropPageCache(f, written)
-
+func verifySlotReadBackFD(ctx context.Context, f *os.File, written int64, wantDigest []byte) error {
 	hasher := sha512.New384()
 	buf := make([]byte, abCopyBufSize)
 	remaining := written

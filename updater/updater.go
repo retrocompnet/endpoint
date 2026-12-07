@@ -31,6 +31,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -266,6 +267,9 @@ func compareVersions(manifestVersion, currentVersion string) (int, bool) {
 }
 
 func checkReleaseVersion(manifestVersion, baselineVersion, label string) (upToDate bool, err error) {
+	if strings.TrimSpace(manifestVersion) == "" {
+		return false, fmt.Errorf("%w: empty manifest version", ErrInvalidManifest)
+	}
 	if baselineVersion == "" {
 		return false, nil
 	}
@@ -289,14 +293,15 @@ func checkOnce(client *http.Client, url string) (GithubReleaseResult, error) {
 }
 
 func checkOnceContext(ctx context.Context, client *http.Client, url string) (GithubReleaseResult, error) {
-	if client == nil {
-		client = &http.Client{Timeout: httpClientTimeout}
+	if err := validateDownloadURL(url, url); err != nil {
+		return GithubReleaseResult{}, err
 	}
+	safeClient := newSafeHTTPClient(client, url, httpClientTimeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return GithubReleaseResult{}, fmt.Errorf("create release request: %w", err)
 	}
-	resp, err := client.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return GithubReleaseResult{}, fmt.Errorf("fetch latest release: %w", err)
 	}
@@ -326,11 +331,8 @@ type resolvedRelease struct {
 	upToDate    bool
 }
 
-func updaterClients(configured *http.Client) (metaClient, artifactClient *http.Client) {
-	if configured != nil {
-		return configured, configured
-	}
-	return &http.Client{Timeout: httpClientTimeout}, &http.Client{Timeout: artifactClientTimeout}
+func updaterClients(configured *http.Client, baseURL string) (metaClient, artifactClient *http.Client) {
+	return newSafeHTTPClient(configured, baseURL, httpClientTimeout), newSafeHTTPClient(configured, baseURL, artifactClientTimeout)
 }
 
 // resolveRelease fetches release metadata from cfg.ReleaseURL, locates and
@@ -344,6 +346,12 @@ func resolveRelease(ctx context.Context, client *http.Client, cfg Config, skipVe
 	}
 	if cfg.ReleaseURL == "" {
 		return nil, fmt.Errorf("%w: release URL is required", ErrInvalidManifest)
+	}
+	if cfg.AutoApply && strings.TrimSpace(cfg.CurrentVersion) == "" {
+		return nil, fmt.Errorf("%w: CurrentVersion is required when AutoApply is enabled", ErrVersionRollback)
+	}
+	if err := validateDownloadURL(cfg.ReleaseURL, cfg.ReleaseURL); err != nil {
+		return nil, err
 	}
 
 	release, err := checkOnceContext(ctx, client, cfg.ReleaseURL)
@@ -365,6 +373,9 @@ func resolveRelease(ctx context.Context, client *http.Client, cfg Config, skipVe
 	}
 	if manifestURL == "" {
 		return nil, fmt.Errorf("%w: release %q missing manifest asset %q", ErrInvalidManifest, release.TagName, manifestName)
+	}
+	if err := validateDownloadURL(cfg.ReleaseURL, manifestURL); err != nil {
+		return nil, err
 	}
 
 	rawManifest, err := fetchCapped(ctx, client, manifestURL, MaxManifestBytes, ErrManifestTooLarge)
@@ -416,6 +427,9 @@ func resolveRelease(ctx context.Context, client *http.Client, cfg Config, skipVe
 	if artifactURL == "" {
 		return nil, fmt.Errorf("%w: release %q missing artifact asset %q", ErrInvalidManifest, release.TagName, manifest.ArtifactName)
 	}
+	if err := validateDownloadURL(cfg.ReleaseURL, artifactURL); err != nil {
+		return nil, err
+	}
 
 	return &resolvedRelease{
 		manifest:    manifest,
@@ -427,8 +441,9 @@ func resolveRelease(ctx context.Context, client *http.Client, cfg Config, skipVe
 // CheckAndStageRelease queries cfg.ReleaseURL, strictly parses and verifies
 // release-manifest.json FIRST, skips downloading when manifest.Version already
 // matches cfg.CurrentVersion (returning manifest, "", nil), selects the exact
-// asset matching manifest.ArtifactName, verifies its SHA-384 digest and size,
-// and stages it atomically to <cfg.StagingDir>/endpoint.staged.
+// asset matching manifest.ArtifactName, streams it to disk capped at
+// manifest.SizeBytes while verifying its SHA-384 digest and size, and stages it
+// atomically to <cfg.StagingDir>/endpoint.staged.
 func CheckAndStageRelease(ctx context.Context, cfg Config) (*ReleaseManifest, string, error) {
 	return checkAndStageRelease(ctx, cfg, "")
 }
@@ -440,7 +455,7 @@ func checkAndStageRelease(ctx context.Context, cfg Config, lastStagedVersion str
 	if cfg.ReleaseURL == "" || cfg.StagingDir == "" {
 		return nil, "", fmt.Errorf("%w: release URL and staging directory are required", ErrInvalidManifest)
 	}
-	metaClient, artifactClient := updaterClients(cfg.Client)
+	metaClient, artifactClient := updaterClients(cfg.Client, cfg.ReleaseURL)
 
 	resolved, err := resolveRelease(ctx, metaClient, cfg, lastStagedVersion)
 	if err != nil {
@@ -450,15 +465,16 @@ func checkAndStageRelease(ctx context.Context, cfg Config, lastStagedVersion str
 		return resolved.manifest, "", nil
 	}
 
-	artifact, err := fetchCapped(ctx, artifactClient, resolved.artifactURL, MaxArtifactBytes, ErrArtifactTooLarge)
+	tmpPath, written, gotDigest, err := fetchCappedToFile(ctx, artifactClient, resolved.artifactURL, resolved.manifest.SizeBytes, cfg.StagingDir)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := verifyArtifactDigest(resolved.manifest, resolved.wantDigest, artifact); err != nil {
+	if err := verifyDownloadedArtifact(resolved.manifest, resolved.wantDigest, written, gotDigest); err != nil {
+		_ = os.Remove(tmpPath)
 		return nil, "", err
 	}
 
-	stagedPath, err := writeStagedAtomically(cfg.StagingDir, artifact)
+	stagedPath, err := promoteTempToStaged(cfg.StagingDir, tmpPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -470,10 +486,12 @@ func checkAndStageRelease(ctx context.Context, cfg Config, lastStagedVersion str
 
 // CheckAndApplyABRelease queries cfg.ReleaseURL, strictly parses and verifies
 // release-manifest.json under CRYPTO_SUITE_VERSION_V1, skips download/flash if
-// manifest.Version matches cfg.CurrentVersion or lastAppliedVersion, downloads
-// the manifest-selected gzipped rootfs image, and flashes the inactive A/B
-// partition via ApplySignedABUpdate (including read-back SHA-384 verification
-// and atomic uboot.dat switch).
+// manifest.Version matches cfg.CurrentVersion or lastAppliedVersion, verifies
+// uboot.dat confirms BootCounter == 0 && ActiveSlot == abCfg.ActiveSlot BEFORE
+// downloading, streams the manifest-selected gzipped rootfs image to a 0600
+// temp file capped at manifest.SizeBytes, and flashes the inactive A/B
+// partition via ApplySignedABUpdateFromFile (including single-FD read-back
+// SHA-384 verification and atomic uboot.dat switch).
 //
 // When already up to date, it returns (manifest, 0, false, nil) without
 // downloading the artifact or touching any slot or uboot.dat.
@@ -490,7 +508,13 @@ func CheckAndApplyABRelease(
 	if cfg.ReleaseURL == "" {
 		return nil, 0, false, fmt.Errorf("%w: release URL is required", ErrInvalidManifest)
 	}
-	metaClient, artifactClient := updaterClients(cfg.Client)
+	if strings.TrimSpace(cfg.StagingDir) == "" {
+		return nil, 0, false, fmt.Errorf("%w: staging directory is required for A/B auto-apply", ErrInvalidManifest)
+	}
+	if strings.TrimSpace(cfg.CurrentVersion) == "" {
+		return nil, 0, false, fmt.Errorf("%w: CurrentVersion is required for A/B auto-apply", ErrVersionRollback)
+	}
+	metaClient, artifactClient := updaterClients(cfg.Client, cfg.ReleaseURL)
 
 	resolved, err := resolveRelease(ctx, metaClient, cfg, lastAppliedVersion)
 	if err != nil {
@@ -514,12 +538,33 @@ func CheckAndApplyABRelease(
 		return nil, 0, false, err
 	}
 
-	artifact, err := fetchCapped(ctx, artifactClient, resolved.artifactURL, MaxArtifactBytes, ErrArtifactTooLarge)
+	// Confirm the running boot is verified (BootCounter == 0 && ActiveSlot ==
+	// abCfg.ActiveSlot) BEFORE downloading a potentially large rootfs artifact.
+	ubootMu.Lock()
+	preState, ubootErr := ReadUbootDat(abCfg.UbootDatPath)
+	ubootMu.Unlock()
+	if ubootErr != nil {
+		return nil, 0, false, fmt.Errorf("%w: %w", ErrUnconfirmedBoot, ubootErr)
+	}
+	if preState.BootCounter != 0 || preState.ActiveSlot != abCfg.ActiveSlot {
+		return nil, 0, false, fmt.Errorf("%w: uboot.dat has active_slot=%s boot_counter=%d, running slot=%s",
+			ErrUnconfirmedBoot, preState.ActiveSlot, preState.BootCounter, abCfg.ActiveSlot)
+	}
+
+	tmpPath, written, gotDigest, err := fetchCappedToFile(ctx, artifactClient, resolved.artifactURL, resolved.manifest.SizeBytes, cfg.StagingDir)
 	if err != nil {
 		return nil, 0, false, err
 	}
+	defer func() {
+		// Best-effort removal of downloaded temp artifact after flash/error.
+		_ = os.Remove(tmpPath)
+	}()
 
-	targetSlot, err := ApplySignedABUpdate(ctx, abCfg, resolved.manifest, artifact)
+	if err := verifyDownloadedArtifact(resolved.manifest, resolved.wantDigest, written, gotDigest); err != nil {
+		return nil, 0, false, err
+	}
+
+	targetSlot, err := ApplySignedABUpdateFromFile(ctx, abCfg, resolved.manifest, tmpPath)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -598,7 +643,7 @@ func Run(ctx context.Context, cfg Config) error {
 //
 // Deprecated: Use Run with a pinned CRYPTO_SUITE_VERSION_V1 Verifier instead.
 func Updater() {
-	client := &http.Client{Timeout: httpClientTimeout}
+	client := newSafeHTTPClient(nil, *Flag_UpdateUrl, httpClientTimeout)
 
 	for {
 		release, err := checkOnce(client, *Flag_UpdateUrl)

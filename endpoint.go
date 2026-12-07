@@ -36,10 +36,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,7 +113,8 @@ const (
 	// RcnEndpointVersion is the reported endpoint daemon version.
 	RcnEndpointVersion = "0.0.1"
 
-	httpShutdownTimeout = 5 * time.Second
+	httpShutdownTimeout   = 5 * time.Second
+	wgBridgePruneInterval = time.Minute
 )
 
 type endpointConfig struct {
@@ -134,6 +138,7 @@ type endpointConfig struct {
 	dnsReady         chan<- string
 	stunAddr         string
 	stunInterval     time.Duration
+	stunDiscoverFn   func(ctx context.Context, addr string) (netip.AddrPort, error)
 	relayAddr        string
 	tlsCA            string
 	tlsCert          string
@@ -196,43 +201,255 @@ func buildCoordDialOption(cfg endpointConfig) (grpc.DialOption, error) {
 	return grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)), nil
 }
 
-var overlayClientSubnets = []netip.Prefix{
-	netip.MustParsePrefix("10.253.0.0/16"),
-	netip.MustParsePrefix("10.128.0.0/10"),
-	netip.MustParsePrefix("10.254.0.0/16"),
-}
+var (
+	mgmtOverlayPrefix = netip.MustParsePrefix("10.253.0.0/16")
 
-func isOverlayClientAddr(remoteAddr string) bool {
+	overlayClientSubnets = []netip.Prefix{
+		netip.MustParsePrefix("10.253.0.0/16"),
+		netip.MustParsePrefix("10.128.0.0/10"),
+		netip.MustParsePrefix("10.254.0.0/16"),
+	}
+
+	rfc1918LANSubnets = []netip.Prefix{
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+	}
+
+	ipv6TrustedLANSubnets = []netip.Prefix{
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+	}
+)
+
+func parseRemoteAddr(remoteAddr string) (netip.Addr, bool) {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return netip.Addr{}, false
+	}
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
-		host = remoteAddr
+		host = strings.TrimPrefix(strings.TrimSuffix(remoteAddr, "]"), "[")
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap().WithZone(""), true
+}
+
+func isTrustedLANAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return false
 	}
-	addr = addr.Unmap()
-	if !addr.Is4() {
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() {
+		return true
+	}
+	if addr.Is4() {
+		for _, overlay := range overlayClientSubnets {
+			if overlay.Contains(addr) {
+				return false
+			}
+		}
+		for _, lan := range rfc1918LANSubnets {
+			if lan.Contains(addr) {
+				return true
+			}
+		}
 		return false
 	}
-	for _, prefix := range overlayClientSubnets {
-		if prefix.Contains(addr) {
+	for _, lan6 := range ipv6TrustedLANSubnets {
+		if lan6.Contains(addr) {
 			return true
 		}
 	}
 	return false
 }
 
-func overlayAccessMiddleware(next http.Handler) http.Handler {
+func isTrustedLANClientAddr(remoteAddr string) bool {
+	addr, ok := parseRemoteAddr(remoteAddr)
+	if !ok {
+		return false
+	}
+	return isTrustedLANAddr(addr)
+}
+
+func parseHostHeaderHostname(hostHeader string) (string, bool) {
+	hostHeader = strings.TrimSpace(hostHeader)
+	if hostHeader == "" {
+		return "", false
+	}
+	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
+		if h == "" || port == "" {
+			return "", false
+		}
+		p, pErr := strconv.Atoi(port)
+		if pErr != nil || p < 1 || p > 65535 {
+			return "", false
+		}
+		return h, true
+	}
+	if strings.HasPrefix(hostHeader, "[") && strings.HasSuffix(hostHeader, "]") {
+		inner := hostHeader[1 : len(hostHeader)-1]
+		if _, err := netip.ParseAddr(inner); err == nil {
+			return inner, true
+		}
+		return "", false
+	}
+	if strings.ContainsAny(hostHeader, ":/ \t\r\n") {
+		return "", false
+	}
+	return hostHeader, true
+}
+
+func isValidDNSNameChars(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") || strings.Contains(name, "..") {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllowedHostHeader(hostHeader string) bool {
+	host, ok := parseHostHeaderHostname(hostHeader)
+	if !ok {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	lower := strings.TrimSuffix(strings.ToLower(host), ".")
+	if !isValidDNSNameChars(lower) {
+		return false
+	}
+	if lower == "localhost" {
+		return true
+	}
+	if strings.HasSuffix(lower, ".local") && len(lower) > len(".local") {
+		return true
+	}
+	if strings.HasSuffix(lower, ".i.retrocomp.network") && len(lower) > len(".i.retrocomp.network") {
+		return true
+	}
+	return false
+}
+
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
+func canonicalHostPort(hostport, scheme string) string {
+	hostport = strings.ToLower(strings.TrimSpace(hostport))
+	h, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return strings.TrimSuffix(hostport, ".")
+	}
+	h = strings.TrimSuffix(h, ".")
+	isDefault := (scheme == "http" && port == "80") || (scheme == "https" && port == "443")
+	if isDefault {
+		if strings.Contains(h, ":") {
+			return "[" + h + "]"
+		}
+		return h
+	}
+	return net.JoinHostPort(h, port)
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func checkCSRFHeaders(r *http.Request) bool {
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+			return false
+		}
+	}
+
+	reqScheme := requestScheme(r)
+	reqHost := canonicalHostPort(r.Host, reqScheme)
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Scheme, reqScheme) || u.Host == "" {
+			return false
+		}
+		if canonicalHostPort(u.Host, reqScheme) != reqHost {
+			return false
+		}
+		return true
+	}
+
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		u, err := url.Parse(referer)
+		if err != nil || !strings.EqualFold(u.Scheme, reqScheme) || u.Host == "" {
+			return false
+		}
+		if canonicalHostPort(u.Host, reqScheme) != reqHost {
+			return false
+		}
+	}
+	return true
+}
+
+func hasHTMXOrSameOriginHeader(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("HX-Request")), "true") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin")
+}
+
+func accessControlMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isOverlayClientAddr(r.RemoteAddr) {
+		addr, ok := parseRemoteAddr(r.RemoteAddr)
+		if !ok {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if !isTrustedLANAddr(addr) {
+			isMgmtOverlay := mgmtOverlayPrefix.Contains(addr)
 			allowedMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
 			allowedPath := r.URL.Path == "/metrics" || r.URL.Path == "/api/v1/health"
-			if !allowedMethod || !allowedPath {
+			if !isMgmtOverlay || !allowedMethod || !allowedPath {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
 		}
+
+		if !isAllowedHostHeader(r.Host) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+
+		if isMutatingMethod(r.Method) {
+			if !checkCSRFHeaders(r) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			cleanPath := path.Clean(r.URL.Path)
+			if strings.HasPrefix(r.URL.Path, "/ui/") || strings.HasPrefix(cleanPath, "/ui/") {
+				if !hasHTMXOrSameOriginHeader(r) {
+					http.Error(w, "forbidden", http.StatusForbidden)
+					return
+				}
+			}
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }
@@ -259,14 +476,12 @@ type routerDeps struct {
 	onSettingsChanged  func(mgmtIP, lanMode, dnsZone string)
 }
 
-func newRouter(deps routerDeps) *mux.Router {
+func newRouter(deps routerDeps) http.Handler {
 	router := mux.NewRouter()
 	router.PathPrefix("/static/").Handler(
 		http.FileServer(http.FS(statics)))
 	router.Handle("/favicon.ico",
 		http.RedirectHandler("/static/images/favicon.ico", http.StatusFound))
-	router.Use(overlayAccessMiddleware, loggingMiddleware)
-	router.NotFoundHandler = overlayAccessMiddleware(http.NotFoundHandler())
 
 	natMu := deps.natMu
 	if natMu == nil {
@@ -321,7 +536,7 @@ func newRouter(deps routerDeps) *mux.Router {
 				func() {
 					dnsMu.Lock()
 					defer dnsMu.Unlock()
-					deps.dnsZone.SetAuthoritativeZone(norm)
+					deps.dnsZone.ReplaceAuthoritativeZone(norm)
 					dashboardHandler.SetDNSZone(deps.dnsZone, norm)
 					apiHandler.SetDNSZone(deps.dnsZone, norm)
 					if recs, loadErr := controllers.LoadDNSRecords(deps.database); loadErr != nil {
@@ -366,7 +581,7 @@ func newRouter(deps routerDeps) *mux.Router {
 
 	router.PathPrefix("/api/v1/").Handler(apiHandler)
 	router.Handle("/metrics", metricsHandler)
-	return router
+	return accessControlMiddleware(loggingMiddleware(router))
 }
 
 func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
@@ -392,8 +607,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	}
 
 	if cfg.dataPath != "" {
-		if err := os.MkdirAll(cfg.dataPath, 0o755); err != nil {
+		if err := os.MkdirAll(cfg.dataPath, 0o700); err != nil {
 			return fmt.Errorf("create data directory %q: %w", cfg.dataPath, err)
+		}
+		if err := os.Chmod(cfg.dataPath, 0o700); err != nil {
+			return fmt.Errorf("chmod data directory %q: %w", cfg.dataPath, err)
 		}
 	}
 
@@ -612,8 +830,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		}
 
 		var (
-			relayPeersMu    sync.Mutex
-			knownRelayPeers = make(map[[32]byte]struct{})
+			relayPeersMu      sync.Mutex
+			knownRelayPeers   = make(map[[32]byte]struct{})
+			wgBridgeReapplyCh chan struct{}
 		)
 		if cfg.relayAddr != "" {
 			relayFallback, err = traversal.NewRelayFallback(traversal.RelayConfig{
@@ -623,6 +842,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			if err != nil {
 				return fmt.Errorf("initialize blind relay fallback: %w", err)
 			}
+			wgBridgeReapplyCh = make(chan struct{}, 1)
 			wgBridge, err = traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
 				WGLocalAddr:  fmt.Sprintf("127.0.0.1:%d", wgListenPort),
 				SendViaRelay: relayFallback.SendViaRelay,
@@ -630,17 +850,30 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 					ks := keySyncerRef.Load()
 					return ks != nil && ks.IsAuthorizedPeer(peerWGPub)
 				},
+				OnEvictedLocked: func(peers [][32]byte) {
+					for _, pub := range peers {
+						relayFallback.RemovePeer(pub)
+					}
+				},
+				OnEvicted: func(_ [][32]byte) {
+					select {
+					case wgBridgeReapplyCh <- struct{}{}:
+					default:
+					}
+				},
 			})
 			if err != nil {
 				return fmt.Errorf("initialize local WireGuard relay bridge: %w", err)
 			}
 			syncerCfg.EndpointOverride = func(peer wireguard.PeerConfig) []string {
-				if relayFallback.PathFor(peer.PublicKey) != traversal.PathBlindRelay {
-					return nil
-				}
-				ep, ensureErr := wgBridge.EnsurePeerForVerifiedTable(peer.PublicKey)
+				ep, ok, ensureErr := wgBridge.EnsurePeerForVerifiedTableIf(peer.PublicKey, func() bool {
+					return relayFallback.PathFor(peer.PublicKey) == traversal.PathBlindRelay
+				})
 				if ensureErr != nil {
 					logger.Warn("ensure local WireGuard relay bridge", "node_id", peer.NodeID, "err", ensureErr)
+					return nil
+				}
+				if !ok {
 					return nil
 				}
 				return []string{ep}
@@ -700,14 +933,18 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 					}
 					_, sendErr := relayFallback.SendToPeer(peerWGPub, directAddr, directSend, pkt)
 					newMode := relayFallback.PathFor(peerWGPub)
-					if newMode != prevMode {
-						if newMode == traversal.PathDirect && wgBridge != nil {
-							wgBridge.RemovePeer(peerWGPub)
+					needReapply := newMode != prevMode
+					if newMode == traversal.PathBlindRelay && wgBridge != nil {
+						wgBridge.TouchPeer(peerWGPub)
+						if _, hasBridge := wgBridge.PeerEndpoint(peerWGPub); !hasBridge {
+							needReapply = true
 						}
-						if s != nil {
-							if reapplyErr := s.ReapplyPeers(); reapplyErr != nil {
-								logger.Warn("reapply WireGuard peer endpoints after path switch", "err", reapplyErr)
-							}
+					} else if newMode != prevMode && newMode == traversal.PathDirect && wgBridge != nil {
+						wgBridge.RemovePeer(peerWGPub)
+					}
+					if needReapply && s != nil {
+						if reapplyErr := s.ReapplyPeers(); reapplyErr != nil {
+							logger.Warn("reapply WireGuard peer endpoints after path switch", "err", reapplyErr)
 						}
 					}
 					return sendErr
@@ -838,6 +1075,34 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			logger.Info("started blind relay fallback", "relay_addr", cfg.relayAddr)
 		}
 
+		if wgBridge != nil {
+			syncWG.Add(1)
+			go func() {
+				defer syncWG.Done()
+				ticker := time.NewTicker(wgBridgePruneInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-runCtx.Done():
+						return
+					case <-ticker.C:
+						if evicted := wgBridge.PruneIdle(); evicted > 0 {
+							logger.Info("pruned idle WireGuard relay bridge sockets", "evicted", evicted)
+						}
+					case <-wgBridgeReapplyCh:
+						if runCtx.Err() != nil {
+							return
+						}
+						if ks := keySyncerRef.Load(); ks != nil {
+							if reapplyErr := ks.ReapplyPeers(); reapplyErr != nil {
+								logger.Warn("reapply WireGuard peer endpoints after relay bridge eviction", "err", reapplyErr)
+							}
+						}
+					}
+				}
+			}()
+		}
+
 		logger.Info("started coordination keytable syncer",
 			"coord_addr", cfg.coordAddr,
 			"coord_key_id", pubKey.KeyID,
@@ -867,6 +1132,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			CoordClient:    coordClient,
 			Interval:       cfg.stunInterval,
 			AdvertisedPort: wgListenPort,
+			DiscoverFn:     cfg.stunDiscoverFn,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize STUN underlay refresher: %w", err)

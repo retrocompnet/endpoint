@@ -26,6 +26,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"math"
 	mathrand "math/rand/v2"
 	"net"
 	"os"
@@ -68,6 +69,7 @@ func testWGKey(seed byte) [keytable.WGKeySize]byte {
 	for i := range k {
 		k[i] = seed + byte(i*7+1)
 	}
+	k[keytable.WGKeySize-1] &= 0x7f
 	return k
 }
 
@@ -336,10 +338,11 @@ func TestDaemon_UnknownRevokedAntiReplayAndPurge(t *testing.T) {
 	)
 
 	dA, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:  peerA.wgPub,
-		SelfMLKEM:  peerA.kp,
-		PendingTTL: 10 * time.Second,
-		Now:        clk.Now,
+		SelfWGPub:                    peerA.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerA.kp,
+		PendingTTL:                   10 * time.Second,
+		Now:                          clk.Now,
 		OnPSKUpdated: func(_ [32]byte, psk [32]byte) {
 			muA.Lock()
 			updatedA++
@@ -351,10 +354,11 @@ func TestDaemon_UnknownRevokedAntiReplayAndPurge(t *testing.T) {
 		t.Fatalf("New(A) error: %v", err)
 	}
 	dB, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:  peerB.wgPub,
-		SelfMLKEM:  peerB.kp,
-		PendingTTL: 10 * time.Second,
-		Now:        clk.Now,
+		SelfWGPub:                    peerB.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerB.kp,
+		PendingTTL:                   10 * time.Second,
+		Now:                          clk.Now,
 		OnPSKUpdated: func(_ [32]byte, psk [32]byte) {
 			muB.Lock()
 			updatedB++
@@ -422,8 +426,8 @@ func TestDaemon_UnknownRevokedAntiReplayAndPurge(t *testing.T) {
 	}
 	wrongEpoch := append([]byte(nil), respPkt...)
 	binary.BigEndian.PutUint64(wrongEpoch[8:16], 6)
-	if _, err := dA.HandlePacket(wrongEpoch, nil); !errors.Is(err, pqdaemon.ErrNoPendingSession) {
-		t.Errorf("dA.HandlePacket(wrong Epoch) error = %v, want %v", err, pqdaemon.ErrNoPendingSession)
+	if _, err := dA.HandlePacket(wrongEpoch, nil); !errors.Is(err, pqdaemon.ErrInvalidEpoch) {
+		t.Errorf("dA.HandlePacket(wrong Epoch) error = %v, want %v", err, pqdaemon.ErrInvalidEpoch)
 	}
 
 	// Legitimate response still succeeds.
@@ -545,19 +549,21 @@ func TestTwoDaemonLiveUDPRotation(t *testing.T) {
 
 	const rotateInterval = 120 * time.Millisecond
 	dA, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:      peerA.wgPub,
-		SelfMLKEM:      peerA.kp,
-		RotateInterval: rotateInterval,
-		AddrResolver:   underlayResolver,
+		SelfWGPub:                    peerA.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerA.kp,
+		RotateInterval:               rotateInterval,
+		AddrResolver:                 underlayResolver,
 	})
 	if err != nil {
 		t.Fatalf("New(A) error: %v", err)
 	}
 	dB, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:      peerB.wgPub,
-		SelfMLKEM:      peerB.kp,
-		RotateInterval: rotateInterval,
-		AddrResolver:   underlayResolver,
+		SelfWGPub:                    peerB.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerB.kp,
+		RotateInterval:               rotateInterval,
+		AddrResolver:                 underlayResolver,
 	})
 	if err != nil {
 		t.Fatalf("New(B) error: %v", err)
@@ -650,10 +656,11 @@ func TestGenerativePQDaemonByzantineUDP(t *testing.T) {
 	for i := range numPeers {
 		fixtures[i] = makePeerFixture(t, uint64(i+1), byte(10+i*11), byte(i+1), "198.51.100."+strconv.Itoa(i+1), 51820)
 		d, err := pqdaemon.New(pqdaemon.Config{
-			SelfWGPub:  fixtures[i].wgPub,
-			SelfMLKEM:  fixtures[i].kp,
-			PendingTTL: 30 * time.Second,
-			Now:        clk.Now,
+			SelfWGPub:                    fixtures[i].wgPub,
+			AllowInsecureUnauthenticated: true,
+			SelfMLKEM:                    fixtures[i].kp,
+			PendingTTL:                   30 * time.Second,
+			Now:                          clk.Now,
 		})
 		if err != nil {
 			t.Fatalf("seed=%d New(%d) error: %v", seed, i, err)
@@ -796,13 +803,15 @@ func TestGenerativePQDaemonByzantineUDP(t *testing.T) {
 				t.Fatalf("seed=%d step=%d HandlePacket(init) error: %v", seed, step, err)
 			}
 			tampered := append([]byte(nil), respPkt...)
+			wantErr := pqdaemon.ErrNoPendingSession
 			if rng.IntN(2) == 0 {
 				tampered[16+rng.IntN(8)] ^= 0x55
 			} else {
 				binary.BigEndian.PutUint64(tampered[8:16], epoch+1)
+				wantErr = pqdaemon.ErrInvalidEpoch
 			}
-			if _, err := daemons[a].HandlePacket(tampered, nil); !errors.Is(err, pqdaemon.ErrNoPendingSession) {
-				t.Fatalf("seed=%d step=%d tampered resp error = %v, want %v", seed, step, err, pqdaemon.ErrNoPendingSession)
+			if _, err := daemons[a].HandlePacket(tampered, nil); !errors.Is(err, wantErr) {
+				t.Fatalf("seed=%d step=%d tampered resp error = %v, want %v", seed, step, err, wantErr)
 			}
 
 		case 5: // Replay a previously captured response (must always be rejected).
@@ -927,9 +936,10 @@ func TestDaemon_OnDemandMLKEMFetchAndCommitmentVerification(t *testing.T) {
 	var fetchCallsB atomic.Int64
 
 	dA, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: peerA.wgPub,
-		SelfMLKEM: peerA.kp,
-		Now:       clk.Now,
+		SelfWGPub:                    peerA.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerA.kp,
+		Now:                          clk.Now,
 		FetchMLKEMKey: func(_ context.Context, nodeID uint64, wgPub [32]byte) ([]byte, error) {
 			fetchCallsA.Add(1)
 			switch nodeID {
@@ -951,9 +961,10 @@ func TestDaemon_OnDemandMLKEMFetchAndCommitmentVerification(t *testing.T) {
 	}
 
 	dB, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: peerB.wgPub,
-		SelfMLKEM: peerB.kp,
-		Now:       clk.Now,
+		SelfWGPub:                    peerB.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerB.kp,
+		Now:                          clk.Now,
 		FetchMLKEMKey: func(_ context.Context, nodeID uint64, _ [32]byte) ([]byte, error) {
 			fetchCallsB.Add(1)
 			switch nodeID {
@@ -1088,11 +1099,12 @@ func TestDaemon_LazyRotationAndOnDemandInboundInit(t *testing.T) {
 	var fetchCallsA atomic.Int64
 
 	dA, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:     peerA.wgPub,
-		SelfMLKEM:     peerA.kp,
-		LazyRotation:  true,
-		ActivePeerTTL: 5 * time.Minute,
-		Now:           clk.Now,
+		SelfWGPub:                    peerA.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerA.kp,
+		LazyRotation:                 true,
+		ActivePeerTTL:                5 * time.Minute,
+		Now:                          clk.Now,
 		SendPacket: func(peerWGPub [32]byte, _ string, _ []byte) error {
 			sentMu.Lock()
 			sentPeers = append(sentPeers, peerWGPub)
@@ -1116,9 +1128,10 @@ func TestDaemon_LazyRotationAndOnDemandInboundInit(t *testing.T) {
 	}
 
 	dC, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: peerC.wgPub,
-		SelfMLKEM: peerC.kp,
-		Now:       clk.Now,
+		SelfWGPub:                    peerC.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerC.kp,
+		Now:                          clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("New(C) error: %v", err)
@@ -1226,12 +1239,13 @@ func TestDaemon_StaggeredRotationDistribution(t *testing.T) {
 
 	var sentCount atomic.Int64
 	d, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:              selfWG,
-		SelfMLKEM:              selfKP,
-		RotateInterval:         rotateInterval,
-		StaggeredRotation:      true,
-		RotationJitterFraction: jitterFrac,
-		Now:                    clk.Now,
+		SelfWGPub:                    selfWG,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    selfKP,
+		RotateInterval:               rotateInterval,
+		StaggeredRotation:            true,
+		RotationJitterFraction:       jitterFrac,
+		Now:                          clk.Now,
 		SendPacket: func(_ [32]byte, _ string, _ []byte) error {
 			sentCount.Add(1)
 			return nil
@@ -1341,17 +1355,19 @@ func TestDaemon_SelfAbsentFromKeyTablePurgesPeers(t *testing.T) {
 	peerB := makePeerFixture(t, 2, 20, 2, "198.51.100.2", 51820)
 
 	dA, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: peerA.wgPub,
-		SelfMLKEM: peerA.kp,
-		Now:       clk.Now,
+		SelfWGPub:                    peerA.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerA.kp,
+		Now:                          clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("New(A) error: %v", err)
 	}
 	dB, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: peerB.wgPub,
-		SelfMLKEM: peerB.kp,
-		Now:       clk.Now,
+		SelfWGPub:                    peerB.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerB.kp,
+		Now:                          clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("New(B) error: %v", err)
@@ -1439,23 +1455,25 @@ func TestDaemon_StaggeredImmediateInitialHandshake(t *testing.T) {
 		jitterFrac     = 0.15
 	)
 	dA, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:              peerA.wgPub,
-		SelfMLKEM:              peerA.kp,
-		RotateInterval:         rotateInterval,
-		StaggeredRotation:      true,
-		RotationJitterFraction: jitterFrac,
-		AddrResolver:           underlayResolver,
+		SelfWGPub:                    peerA.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerA.kp,
+		RotateInterval:               rotateInterval,
+		StaggeredRotation:            true,
+		RotationJitterFraction:       jitterFrac,
+		AddrResolver:                 underlayResolver,
 	})
 	if err != nil {
 		t.Fatalf("New(A) error: %v", err)
 	}
 	dB, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub:              peerB.wgPub,
-		SelfMLKEM:              peerB.kp,
-		RotateInterval:         rotateInterval,
-		StaggeredRotation:      true,
-		RotationJitterFraction: jitterFrac,
-		AddrResolver:           underlayResolver,
+		SelfWGPub:                    peerB.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerB.kp,
+		RotateInterval:               rotateInterval,
+		StaggeredRotation:            true,
+		RotationJitterFraction:       jitterFrac,
+		AddrResolver:                 underlayResolver,
 	})
 	if err != nil {
 		t.Fatalf("New(B) error: %v", err)
@@ -1562,6 +1580,14 @@ func TestDaemon_AuthenticatedHandshakeForgedInitReplayAndRelayedSender(t *testin
 
 	peerA := testPeerFixture{nodeID: 1, wgPub: pubA, kp: kpA, mgmtIP: keytable.IPv4(10, 253, 0, 1), host: "198.51.100.1", port: 51820}
 	peerB := testPeerFixture{nodeID: 2, wgPub: pubB, kp: kpB, mgmtIP: keytable.IPv4(10, 253, 0, 2), host: "198.51.100.2", port: 51820}
+
+	// Omitting SelfWGPriv without AllowInsecureUnauthenticated must fail closed in New.
+	if _, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub: pubA,
+		SelfMLKEM: kpA,
+	}); !errors.Is(err, pqdaemon.ErrInvalidSelfWGPriv) {
+		t.Fatalf("New(missing SelfWGPriv without AllowInsecureUnauthenticated) error = %v, want %v", err, pqdaemon.ErrInvalidSelfWGPriv)
+	}
 
 	// Mismatched SelfWGPriv/SelfWGPub must fail closed in New.
 	if _, err := pqdaemon.New(pqdaemon.Config{
@@ -1689,17 +1715,19 @@ func TestDaemon_InitEpochTieBreakerReplayAndMonotonicUpdateKeyTable(t *testing.T
 	peerB := makePeerFixture(t, 2, 20, 2, "198.51.100.2", 51820)
 
 	dA, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: peerA.wgPub,
-		SelfMLKEM: peerA.kp,
-		Now:       clk.Now,
+		SelfWGPub:                    peerA.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerA.kp,
+		Now:                          clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("New(A) error: %v", err)
 	}
 	dB, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: peerB.wgPub,
-		SelfMLKEM: peerB.kp,
-		Now:       clk.Now,
+		SelfWGPub:                    peerB.wgPub,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    peerB.kp,
+		Now:                          clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("New(B) error: %v", err)
@@ -1888,9 +1916,10 @@ func TestDaemon_MonotonicSlidingAntiReplayWindowAfter300Handshakes(t *testing.T)
 
 	// SessionID == 0 must also be rejected with ErrReplayedInit (verified on an unauthenticated pair).
 	dNoAuthB, err := pqdaemon.New(pqdaemon.Config{
-		SelfWGPub: pubB,
-		SelfMLKEM: kpB,
-		Now:       clk.Now,
+		SelfWGPub:                    pubB,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    kpB,
+		Now:                          clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("New(noAuthB) error: %v", err)
@@ -1910,5 +1939,676 @@ func TestDaemon_MonotonicSlidingAntiReplayWindowAfter300Handshakes(t *testing.T)
 	}
 	if reply, err := dNoAuthB.HandlePacket(zeroSIDPkt, nil); !errors.Is(err, pqdaemon.ErrReplayedInit) || reply != nil {
 		t.Fatalf("dNoAuthB.HandlePacket(SessionID=0) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrReplayedInit)
+	}
+}
+
+func TestDaemon_RejectsMaxUint64SessionIDAndUnverifiableAuthTag(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	privA, pubA, privB, pubB := generateOrderedX25519Pair(t)
+	kpA, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(A) error: %v", err)
+	}
+	kpB, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(B) error: %v", err)
+	}
+
+	peerA := testPeerFixture{nodeID: 1, wgPub: pubA, kp: kpA, mgmtIP: keytable.IPv4(10, 253, 0, 1), host: "198.51.100.1", port: 51820}
+	peerB := testPeerFixture{nodeID: 2, wgPub: pubB, kp: kpB, mgmtIP: keytable.IPv4(10, 253, 0, 2), host: "198.51.100.2", port: 51820}
+
+	// 1. Unauthenticated daemon (no SelfWGPriv, opt-in AllowInsecureUnauthenticated)
+	// MUST reject MaxUint64 / MaxUint64-1 SessionIDs without poisoning the replay
+	// window AND reject FlagAuthenticated packets because it cannot verify their AuthTag.
+	dUnauthA, err := pqdaemon.New(pqdaemon.Config{SelfWGPub: pubA, AllowInsecureUnauthenticated: true, SelfMLKEM: kpA, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New(unauthA) error: %v", err)
+	}
+	dUnauthB, err := pqdaemon.New(pqdaemon.Config{SelfWGPub: pubB, AllowInsecureUnauthenticated: true, SelfMLKEM: kpB, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New(unauthB) error: %v", err)
+	}
+	kt := buildKeyTable(10, peerA.record(), peerB.record())
+	if err := dUnauthA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dUnauthA.UpdateKeyTable() error: %v", err)
+	}
+	if err := dUnauthB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dUnauthB.UpdateKeyTable() error: %v", err)
+	}
+
+	maxSIDPkt, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+		Version:     pqdaemon.ProtocolVersion,
+		Type:        pqdaemon.MsgTypeInit,
+		Epoch:       10,
+		SessionID:   math.MaxUint64,
+		SenderWGPub: pubA,
+	})
+	if err != nil {
+		t.Fatalf("EncodeMessage(MaxUint64) error: %v", err)
+	}
+	if reply, err := dUnauthB.HandlePacket(maxSIDPkt, nil); !errors.Is(err, pqdaemon.ErrReplayedInit) || reply != nil {
+		t.Fatalf("HandlePacket(SessionID=MaxUint64) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrReplayedInit)
+	}
+
+	// Forged FlagAuthenticated packet sent to a daemon without SelfWGPriv must
+	// fail closed with ErrInvalidAuthTag.
+	forgedFlagAuth, err := pqdaemon.EncodeMessage(&pqdaemon.Message{
+		Version:     pqdaemon.ProtocolVersion,
+		Type:        pqdaemon.MsgTypeInit,
+		Flags:       pqdaemon.FlagAuthenticated,
+		Epoch:       10,
+		SessionID:   42,
+		SenderWGPub: pubA,
+		AuthTag:     [pqdaemon.AuthTagSize]byte{0xde, 0xad, 0xbe, 0xef},
+	})
+	if err != nil {
+		t.Fatalf("EncodeMessage(forgedFlagAuth) error: %v", err)
+	}
+	if reply, err := dUnauthB.HandlePacket(forgedFlagAuth, nil); !errors.Is(err, pqdaemon.ErrInvalidAuthTag) || reply != nil {
+		t.Fatalf("HandlePacket(FlagAuthenticated on unauth daemon) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrInvalidAuthTag)
+	}
+
+	// Legitimate handshake MUST still succeed (MaxUint64 did NOT lock out peer A).
+	initPkt, _, err := dUnauthA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dUnauthA.InitiatePeer(B) error: %v", err)
+	}
+	respPkt, err := dUnauthB.HandlePacket(initPkt, nil)
+	if err != nil {
+		t.Fatalf("dUnauthB.HandlePacket(valid init after MaxUint64) error: %v", err)
+	}
+	if _, err := dUnauthA.HandlePacket(respPkt, nil); err != nil {
+		t.Fatalf("dUnauthA.HandlePacket(resp) error: %v", err)
+	}
+
+	// 2. Authenticated daemon (with SelfWGPriv) rejects unauthenticated packets
+	// AND rejects forged AuthTags.
+	dAuthA, err := pqdaemon.New(pqdaemon.Config{SelfWGPub: pubA, SelfWGPriv: privA, SelfMLKEM: kpA, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New(authA) error: %v", err)
+	}
+	dAuthB, err := pqdaemon.New(pqdaemon.Config{SelfWGPub: pubB, SelfWGPriv: privB, SelfMLKEM: kpB, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New(authB) error: %v", err)
+	}
+	if err := dAuthA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dAuthA.UpdateKeyTable() error: %v", err)
+	}
+	if err := dAuthB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dAuthB.UpdateKeyTable() error: %v", err)
+	}
+
+	if reply, err := dAuthB.HandlePacket(initPkt, nil); !errors.Is(err, pqdaemon.ErrInvalidAuthTag) || reply != nil {
+		t.Fatalf("dAuthB.HandlePacket(unauthenticated init) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrInvalidAuthTag)
+	}
+	if reply, err := dAuthB.HandlePacket(forgedFlagAuth, nil); !errors.Is(err, pqdaemon.ErrInvalidAuthTag) || reply != nil {
+		t.Fatalf("dAuthB.HandlePacket(forged AuthTag) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrInvalidAuthTag)
+	}
+}
+
+func TestDaemon_EpochAdvancePurgesPendingAndBlocksStaleResp(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	privA, pubA, privB, pubB := generateOrderedX25519Pair(t)
+	kpA, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(A) error: %v", err)
+	}
+	kpB, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(B) error: %v", err)
+	}
+	peerA := testPeerFixture{nodeID: 1, wgPub: pubA, kp: kpA, mgmtIP: keytable.IPv4(10, 253, 0, 1), host: "198.51.100.1", port: 51820}
+	peerB := testPeerFixture{nodeID: 2, wgPub: pubB, kp: kpB, mgmtIP: keytable.IPv4(10, 253, 0, 2), host: "198.51.100.2", port: 51820}
+
+	var (
+		dA               *pqdaemon.Daemon
+		bumpEpochOnFetch atomic.Bool
+		ktEpoch6ForFetch = buildKeyTable(6, peerA.compactRecord(), peerB.compactRecord())
+	)
+	dA, err = pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:  pubA,
+		SelfWGPriv: privA,
+		SelfMLKEM:  kpA,
+		Now:        clk.Now,
+		FetchMLKEMKey: func(_ context.Context, nodeID uint64, _ [32]byte) ([]byte, error) {
+			if nodeID != peerB.nodeID {
+				return nil, errors.New("unknown node")
+			}
+			if bumpEpochOnFetch.Swap(false) {
+				if updErr := dA.UpdateKeyTable(ktEpoch6ForFetch); updErr != nil {
+					return nil, updErr
+				}
+			}
+			return peerB.kp.EncapsulationKeyBytes(), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:  pubB,
+		SelfWGPriv: privB,
+		SelfMLKEM:  kpB,
+		Now:        clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	// 1. Initiate at epoch 5 while UpdateKeyTable advances to epoch 6 mid-fetch:
+	//    InitiatePeer must fail with ErrInvalidEpoch and NOT install a stale pending session.
+	kt5Compact := buildKeyTable(5, peerA.compactRecord(), peerB.compactRecord())
+	if err := dA.UpdateKeyTable(kt5Compact); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(5) error: %v", err)
+	}
+	bumpEpochOnFetch.Store(true)
+	if _, _, err := dA.InitiatePeer(pubB); !errors.Is(err, pqdaemon.ErrInvalidEpoch) {
+		t.Fatalf("dA.InitiatePeer(epoch advanced mid-fetch) error = %v, want %v", err, pqdaemon.ErrInvalidEpoch)
+	}
+
+	// 2. Establish pending session at epoch 6, produce a valid epoch-6 Resp from dB,
+	//    then advance dA to epoch 7 via UpdateKeyTable:
+	//    UpdateKeyTable must purge the epoch-6 pending session, and HandlePacket(resp6)
+	//    must fail with ErrInvalidEpoch without installing a PSK.
+	kt6 := buildKeyTable(6, peerA.record(), peerB.record())
+	if err := dA.UpdateKeyTable(kt6); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(6) error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(kt6); err != nil {
+		t.Fatalf("dB.UpdateKeyTable(6) error: %v", err)
+	}
+	init6, _, err := dA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(epoch 6) error: %v", err)
+	}
+	resp6, err := dB.HandlePacket(init6, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(init6) error: %v", err)
+	}
+
+	kt7 := buildKeyTable(7, peerA.record(), peerB.record())
+	if err := dA.UpdateKeyTable(kt7); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(7) error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(kt7); err != nil {
+		t.Fatalf("dB.UpdateKeyTable(7) error: %v", err)
+	}
+
+	if _, err := dA.HandlePacket(resp6, nil); !errors.Is(err, pqdaemon.ErrInvalidEpoch) {
+		t.Fatalf("dA.HandlePacket(stale epoch-6 resp at epoch 7) error = %v, want %v", err, pqdaemon.ErrInvalidEpoch)
+	}
+	if _, ok := dA.PSK(pubB); ok {
+		t.Fatal("dA installed stale epoch-6 PSK at epoch 7")
+	}
+
+	// Even if a response forged its epoch field to 7 with session 6's SessionID,
+	// pending session 6 was purged on UpdateKeyTable(7) so it fails cleanly.
+	init7, _, err := dA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(epoch 7) error: %v", err)
+	}
+	resp7, err := dB.HandlePacket(init7, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(init7) error: %v", err)
+	}
+	if _, err := dA.HandlePacket(resp7, nil); err != nil {
+		t.Fatalf("dA.HandlePacket(resp7) error: %v", err)
+	}
+	psk7A, okA := dA.PSK(pubB)
+	psk7B, okB := dB.PSK(pubA)
+	if !okA || !okB || psk7A != psk7B {
+		t.Fatalf("epoch-7 PSK mismatch: okA=%v okB=%v", okA, okB)
+	}
+}
+
+func TestDaemon_OnPSKUpdatedSerializedAgainstUpdateKeyTableAndPurgeAll(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	privA, pubA, privB, pubB := generateOrderedX25519Pair(t)
+	kpA, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(A) error: %v", err)
+	}
+	kpB, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(B) error: %v", err)
+	}
+	peerA := testPeerFixture{nodeID: 1, wgPub: pubA, kp: kpA, mgmtIP: keytable.IPv4(10, 253, 0, 1), host: "198.51.100.1", port: 51820}
+	peerB := testPeerFixture{nodeID: 2, wgPub: pubB, kp: kpB, mgmtIP: keytable.IPv4(10, 253, 0, 2), host: "198.51.100.2", port: 51820}
+
+	inCallback := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	var (
+		inCallbackOnce sync.Once
+		dB             *pqdaemon.Daemon
+		deliveredMu    sync.Mutex
+		deliveredAfter atomic.Bool
+		revokedDone    atomic.Bool
+		deliveredPSKs  [][pqpsk.PSKSize]byte
+	)
+
+	dA, err := pqdaemon.New(pqdaemon.Config{SelfWGPub: pubA, SelfWGPriv: privA, SelfMLKEM: kpA, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err = pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:  pubB,
+		SelfWGPriv: privB,
+		SelfMLKEM:  kpB,
+		Now:        clk.Now,
+		OnPSKUpdated: func(peer [32]byte, psk [32]byte) {
+			if revokedDone.Load() {
+				deliveredAfter.Store(true)
+			}
+			inCallbackOnce.Do(func() {
+				close(inCallback)
+				<-releaseCallback
+			})
+			// Safe to inspect PSK under callbackMu without deadlocking.
+			cur, ok := dB.PSK(peer)
+			if !ok || cur != psk {
+				t.Errorf("OnPSKUpdated delivered mismatched/revoked PSK: ok=%v", ok)
+			}
+			deliveredMu.Lock()
+			deliveredPSKs = append(deliveredPSKs, psk)
+			deliveredMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	kt1 := buildKeyTable(1, peerA.record(), peerB.record())
+	if err := dA.UpdateKeyTable(kt1); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(1) error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(kt1); err != nil {
+		t.Fatalf("dB.UpdateKeyTable(1) error: %v", err)
+	}
+
+	init1, _, err := dA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(1) error: %v", err)
+	}
+
+	handleDone := make(chan error, 1)
+	go func() {
+		_, hErr := dB.HandlePacket(init1, nil)
+		handleDone <- hErr
+	}()
+
+	<-inCallback
+
+	// Concurrently revoke peer A via UpdateKeyTable; it MUST wait for the
+	// in-flight OnPSKUpdated callback to finish before returning.
+	revokeDone := make(chan error, 1)
+	go func() {
+		updErr := dB.UpdateKeyTable(buildKeyTable(2, peerB.record()))
+		revokedDone.Store(true)
+		revokeDone <- updErr
+	}()
+
+	select {
+	case err := <-revokeDone:
+		t.Fatalf("UpdateKeyTable(revoke) returned prematurely while OnPSKUpdated was in flight: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseCallback)
+	if err := <-handleDone; err != nil {
+		t.Fatalf("HandlePacket(init1) error: %v", err)
+	}
+	if err := <-revokeDone; err != nil {
+		t.Fatalf("UpdateKeyTable(revoke) error: %v", err)
+	}
+	if deliveredAfter.Load() {
+		t.Fatal("OnPSKUpdated fired after UpdateKeyTable(revoke) returned")
+	}
+	if _, ok := dB.PSK(pubA); ok {
+		t.Fatal("dB still holds PSK for revoked peer A")
+	}
+
+	// Re-enroll at epoch 3 and verify PurgeAll is also strictly serialized
+	// against OnPSKUpdated.
+	kt3 := buildKeyTable(3, peerA.record(), peerB.record())
+	if err := dA.UpdateKeyTable(kt3); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(3) error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(kt3); err != nil {
+		t.Fatalf("dB.UpdateKeyTable(3) error: %v", err)
+	}
+	revokedDone.Store(false)
+	init2, _, err := dA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(2) error: %v", err)
+	}
+	if _, err := dB.HandlePacket(init2, nil); err != nil {
+		t.Fatalf("dB.HandlePacket(init2) error: %v", err)
+	}
+	dB.PurgeAll()
+	if got := dB.PSKCount(); got != 0 {
+		t.Fatalf("dB.PSKCount() after PurgeAll = %d, want 0", got)
+	}
+}
+
+func TestDaemon_ReplayCheckBeforeMLKEMFetchAndFailureCooldown(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	privA, pubA, privB, pubB := generateOrderedX25519Pair(t)
+	kpA, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(A) error: %v", err)
+	}
+	kpB, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(B) error: %v", err)
+	}
+	peerA := testPeerFixture{nodeID: 1, wgPub: pubA, kp: kpA, mgmtIP: keytable.IPv4(10, 253, 0, 1), host: "198.51.100.1", port: 51820}
+	peerB := testPeerFixture{nodeID: 2, wgPub: pubB, kp: kpB, mgmtIP: keytable.IPv4(10, 253, 0, 2), host: "198.51.100.2", port: 51820}
+
+	var (
+		fetchCalls atomic.Int64
+		failFetch  atomic.Bool
+	)
+	failFetch.Store(true)
+
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:  pubA,
+		SelfWGPriv: privA,
+		SelfMLKEM:  kpA,
+		Now:        clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:  pubB,
+		SelfWGPriv: privB,
+		SelfMLKEM:  kpB,
+		Now:        clk.Now,
+		FetchMLKEMKey: func(_ context.Context, nodeID uint64, _ [32]byte) ([]byte, error) {
+			fetchCalls.Add(1)
+			if failFetch.Load() {
+				return nil, errors.New("coord unavailable")
+			}
+			if nodeID == peerA.nodeID {
+				return peerA.kp.EncapsulationKeyBytes(), nil
+			}
+			return nil, errors.New("unknown node")
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	if err := dA.UpdateKeyTable(buildKeyTable(1, peerA.record(), peerB.record())); err != nil {
+		t.Fatalf("dA.UpdateKeyTable() error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(buildKeyTable(1, peerA.compactRecord(), peerB.compactRecord())); err != nil {
+		t.Fatalf("dB.UpdateKeyTable() error: %v", err)
+	}
+
+	// 1. First Init triggers 1 FetchMLKEMKey call which fails.
+	init1, _, err := dA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(1) error: %v", err)
+	}
+	if reply, err := dB.HandlePacket(init1, nil); err == nil || reply != nil {
+		t.Fatalf("dB.HandlePacket(init1, failing fetch) = (%v, %v), want (nil, error)", reply, err)
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("fetchCalls after 1st init = %d, want 1", got)
+	}
+
+	// 2. Replaying the exact same Init MUST be rejected by the anti-replay window
+	//    with ErrReplayedInit BEFORE touching FetchMLKEMKey.
+	if reply, err := dB.HandlePacket(init1, nil); !errors.Is(err, pqdaemon.ErrReplayedInit) || reply != nil {
+		t.Fatalf("dB.HandlePacket(replayed init1) = (%v, %v), want (nil, %v)", reply, err, pqdaemon.ErrReplayedInit)
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("fetchCalls after replayed init1 = %d, want 1", got)
+	}
+
+	// 3. Flooding fresh Init packets with new SessionIDs during the failure
+	//    cooldown MUST be rejected immediately without calling FetchMLKEMKey.
+	for i := range 10 {
+		floodInit, _, initErr := dA.InitiatePeer(pubB)
+		if initErr != nil {
+			t.Fatalf("dA.InitiatePeer(flood %d) error: %v", i, initErr)
+		}
+		if reply, hErr := dB.HandlePacket(floodInit, nil); !errors.Is(hErr, pqdaemon.ErrMLKEMKeyUnavailable) || reply != nil {
+			t.Fatalf("dB.HandlePacket(flood %d during cooldown) = (%v, %v), want (nil, %v)", i, reply, hErr, pqdaemon.ErrMLKEMKeyUnavailable)
+		}
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("fetchCalls after 10 flooded inits during cooldown = %d, want 1", got)
+	}
+
+	// 4. After advancing past the 5s cooldown and coord recovering, a fresh Init
+	//    fetches the key and completes the handshake cleanly.
+	failFetch.Store(false)
+	clk.Advance(6 * time.Second)
+	initAfter, _, err := dA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(after cooldown) error: %v", err)
+	}
+	respAfter, err := dB.HandlePacket(initAfter, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(after cooldown) error: %v", err)
+	}
+	if got := fetchCalls.Load(); got != 2 {
+		t.Fatalf("fetchCalls after cooldown recovery = %d, want 2", got)
+	}
+	if _, err := dA.HandlePacket(respAfter, nil); err != nil {
+		t.Fatalf("dA.HandlePacket(respAfter) error: %v", err)
+	}
+	pskA, okA := dA.PSK(pubB)
+	pskB, okB := dB.PSK(pubA)
+	if !okA || !okB || pskA != pskB {
+		t.Fatalf("PSK mismatch after cooldown recovery: okA=%v okB=%v", okA, okB)
+	}
+}
+
+func TestDaemon_MarkPeerActiveIgnoresUnauthorizedAndSelfKeys(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	privA, pubA, _, pubB := generateOrderedX25519Pair(t)
+	kpA, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(A) error: %v", err)
+	}
+	kpB, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(B) error: %v", err)
+	}
+	peerA := testPeerFixture{nodeID: 1, wgPub: pubA, kp: kpA, mgmtIP: keytable.IPv4(10, 253, 0, 1), host: "198.51.100.1", port: 51820}
+	peerB := testPeerFixture{nodeID: 2, wgPub: pubB, kp: kpB, mgmtIP: keytable.IPv4(10, 253, 0, 2), host: "198.51.100.2", port: 51820}
+	peerLate := makePeerFixture(t, 3, 250, 3, "198.51.100.3", 51820)
+	// Ensure peerLate.wgPub > pubA so A would initiate to peerLate if activeUntil were populated.
+	peerLate.wgPub[0] = 0xff
+
+	var sentCount atomic.Int64
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:     pubA,
+		SelfWGPriv:    privA,
+		SelfMLKEM:     kpA,
+		LazyRotation:  true,
+		ActivePeerTTL: 10 * time.Minute,
+		Now:           clk.Now,
+		SendPacket: func(_ [32]byte, _ string, _ []byte) error {
+			sentCount.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+
+	// Mark peerB, self, and many unknown keys active BEFORE peerB is authorized.
+	// None of these may populate activeUntil.
+	dA.MarkPeerActive(pubB)
+	dA.MarkPeerActive(pubA)
+	dA.MarkPeerActive(peerLate.wgPub)
+	for i := range 64 {
+		var unknown [32]byte
+		unknown[0] = 0xfe
+		unknown[1] = byte(i + 1)
+		dA.MarkPeerActive(unknown)
+	}
+
+	// Authorizing peerB now must NOT see a pre-existing activeUntil entry.
+	if err := dA.UpdateKeyTable(buildKeyTable(1, peerA.record(), peerB.record())); err != nil {
+		t.Fatalf("UpdateKeyTable(1) error: %v", err)
+	}
+	if sent := dA.RotateOnce(nil); sent != 0 {
+		t.Fatalf("RotateOnce(after pre-auth MarkPeerActive) = %d, want 0", sent)
+	}
+
+	// Marking unauthorized peerLate and self while epoch 1 is loaded must also be ignored.
+	dA.MarkPeerActive(peerLate.wgPub)
+	dA.MarkPeerActive(pubA)
+	if err := dA.UpdateKeyTable(buildKeyTable(2, peerA.record(), peerB.record(), peerLate.record())); err != nil {
+		t.Fatalf("UpdateKeyTable(2) error: %v", err)
+	}
+	if sent := dA.RotateOnce(nil); sent != 0 {
+		t.Fatalf("RotateOnce(after unauthorized MarkPeerActive for peerLate) = %d, want 0", sent)
+	}
+
+	// Marking authorized peerB active MUST now schedule and send 1 Init.
+	dA.MarkPeerActive(pubB)
+	if sent := dA.RotateOnce(nil); sent != 1 {
+		t.Fatalf("RotateOnce(after authorized MarkPeerActive) = %d, want 1", sent)
+	}
+	if got := sentCount.Load(); got != 1 {
+		t.Fatalf("sentCount = %d, want 1", got)
+	}
+}
+
+func TestDaemon_RejectsHighSessionIDLockoutAndFailClosedConfig(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	privA, pubA, privB, pubB := generateOrderedX25519Pair(t)
+	kpA, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(A) error: %v", err)
+	}
+	kpB, err := pqpsk.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(B) error: %v", err)
+	}
+	peerA := testPeerFixture{nodeID: 1, wgPub: pubA, kp: kpA, mgmtIP: keytable.IPv4(10, 253, 0, 1), host: "198.51.100.1", port: 51820}
+	peerB := testPeerFixture{nodeID: 2, wgPub: pubB, kp: kpB, mgmtIP: keytable.IPv4(10, 253, 0, 2), host: "198.51.100.2", port: 51820}
+
+	// Production default MUST fail closed without SelfWGPriv.
+	if _, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub: pubA,
+		SelfMLKEM: kpA,
+	}); !errors.Is(err, pqdaemon.ErrInvalidSelfWGPriv) {
+		t.Fatalf("New(no SelfWGPriv, AllowInsecureUnauthenticated=false) = %v, want %v", err, pqdaemon.ErrInvalidSelfWGPriv)
+	}
+
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:                    pubA,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    kpA,
+		Now:                          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:                    pubB,
+		AllowInsecureUnauthenticated: true,
+		SelfMLKEM:                    kpB,
+		Now:                          clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	kt := buildKeyTable(10, peerA.record(), peerB.record())
+	if err := dA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dA.UpdateKeyTable() error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dB.UpdateKeyTable() error: %v", err)
+	}
+
+	// High SessionIDs (MaxUint64, MaxUint64-1, MaxUint64/2+1) MUST be rejected
+	// cleanly and MUST NOT poison the anti-replay window or lock out peer A.
+	for _, badSID := range []uint64{0, math.MaxUint64/2 + 1, math.MaxUint64 - 1, math.MaxUint64} {
+		pkt, encErr := pqdaemon.EncodeMessage(&pqdaemon.Message{
+			Version:     pqdaemon.ProtocolVersion,
+			Type:        pqdaemon.MsgTypeInit,
+			Epoch:       10,
+			SessionID:   badSID,
+			SenderWGPub: pubA,
+		})
+		if encErr != nil {
+			t.Fatalf("EncodeMessage(sid=%d) error: %v", badSID, encErr)
+		}
+		if reply, hErr := dB.HandlePacket(pkt, nil); !errors.Is(hErr, pqdaemon.ErrReplayedInit) || reply != nil {
+			t.Fatalf("dB.HandlePacket(sid=%d) = (%v, %v), want (nil, %v)", badSID, reply, hErr, pqdaemon.ErrReplayedInit)
+		}
+	}
+
+	// Legitimate handshake MUST still succeed after all high-SessionID probes.
+	initPkt, _, err := dA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(B) error: %v", err)
+	}
+	parsed, err := pqdaemon.ParseMessage(initPkt)
+	if err != nil {
+		t.Fatalf("ParseMessage(initPkt) error: %v", err)
+	}
+	if parsed.SessionID == 0 || parsed.SessionID >= math.MaxUint64/2 {
+		t.Fatalf("generated SessionID = %d, want in (0, %d)", parsed.SessionID, uint64(math.MaxUint64/2))
+	}
+	respPkt, err := dB.HandlePacket(initPkt, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(valid init after MaxUint64-1 probe) error: %v", err)
+	}
+	if _, err := dA.HandlePacket(respPkt, nil); err != nil {
+		t.Fatalf("dA.HandlePacket(resp) error: %v", err)
+	}
+	pskA, okA := dA.PSK(pubB)
+	pskB, okB := dB.PSK(pubA)
+	if !okA || !okB || pskA != pskB {
+		t.Fatalf("PSK mismatch after high-SessionID probes: okA=%v okB=%v", okA, okB)
+	}
+
+	// Verify authenticated daemons with valid SelfWGPriv succeed cleanly too.
+	dAuthA, err := pqdaemon.New(pqdaemon.Config{SelfWGPub: pubA, SelfWGPriv: privA, SelfMLKEM: kpA, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New(authA) error: %v", err)
+	}
+	dAuthB, err := pqdaemon.New(pqdaemon.Config{SelfWGPub: pubB, SelfWGPriv: privB, SelfMLKEM: kpB, Now: clk.Now})
+	if err != nil {
+		t.Fatalf("New(authB) error: %v", err)
+	}
+	if err := dAuthA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dAuthA.UpdateKeyTable() error: %v", err)
+	}
+	if err := dAuthB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dAuthB.UpdateKeyTable() error: %v", err)
+	}
+	authInit, _, err := dAuthA.InitiatePeer(pubB)
+	if err != nil {
+		t.Fatalf("dAuthA.InitiatePeer(B) error: %v", err)
+	}
+	authResp, err := dAuthB.HandlePacket(authInit, nil)
+	if err != nil {
+		t.Fatalf("dAuthB.HandlePacket(authInit) error: %v", err)
+	}
+	if _, err := dAuthA.HandlePacket(authResp, nil); err != nil {
+		t.Fatalf("dAuthA.HandlePacket(authResp) error: %v", err)
 	}
 }
