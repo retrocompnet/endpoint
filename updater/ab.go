@@ -61,6 +61,60 @@ type ABFlashConfig struct {
 	MaxImageBytes int64
 }
 
+func validateABFlashConfig(cfg ABFlashConfig) error {
+	if cfg.Verifier == nil {
+		return ErrNilVerifier
+	}
+	if !cfg.ActiveSlot.Valid() {
+		return fmt.Errorf("%w: active slot %d", ErrInvalidSlot, uint8(cfg.ActiveSlot))
+	}
+	if cfg.SlotAPath == "" || cfg.SlotBPath == "" || cfg.UbootDatPath == "" {
+		return fmt.Errorf("%w: slot paths and uboot.dat path are required", ErrInvalidABConfig)
+	}
+	if cfg.SlotAPath == cfg.SlotBPath {
+		return fmt.Errorf("%w: slot A and slot B paths must be distinct", ErrInvalidABConfig)
+	}
+	return nil
+}
+
+// ResolveLiveABFlashConfig reads kernel command-line parameters from
+// cmdlinePath (default "/proc/cmdline") to determine the running A/B rootfs
+// slot and derives both slot block-device paths alongside ubootDatPath
+// (default "/uboot/uboot.dat").
+func ResolveLiveABFlashConfig(
+	cmdlinePath, ubootDatPath string,
+	verifier *keytable.Verifier,
+	remountRW, remountRO func() error,
+) (ABFlashConfig, error) {
+	if cmdlinePath == "" {
+		cmdlinePath = "/proc/cmdline"
+	}
+	if ubootDatPath == "" {
+		ubootDatPath = "/uboot/uboot.dat"
+	}
+	raw, err := os.ReadFile(cmdlinePath)
+	if err != nil {
+		return ABFlashConfig{}, fmt.Errorf("read kernel cmdline %q: %w", cmdlinePath, err)
+	}
+	activeSlot, devPrefix, err := ParseActiveSlotFromCmdline(string(raw))
+	if err != nil {
+		return ABFlashConfig{}, err
+	}
+	cfg := ABFlashConfig{
+		Verifier:      verifier,
+		ActiveSlot:    activeSlot,
+		SlotAPath:     fmt.Sprintf("%s%d", devPrefix, SlotA),
+		SlotBPath:     fmt.Sprintf("%s%d", devPrefix, SlotB),
+		UbootDatPath:  ubootDatPath,
+		RemountBootRW: remountRW,
+		RemountBootRO: remountRO,
+	}
+	if err := validateABFlashConfig(cfg); err != nil {
+		return ABFlashConfig{}, err
+	}
+	return cfg, nil
+}
+
 // ApplySignedABUpdate verifies a CRYPTO_SUITE_VERSION_V1 signed ReleaseManifest
 // over gzippedRootfs, streams the decompressed ext4 rootfs strictly to the
 // inactive A/B slot, verifies full read-back SHA-384 integrity from the target
@@ -73,17 +127,8 @@ func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *Relea
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if cfg.Verifier == nil {
-		return 0, ErrNilVerifier
-	}
-	if !cfg.ActiveSlot.Valid() {
-		return 0, fmt.Errorf("%w: active slot %d", ErrInvalidSlot, uint8(cfg.ActiveSlot))
-	}
-	if cfg.SlotAPath == "" || cfg.SlotBPath == "" || cfg.UbootDatPath == "" {
-		return 0, fmt.Errorf("%w: slot paths and uboot.dat path are required", ErrInvalidABConfig)
-	}
-	if cfg.SlotAPath == cfg.SlotBPath {
-		return 0, fmt.Errorf("%w: slot A and slot B paths must be distinct", ErrInvalidABConfig)
+	if err := validateABFlashConfig(cfg); err != nil {
+		return 0, err
 	}
 
 	// Step 1: Fail-closed CRYPTO_SUITE_VERSION_V1 signature + SHA-384 verification

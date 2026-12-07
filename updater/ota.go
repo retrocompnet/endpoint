@@ -47,8 +47,10 @@ const (
 	// MaxManifestBytes caps downloaded OTA manifest JSON payloads (64 KiB).
 	MaxManifestBytes int64 = 64 << 10
 
-	// MaxArtifactBytes caps downloaded OTA release artifacts (64 MiB).
-	MaxArtifactBytes int64 = 64 << 20
+	// MaxArtifactBytes caps downloaded OTA release artifacts (256 MiB),
+	// safely accommodating compressed Alpine rootfs update images while staying
+	// bounded below DefaultMaxRootfsBytes (512 MiB).
+	MaxArtifactBytes int64 = 256 << 20
 
 	// StagedArtifactFilename is the fixed filename written atomically inside
 	// stagingDir after full signature and SHA-384 verification succeeds.
@@ -60,15 +62,16 @@ const (
 
 // OTA manifest signing, verification, and staging sentinel errors.
 var (
-	ErrNilSigner           = errors.New("updater: signer is required")
-	ErrNilVerifier         = errors.New("updater: verifier is required")
-	ErrNilManifest         = errors.New("updater: release manifest is nil")
-	ErrInvalidManifest     = errors.New("updater: invalid release manifest")
-	ErrInvalidSuiteVersion = errors.New("updater: unsupported crypto suite version")
-	ErrSizeMismatch        = errors.New("updater: artifact size does not match manifest")
-	ErrHashMismatch        = errors.New("updater: artifact SHA-384 digest does not match manifest")
-	ErrManifestTooLarge    = errors.New("updater: release manifest exceeds size limit")
-	ErrArtifactTooLarge    = errors.New("updater: release artifact exceeds size limit")
+	ErrNilSigner            = errors.New("updater: signer is required")
+	ErrNilVerifier          = errors.New("updater: verifier is required")
+	ErrNilManifest          = errors.New("updater: release manifest is nil")
+	ErrInvalidManifest      = errors.New("updater: invalid release manifest")
+	ErrInvalidSuiteVersion  = errors.New("updater: unsupported crypto suite version")
+	ErrSizeMismatch         = errors.New("updater: artifact size does not match manifest")
+	ErrHashMismatch         = errors.New("updater: artifact SHA-384 digest does not match manifest")
+	ErrManifestTooLarge     = errors.New("updater: release manifest exceeds size limit")
+	ErrArtifactTooLarge     = errors.New("updater: release artifact exceeds size limit")
+	ErrArtifactNameMismatch = errors.New("updater: manifest artifact_name does not match expected artifact")
 )
 
 // ReleaseManifest describes a signed CRYPTO_SUITE_VERSION_V1 OTA release
@@ -112,8 +115,11 @@ func validateManifestFields(m *ReleaseManifest) ([]byte, error) {
 		strings.ContainsAny(m.ArtifactName, `/\`) || strings.Contains(m.ArtifactName, "..") {
 		return nil, fmt.Errorf("%w: invalid artifact_name %q", ErrInvalidManifest, m.ArtifactName)
 	}
-	if m.SizeBytes < 0 || m.SizeBytes > MaxArtifactBytes {
+	if m.SizeBytes < 0 {
 		return nil, fmt.Errorf("%w: invalid size_bytes %d", ErrInvalidManifest, m.SizeBytes)
+	}
+	if m.SizeBytes > MaxArtifactBytes {
+		return nil, fmt.Errorf("%w: %w: size_bytes %d > %d", ErrInvalidManifest, ErrArtifactTooLarge, m.SizeBytes, MaxArtifactBytes)
 	}
 	if len(m.SHA384Hex) != sha512.Size384*2 {
 		return nil, fmt.Errorf("%w: sha384_hex must be %d hex characters", ErrInvalidManifest, sha512.Size384*2)
@@ -145,25 +151,21 @@ func canonicalManifestPayload(m *ReleaseManifest) ([]byte, []byte, error) {
 	return []byte(sb.String()), digest, nil
 }
 
-// SignReleaseManifest computes the SHA-384 digest of artifact, constructs a
-// CRYPTO_SUITE_VERSION_V1 ReleaseManifest, and signs its canonical payload
-// under OTADomainContext with both ECDSA-P384-SHA384 and ML-DSA-65.
-func SignReleaseManifest(signer *keytable.SignerV1, version, artifactName string, artifact []byte) (*ReleaseManifest, error) {
+func signManifestDigest(signer *keytable.SignerV1, version, artifactName string, sizeBytes int64, digest []byte) (*ReleaseManifest, error) {
 	if signer == nil {
 		return nil, ErrNilSigner
 	}
-	if int64(len(artifact)) > MaxArtifactBytes {
-		return nil, fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, len(artifact), MaxArtifactBytes)
+	if sizeBytes > MaxArtifactBytes {
+		return nil, fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, sizeBytes, MaxArtifactBytes)
 	}
 
-	sum := sha512.Sum384(artifact)
 	manifest := &ReleaseManifest{
 		Version:      version,
 		SuiteVersion: int32(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1),
 		KeyID:        signer.KeyID(),
 		ArtifactName: artifactName,
-		SHA384Hex:    hex.EncodeToString(sum[:]),
-		SizeBytes:    int64(len(artifact)),
+		SHA384Hex:    hex.EncodeToString(digest),
+		SizeBytes:    sizeBytes,
 	}
 
 	payload, _, err := canonicalManifestPayload(manifest)
@@ -180,36 +182,74 @@ func SignReleaseManifest(signer *keytable.SignerV1, version, artifactName string
 	return manifest, nil
 }
 
-// VerifyReleaseManifest performs fail-closed verification of manifest and
-// artifact:
-//  1. Enforces CRYPTO_SUITE_VERSION_V1 and strict manifest metadata validation.
-//  2. Decodes and verifies BOTH ECDSA-P384-SHA384 and ML-DSA-65 signatures
-//     against verifier under OTADomainContext ("rcn-ota-v1").
-//  3. Verifies exact artifact byte length and constant-time SHA-384 digest match.
-func VerifyReleaseManifest(verifier *keytable.Verifier, manifest *ReleaseManifest, artifact []byte) error {
+// SignReleaseManifest computes the SHA-384 digest of artifact, constructs a
+// CRYPTO_SUITE_VERSION_V1 ReleaseManifest, and signs its canonical payload
+// under OTADomainContext with both ECDSA-P384-SHA384 and ML-DSA-65.
+func SignReleaseManifest(signer *keytable.SignerV1, version, artifactName string, artifact []byte) (*ReleaseManifest, error) {
+	if signer == nil {
+		return nil, ErrNilSigner
+	}
+	if int64(len(artifact)) > MaxArtifactBytes {
+		return nil, fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, len(artifact), MaxArtifactBytes)
+	}
+	sum := sha512.Sum384(artifact)
+	return signManifestDigest(signer, version, artifactName, int64(len(artifact)), sum[:])
+}
+
+// SignReleaseManifestReader streams an artifact from r, computing its SHA-384
+// digest and byte length without buffering the full payload in memory, and
+// signs the resulting CRYPTO_SUITE_VERSION_V1 ReleaseManifest. If maxBytes is
+// <= 0 or exceeds MaxArtifactBytes, MaxArtifactBytes is enforced.
+func SignReleaseManifestReader(signer *keytable.SignerV1, version, artifactName string, r io.Reader, maxBytes int64) (*ReleaseManifest, error) {
+	if signer == nil {
+		return nil, ErrNilSigner
+	}
+	if r == nil {
+		return nil, fmt.Errorf("%w: artifact reader is nil", ErrInvalidManifest)
+	}
+	limit := maxBytes
+	if limit <= 0 || limit > MaxArtifactBytes {
+		limit = MaxArtifactBytes
+	}
+
+	hasher := sha512.New384()
+	written, err := io.Copy(hasher, io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read artifact for signing: %w", err)
+	}
+	if written > limit {
+		return nil, fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, written, limit)
+	}
+	return signManifestDigest(signer, version, artifactName, written, hasher.Sum(nil))
+}
+
+func verifyManifestSignature(verifier *keytable.Verifier, manifest *ReleaseManifest) ([]byte, error) {
 	if verifier == nil {
-		return ErrNilVerifier
+		return nil, ErrNilVerifier
 	}
 	payload, wantDigest, err := canonicalManifestPayload(manifest)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if manifest.ECDSASigB64 == "" || manifest.MLDSASigB64 == "" {
-		return fmt.Errorf("%w: both ECDSA and ML-DSA signatures are required", keytable.ErrInvalidSignature)
+		return nil, fmt.Errorf("%w: both ECDSA and ML-DSA signatures are required", keytable.ErrInvalidSignature)
 	}
 	ecdsaSig, err := base64.StdEncoding.DecodeString(manifest.ECDSASigB64)
 	if err != nil {
-		return fmt.Errorf("%w: decode ecdsa_sig_b64: %v", keytable.ErrInvalidSignature, err)
+		return nil, fmt.Errorf("%w: decode ecdsa_sig_b64: %v", keytable.ErrInvalidSignature, err)
 	}
 	mldsaSig, err := base64.StdEncoding.DecodeString(manifest.MLDSASigB64)
 	if err != nil {
-		return fmt.Errorf("%w: decode mldsa_sig_b64: %v", keytable.ErrInvalidSignature, err)
+		return nil, fmt.Errorf("%w: decode mldsa_sig_b64: %v", keytable.ErrInvalidSignature, err)
 	}
 
 	if err := verifier.VerifyPayloadV1(OTADomainContext, manifest.KeyID, payload, ecdsaSig, mldsaSig); err != nil {
-		return err
+		return nil, err
 	}
+	return wantDigest, nil
+}
 
+func verifyArtifactDigest(manifest *ReleaseManifest, wantDigest, artifact []byte) error {
 	if int64(len(artifact)) > MaxArtifactBytes {
 		return fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, len(artifact), MaxArtifactBytes)
 	}
@@ -219,6 +259,50 @@ func VerifyReleaseManifest(verifier *keytable.Verifier, manifest *ReleaseManifes
 
 	gotDigest := sha512.Sum384(artifact)
 	if subtle.ConstantTimeCompare(gotDigest[:], wantDigest) != 1 {
+		return ErrHashMismatch
+	}
+	return nil
+}
+
+// VerifyReleaseManifest performs fail-closed verification of manifest and
+// artifact:
+//  1. Enforces CRYPTO_SUITE_VERSION_V1 and strict manifest metadata validation.
+//  2. Decodes and verifies BOTH ECDSA-P384-SHA384 and ML-DSA-65 signatures
+//     against verifier under OTADomainContext ("rcn-ota-v1").
+//  3. Verifies exact artifact byte length and constant-time SHA-384 digest match.
+func VerifyReleaseManifest(verifier *keytable.Verifier, manifest *ReleaseManifest, artifact []byte) error {
+	wantDigest, err := verifyManifestSignature(verifier, manifest)
+	if err != nil {
+		return err
+	}
+	return verifyArtifactDigest(manifest, wantDigest, artifact)
+}
+
+// VerifyReleaseManifestReader performs fail-closed verification of manifest and
+// streams the artifact from r to verify exact byte length (capped at
+// MaxArtifactBytes) and constant-time SHA-384 digest match without buffering
+// the full artifact in memory.
+func VerifyReleaseManifestReader(verifier *keytable.Verifier, manifest *ReleaseManifest, r io.Reader) error {
+	wantDigest, err := verifyManifestSignature(verifier, manifest)
+	if err != nil {
+		return err
+	}
+	if r == nil {
+		return fmt.Errorf("%w: artifact reader is nil", ErrInvalidManifest)
+	}
+
+	hasher := sha512.New384()
+	written, err := io.Copy(hasher, io.LimitReader(r, MaxArtifactBytes+1))
+	if err != nil {
+		return fmt.Errorf("read artifact for verification: %w", err)
+	}
+	if written > MaxArtifactBytes {
+		return fmt.Errorf("%w: %d bytes > %d", ErrArtifactTooLarge, written, MaxArtifactBytes)
+	}
+	if written != manifest.SizeBytes {
+		return fmt.Errorf("%w: got %d bytes, manifest expects %d", ErrSizeMismatch, written, manifest.SizeBytes)
+	}
+	if subtle.ConstantTimeCompare(hasher.Sum(nil), wantDigest) != 1 {
 		return ErrHashMismatch
 	}
 	return nil
@@ -269,6 +353,25 @@ func decodeStrictManifestJSON(raw []byte) (*ReleaseManifest, error) {
 	return &manifest, nil
 }
 
+// ParseReleaseManifest strictly decodes and validates a ReleaseManifest JSON
+// payload bounded to MaxManifestBytes. It enforces no unknown JSON fields, no
+// trailing tokens, CRYPTO_SUITE_VERSION_V1, valid metadata fields, and
+// size_bytes <= MaxArtifactBytes. Cryptographic signature verification is
+// performed separately via VerifyReleaseManifest or VerifyReleaseManifestReader.
+func ParseReleaseManifest(raw []byte) (*ReleaseManifest, error) {
+	if int64(len(raw)) > MaxManifestBytes {
+		return nil, fmt.Errorf("%w: %d bytes > %d", ErrManifestTooLarge, len(raw), MaxManifestBytes)
+	}
+	manifest, err := decodeStrictManifestJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := validateManifestFields(manifest); err != nil {
+		return nil, err
+	}
+	return manifest, nil
+}
+
 // DownloadAndStage downloads the OTA ReleaseManifest (capped at MaxManifestBytes)
 // and binary artifact (capped at MaxArtifactBytes), verifies the hybrid
 // CRYPTO_SUITE_VERSION_V1 signatures and SHA-384 digest strictly in memory
@@ -295,11 +398,14 @@ func DownloadAndStage(
 	if err != nil {
 		return nil, "", err
 	}
-	manifest, err := decodeStrictManifestJSON(rawManifest)
+	manifest, err := ParseReleaseManifest(rawManifest)
 	if err != nil {
 		return nil, "", err
 	}
-	if _, err := validateManifestFields(manifest); err != nil {
+	// Verify hybrid ECDSA-P384 + ML-DSA-65 signature BEFORE downloading the
+	// potentially large release artifact.
+	wantDigest, err := verifyManifestSignature(verifier, manifest)
+	if err != nil {
 		return nil, "", err
 	}
 
@@ -308,9 +414,7 @@ func DownloadAndStage(
 		return nil, "", err
 	}
 
-	// Verify both hybrid signatures, byte length, and constant-time SHA-384
-	// strictly before touching stagingDir.
-	if err := VerifyReleaseManifest(verifier, manifest, artifact); err != nil {
+	if err := verifyArtifactDigest(manifest, wantDigest, artifact); err != nil {
 		return nil, "", err
 	}
 

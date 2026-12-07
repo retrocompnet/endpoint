@@ -30,16 +30,17 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"retrocomp.network/pkg/keytable"
 )
 
 const (
-	httpClientTimeout  = 30 * time.Second
-	pollInterval       = time.Hour
-	maxReleaseMetaSize = 1 << 20 // 1 MiB cap for GitHub release API responses
+	httpClientTimeout     = 30 * time.Second
+	artifactClientTimeout = 10 * time.Minute
+	pollInterval          = time.Hour
+	maxReleaseMetaSize    = 1 << 20 // 1 MiB cap for GitHub release API responses
+	defaultManifestName   = "release-manifest.json"
 )
 
 // GithubAsset represents a downloadable release asset returned by the GitHub API.
@@ -65,14 +66,26 @@ type GithubReleaseResult struct {
 
 // Config configures a signed OTA polling updater loop.
 type Config struct {
-	ReleaseURL   string
-	ManifestName string
-	ArtifactName string
-	StagingDir   string
-	Verifier     *keytable.Verifier
-	Client       *http.Client
-	PollInterval time.Duration
-	OnStaged     func(manifest *ReleaseManifest, stagedPath string)
+	ReleaseURL     string
+	ManifestName   string
+	ArtifactName   string
+	CurrentVersion string
+	StagingDir     string
+	Verifier       *keytable.Verifier
+	Client         *http.Client
+	PollInterval   time.Duration
+	OnStaged       func(manifest *ReleaseManifest, stagedPath string)
+
+	// AutoApply switches Run from staging-only mode to live signed A/B
+	// rootfs flashing via CheckAndApplyABRelease.
+	AutoApply bool
+	ABFlash   ABFlashConfig
+	// ResolveABFlash optionally resolves ABFlashConfig dynamically (for
+	// example, from /proc/cmdline) before downloading an update artifact.
+	ResolveABFlash func() (ABFlashConfig, error)
+	// OnApplied is called after CheckAndApplyABRelease successfully flashes
+	// the inactive slot, verifies read-back SHA-384, and flips uboot.dat.
+	OnApplied func(version string)
 }
 
 var (
@@ -114,61 +127,209 @@ func checkOnceContext(ctx context.Context, client *http.Client, url string) (Git
 	return release, nil
 }
 
-// CheckAndStageRelease queries cfg.ReleaseURL, locates the signed manifest and
-// binary artifact assets, and verifies and stages the artifact atomically via
-// DownloadAndStage.
+type resolvedRelease struct {
+	manifest    *ReleaseManifest
+	wantDigest  []byte
+	artifactURL string
+	upToDate    bool
+}
+
+func updaterClients(configured *http.Client) (metaClient, artifactClient *http.Client) {
+	if configured != nil {
+		return configured, configured
+	}
+	return &http.Client{Timeout: httpClientTimeout}, &http.Client{Timeout: artifactClientTimeout}
+}
+
+// resolveRelease fetches release metadata from cfg.ReleaseURL, locates and
+// downloads release-manifest.json FIRST, strictly parses and cryptographically
+// verifies its CRYPTO_SUITE_VERSION_V1 signature, checks whether the signed
+// manifest.Version is already running/applied, validates cfg.ArtifactName (when
+// set), and looks up the exact asset matching manifest.ArtifactName.
+func resolveRelease(ctx context.Context, client *http.Client, cfg Config, skipVersion string) (*resolvedRelease, error) {
+	if cfg.Verifier == nil {
+		return nil, ErrNilVerifier
+	}
+	if cfg.ReleaseURL == "" {
+		return nil, fmt.Errorf("%w: release URL is required", ErrInvalidManifest)
+	}
+
+	release, err := checkOnceContext(ctx, client, cfg.ReleaseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	manifestName := cfg.ManifestName
+	if manifestName == "" {
+		manifestName = defaultManifestName
+	}
+
+	var manifestURL string
+	for _, a := range release.Assets {
+		if a.Name == manifestName {
+			manifestURL = a.BrowserDownloadUrl
+			break
+		}
+	}
+	if manifestURL == "" {
+		return nil, fmt.Errorf("%w: release %q missing manifest asset %q", ErrInvalidManifest, release.TagName, manifestName)
+	}
+
+	rawManifest, err := fetchCapped(ctx, client, manifestURL, MaxManifestBytes, ErrManifestTooLarge)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := ParseReleaseManifest(rawManifest)
+	if err != nil {
+		return nil, err
+	}
+
+	// Authenticate manifest metadata (including Version and ArtifactName) under
+	// CRYPTO_SUITE_VERSION_V1 before trusting it for skip or asset selection.
+	wantDigest, err := verifyManifestSignature(cfg.Verifier, manifest)
+	if err != nil {
+		return nil, err
+	}
+
+	if (cfg.CurrentVersion != "" && manifest.Version == cfg.CurrentVersion) ||
+		(skipVersion != "" && manifest.Version == skipVersion) {
+		return &resolvedRelease{
+			manifest: manifest,
+			upToDate: true,
+		}, nil
+	}
+
+	if cfg.ArtifactName != "" && manifest.ArtifactName != cfg.ArtifactName {
+		return nil, fmt.Errorf("%w: manifest specifies %q, expected %q", ErrArtifactNameMismatch, manifest.ArtifactName, cfg.ArtifactName)
+	}
+
+	var artifactURL string
+	for _, a := range release.Assets {
+		if a.Name == manifest.ArtifactName {
+			artifactURL = a.BrowserDownloadUrl
+			break
+		}
+	}
+	if artifactURL == "" {
+		return nil, fmt.Errorf("%w: release %q missing artifact asset %q", ErrInvalidManifest, release.TagName, manifest.ArtifactName)
+	}
+
+	return &resolvedRelease{
+		manifest:    manifest,
+		wantDigest:  wantDigest,
+		artifactURL: artifactURL,
+	}, nil
+}
+
+// CheckAndStageRelease queries cfg.ReleaseURL, strictly parses and verifies
+// release-manifest.json FIRST, skips downloading when manifest.Version already
+// matches cfg.CurrentVersion (returning manifest, "", nil), selects the exact
+// asset matching manifest.ArtifactName, verifies its SHA-384 digest and size,
+// and stages it atomically to <cfg.StagingDir>/endpoint.staged.
 func CheckAndStageRelease(ctx context.Context, cfg Config) (*ReleaseManifest, string, error) {
+	return checkAndStageRelease(ctx, cfg, "")
+}
+
+func checkAndStageRelease(ctx context.Context, cfg Config, lastStagedVersion string) (*ReleaseManifest, string, error) {
 	if cfg.Verifier == nil {
 		return nil, "", ErrNilVerifier
 	}
 	if cfg.ReleaseURL == "" || cfg.StagingDir == "" {
 		return nil, "", fmt.Errorf("%w: release URL and staging directory are required", ErrInvalidManifest)
 	}
-	client := cfg.Client
-	if client == nil {
-		client = &http.Client{Timeout: httpClientTimeout}
-	}
+	metaClient, artifactClient := updaterClients(cfg.Client)
 
-	release, err := checkOnceContext(ctx, client, cfg.ReleaseURL)
+	resolved, err := resolveRelease(ctx, metaClient, cfg, lastStagedVersion)
 	if err != nil {
 		return nil, "", err
 	}
-
-	manifestName := cfg.ManifestName
-	if manifestName == "" {
-		manifestName = "release-manifest.json"
+	if resolved.upToDate {
+		return resolved.manifest, "", nil
 	}
 
-	var manifestURL, artifactURL string
-	for _, a := range release.Assets {
-		switch {
-		case a.Name == manifestName:
-			manifestURL = a.BrowserDownloadUrl
-		case cfg.ArtifactName != "" && a.Name == cfg.ArtifactName:
-			artifactURL = a.BrowserDownloadUrl
-		case cfg.ArtifactName == "" && artifactURL == "" && a.Name != manifestName && !strings.HasSuffix(a.Name, ".json"):
-			artifactURL = a.BrowserDownloadUrl
-		}
+	artifact, err := fetchCapped(ctx, artifactClient, resolved.artifactURL, MaxArtifactBytes, ErrArtifactTooLarge)
+	if err != nil {
+		return nil, "", err
 	}
-	if manifestURL == "" {
-		return nil, "", fmt.Errorf("%w: release %q missing manifest asset %q", ErrInvalidManifest, release.TagName, manifestName)
-	}
-	if artifactURL == "" {
-		return nil, "", fmt.Errorf("%w: release %q missing artifact asset", ErrInvalidManifest, release.TagName)
+	if err := verifyArtifactDigest(resolved.manifest, resolved.wantDigest, artifact); err != nil {
+		return nil, "", err
 	}
 
-	manifest, stagedPath, err := DownloadAndStage(ctx, client, cfg.Verifier, manifestURL, artifactURL, cfg.StagingDir)
+	stagedPath, err := writeStagedAtomically(cfg.StagingDir, artifact)
 	if err != nil {
 		return nil, "", err
 	}
 	if cfg.OnStaged != nil {
-		cfg.OnStaged(manifest, stagedPath)
+		cfg.OnStaged(resolved.manifest, stagedPath)
 	}
-	return manifest, stagedPath, nil
+	return resolved.manifest, stagedPath, nil
 }
 
-// Run polls cfg.ReleaseURL on cfg.PollInterval until ctx is canceled, verifying
-// and atomically staging signed OTA releases via CheckAndStageRelease.
+// CheckAndApplyABRelease queries cfg.ReleaseURL, strictly parses and verifies
+// release-manifest.json under CRYPTO_SUITE_VERSION_V1, skips download/flash if
+// manifest.Version matches cfg.CurrentVersion or lastAppliedVersion, downloads
+// the manifest-selected gzipped rootfs image, and flashes the inactive A/B
+// partition via ApplySignedABUpdate (including read-back SHA-384 verification
+// and atomic uboot.dat switch).
+//
+// When already up to date, it returns (manifest, 0, false, nil) without
+// downloading the artifact or touching any slot or uboot.dat.
+// When an update is applied, it returns (manifest, targetSlot, true, nil) and
+// invokes cfg.OnApplied(manifest.Version) if configured.
+func CheckAndApplyABRelease(
+	ctx context.Context,
+	cfg Config,
+	lastAppliedVersion string,
+) (*ReleaseManifest, Slot, bool, error) {
+	if cfg.Verifier == nil {
+		return nil, 0, false, ErrNilVerifier
+	}
+	if cfg.ReleaseURL == "" {
+		return nil, 0, false, fmt.Errorf("%w: release URL is required", ErrInvalidManifest)
+	}
+	metaClient, artifactClient := updaterClients(cfg.Client)
+
+	resolved, err := resolveRelease(ctx, metaClient, cfg, lastAppliedVersion)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if resolved.upToDate {
+		return resolved.manifest, 0, false, nil
+	}
+
+	abCfg := cfg.ABFlash
+	if cfg.ResolveABFlash != nil {
+		abCfg, err = cfg.ResolveABFlash()
+		if err != nil {
+			return nil, 0, false, fmt.Errorf("resolve A/B flash config: %w", err)
+		}
+	}
+	if abCfg.Verifier == nil {
+		abCfg.Verifier = cfg.Verifier
+	}
+	if err := validateABFlashConfig(abCfg); err != nil {
+		return nil, 0, false, err
+	}
+
+	artifact, err := fetchCapped(ctx, artifactClient, resolved.artifactURL, MaxArtifactBytes, ErrArtifactTooLarge)
+	if err != nil {
+		return nil, 0, false, err
+	}
+
+	targetSlot, err := ApplySignedABUpdate(ctx, abCfg, resolved.manifest, artifact)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if cfg.OnApplied != nil {
+		cfg.OnApplied(resolved.manifest.Version)
+	}
+	return resolved.manifest, targetSlot, true, nil
+}
+
+// Run polls cfg.ReleaseURL on cfg.PollInterval until ctx is canceled. When
+// cfg.AutoApply is true, it verifies and flashes updates to the inactive A/B
+// slot via CheckAndApplyABRelease; otherwise it verifies and atomically stages
+// signed OTA releases via CheckAndStageRelease.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Verifier == nil {
 		return ErrNilVerifier
@@ -178,9 +339,43 @@ func Run(ctx context.Context, cfg Config) error {
 		interval = pollInterval
 	}
 
-	if _, _, err := CheckAndStageRelease(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
-		log.Printf("OTA check failed: %v", err)
+	var (
+		lastAppliedVersion string
+		lastStagedVersion  string
+	)
+	runOnce := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if cfg.AutoApply {
+			manifest, targetSlot, applied, err := CheckAndApplyABRelease(ctx, cfg, lastAppliedVersion)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					log.Printf("OTA A/B check failed: %v", err)
+				}
+				return
+			}
+			if applied && manifest != nil {
+				lastAppliedVersion = manifest.Version
+				log.Printf("OTA A/B update applied: version=%s target_slot=%s", manifest.Version, targetSlot)
+			}
+			return
+		}
+
+		manifest, stagedPath, err := checkAndStageRelease(ctx, cfg, lastStagedVersion)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				log.Printf("OTA check failed: %v", err)
+			}
+			return
+		}
+		if stagedPath != "" && manifest != nil {
+			lastStagedVersion = manifest.Version
+			log.Printf("OTA update verified and staged: version=%s path=%s", manifest.Version, stagedPath)
+		}
 	}
+
+	runOnce()
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -190,15 +385,15 @@ func Run(ctx context.Context, cfg Config) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			if _, _, err := CheckAndStageRelease(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("OTA check failed: %v", err)
-			}
+			runOnce()
 		}
 	}
 }
 
 // Updater polls Flag_UpdateUrl hourly for the latest OS release, logging
 // transient errors and continuing to poll rather than terminating.
+//
+// Deprecated: Use Run with a pinned CRYPTO_SUITE_VERSION_V1 Verifier instead.
 func Updater() {
 	client := &http.Client{Timeout: httpClientTimeout}
 

@@ -22,14 +22,20 @@ package updater
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	rcnpb "retrocomp.network/librcn-api"
 	"retrocomp.network/pkg/keytable"
@@ -829,4 +835,265 @@ func FuzzDecodeUbootDat(f *testing.F) {
 			t.Fatalf("round-trip mismatch: got %+v, want %+v", roundTrip, st)
 		}
 	})
+}
+
+func TestResolveLiveABFlashConfig(t *testing.T) {
+	t.Parallel()
+
+	_, verifier := newTestOTACrypto(t, "ota-resolve-live-v1")
+	dir := t.TempDir()
+	cmdlinePath := filepath.Join(dir, "cmdline")
+	if err := os.WriteFile(cmdlinePath, []byte("console=tty1 root=/dev/mmcblk0p2 rootfstype=ext4 ro rootwait\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(cmdline) error: %v", err)
+	}
+	ubootPath := filepath.Join(dir, "uboot.dat")
+
+	cfg, err := ResolveLiveABFlashConfig(cmdlinePath, ubootPath, verifier, nil, nil)
+	if err != nil {
+		t.Fatalf("ResolveLiveABFlashConfig() error: %v", err)
+	}
+	if cfg.ActiveSlot != SlotA || cfg.SlotAPath != "/dev/mmcblk0p2" || cfg.SlotBPath != "/dev/mmcblk0p3" || cfg.UbootDatPath != ubootPath {
+		t.Fatalf("ResolveLiveABFlashConfig() = %+v, want SlotA /dev/mmcblk0p2 /dev/mmcblk0p3 %q", cfg, ubootPath)
+	}
+}
+
+func TestCheckAndApplyABRelease_EndToEnd(t *testing.T) {
+	t.Parallel()
+
+	signer, verifier := newTestOTACrypto(t, "ota-ab-e2e-v1")
+	dir := t.TempDir()
+	slotAPath := filepath.Join(dir, "slotA.img")
+	slotBPath := filepath.Join(dir, "slotB.img")
+	ubootPath := filepath.Join(dir, "uboot.dat")
+
+	slotAOrig := bytes.Repeat([]byte("ACTIVE-SLOT-A-V1.0.0-"), 512)
+	slotBOrig := bytes.Repeat([]byte("INACTIVE-SLOT-B-OLD-"), 256)
+	if err := os.WriteFile(slotAPath, slotAOrig, 0o600); err != nil {
+		t.Fatalf("WriteFile(slotA) error: %v", err)
+	}
+	if err := os.WriteFile(slotBPath, slotBOrig, 0o600); err != nil {
+		t.Fatalf("WriteFile(slotB) error: %v", err)
+	}
+	initState := UbootState{Version: UbootDatVersion, BootCounter: 0, ActiveSlot: SlotA}
+	if err := WriteUbootDatAtomic(ubootPath, initState); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(init) error: %v", err)
+	}
+
+	newRootfs := bytes.Repeat([]byte("ALPINE-3.24-EXT4-ROOTFS-V2.5.0-"), 2048)
+	gzRootfs := gzipBytes(t, newRootfs)
+	validManifest, err := SignReleaseManifest(signer, "v2.5.0", "rcn_os_update.img.gz", gzRootfs)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+	validManifestJSON, err := json.Marshal(validManifest)
+	if err != nil {
+		t.Fatalf("json.Marshal(manifest) error: %v", err)
+	}
+
+	var (
+		wrongAssetHits  atomic.Int32
+		updateAssetHits atomic.Int32
+		manifestPayload atomic.Value
+		srv             *httptest.Server
+	)
+	manifestPayload.Store(validManifestJSON)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		resp := GithubReleaseResult{
+			Name:    "RCN OS v2.5.0",
+			TagName: "v2.5.0",
+			Assets: []GithubAsset{
+				{Name: "rcn_os.img.gz", BrowserDownloadUrl: srv.URL + "/assets/rcn_os.img.gz"},
+				{Name: "rcn_os.img.gz.sha256", BrowserDownloadUrl: srv.URL + "/assets/rcn_os.img.gz.sha256"},
+				{Name: "rcn_os_update.img.gz", BrowserDownloadUrl: srv.URL + "/assets/rcn_os_update.img.gz"},
+				{Name: "rcn_os_update.img.gz.sha256", BrowserDownloadUrl: srv.URL + "/assets/rcn_os_update.img.gz.sha256"},
+				{Name: "release-manifest.json", BrowserDownloadUrl: srv.URL + "/assets/release-manifest.json"},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp) // Test fixture response writer.
+	})
+	mux.HandleFunc("/assets/rcn_os.img.gz", func(w http.ResponseWriter, r *http.Request) {
+		wrongAssetHits.Add(1)
+		_, _ = w.Write([]byte("full-disk-image-must-not-be-downloaded")) // Test fixture response writer.
+	})
+	mux.HandleFunc("/assets/rcn_os.img.gz.sha256", func(w http.ResponseWriter, r *http.Request) {
+		wrongAssetHits.Add(1)
+		_, _ = w.Write([]byte("sha256")) // Test fixture response writer.
+	})
+	mux.HandleFunc("/assets/rcn_os_update.img.gz.sha256", func(w http.ResponseWriter, r *http.Request) {
+		wrongAssetHits.Add(1)
+		_, _ = w.Write([]byte("sha256")) // Test fixture response writer.
+	})
+	mux.HandleFunc("/assets/rcn_os_update.img.gz", func(w http.ResponseWriter, r *http.Request) {
+		updateAssetHits.Add(1)
+		_, _ = w.Write(gzRootfs) // Test fixture response writer.
+	})
+	mux.HandleFunc("/assets/release-manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(manifestPayload.Load().([]byte)) // Test fixture response writer.
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	var (
+		remountEvents []string
+		appliedVers   []string
+	)
+	cfg := Config{
+		ReleaseURL:     srv.URL + "/releases/latest",
+		ArtifactName:   "rcn_os_update.img.gz",
+		CurrentVersion: "v1.0.0",
+		Verifier:       verifier,
+		Client:         srv.Client(),
+		AutoApply:      true,
+		ABFlash: ABFlashConfig{
+			ActiveSlot:   SlotA,
+			SlotAPath:    slotAPath,
+			SlotBPath:    slotBPath,
+			UbootDatPath: ubootPath,
+			RemountBootRW: func() error {
+				remountEvents = append(remountEvents, "rw")
+				return nil
+			},
+			RemountBootRO: func() error {
+				remountEvents = append(remountEvents, "ro")
+				return nil
+			},
+		},
+		OnApplied: func(version string) {
+			appliedVers = append(appliedVers, version)
+		},
+	}
+
+	gotManifest, targetSlot, applied, err := CheckAndApplyABRelease(t.Context(), cfg, "")
+	if err != nil {
+		t.Fatalf("CheckAndApplyABRelease() error: %v", err)
+	}
+	if !applied || targetSlot != SlotB || gotManifest.Version != "v2.5.0" {
+		t.Fatalf("CheckAndApplyABRelease() = (%+v, %v, %v), want (v2.5.0, SlotB, true)", gotManifest, targetSlot, applied)
+	}
+	if wrongAssetHits.Load() != 0 || updateAssetHits.Load() != 1 {
+		t.Fatalf("asset download counts wrong=%d update=%d, want 0 and 1", wrongAssetHits.Load(), updateAssetHits.Load())
+	}
+	if len(remountEvents) != 2 || remountEvents[0] != "rw" || remountEvents[1] != "ro" {
+		t.Errorf("remount events = %v, want [rw ro]", remountEvents)
+	}
+	if len(appliedVers) != 1 || appliedVers[0] != "v2.5.0" {
+		t.Errorf("OnApplied versions = %v, want [v2.5.0]", appliedVers)
+	}
+
+	// Active Slot A must be untouched; inactive Slot B must contain exact decompressed rootfs.
+	gotA, err := os.ReadFile(slotAPath)
+	if err != nil {
+		t.Fatalf("ReadFile(slotA) error: %v", err)
+	}
+	if !bytes.Equal(gotA, slotAOrig) {
+		t.Fatalf("active slot A was modified during CheckAndApplyABRelease")
+	}
+	gotB, err := os.ReadFile(slotBPath)
+	if err != nil {
+		t.Fatalf("ReadFile(slotB) error: %v", err)
+	}
+	if !bytes.Equal(gotB, newRootfs) {
+		t.Fatalf("target slot B content mismatch (got %d bytes, want %d)", len(gotB), len(newRootfs))
+	}
+
+	// uboot.dat must flip ActiveSlot to SlotB with BootCounter = 0.
+	gotUboot, err := ReadUbootDat(ubootPath)
+	if err != nil {
+		t.Fatalf("ReadUbootDat() error: %v", err)
+	}
+	wantUboot := UbootState{Version: UbootDatVersion, BootCounter: 0, ActiveSlot: SlotB}
+	if gotUboot != wantUboot {
+		t.Fatalf("uboot.dat = %+v, want %+v", gotUboot, wantUboot)
+	}
+
+	// Calling again with lastAppliedVersion == "v2.5.0" must skip without downloading or re-flashing.
+	_, skipSlot, skipApplied, err := CheckAndApplyABRelease(t.Context(), cfg, "v2.5.0")
+	if err != nil {
+		t.Fatalf("CheckAndApplyABRelease(lastApplied) error: %v", err)
+	}
+	if skipApplied || skipSlot != 0 {
+		t.Errorf("CheckAndApplyABRelease(lastApplied) = (slot=%v, applied=%v), want (0, false)", skipSlot, skipApplied)
+	}
+	if updateAssetHits.Load() != 1 {
+		t.Errorf("lastAppliedVersion skip triggered extra download: hits=%d, want 1", updateAssetHits.Load())
+	}
+
+	// Calling again with CurrentVersion == "v2.5.0" must also skip cleanly.
+	cfgSameVer := cfg
+	cfgSameVer.CurrentVersion = "v2.5.0"
+	_, skipSlot, skipApplied, err = CheckAndApplyABRelease(t.Context(), cfgSameVer, "")
+	if err != nil {
+		t.Fatalf("CheckAndApplyABRelease(CurrentVersion match) error: %v", err)
+	}
+	if skipApplied || skipSlot != 0 || updateAssetHits.Load() != 1 || len(appliedVers) != 1 {
+		t.Errorf("CurrentVersion match did not skip cleanly (slot=%v, applied=%v, hits=%d, callbacks=%v)",
+			skipSlot, skipApplied, updateAssetHits.Load(), appliedVers)
+	}
+
+	// Run() in AutoApply mode applies once, deduplicates subsequent ticks via lastAppliedVersion,
+	// and exits cleanly when context is canceled.
+	runDir := t.TempDir()
+	runSlotA := filepath.Join(runDir, "slotA.img")
+	runSlotB := filepath.Join(runDir, "slotB.img")
+	runUboot := filepath.Join(runDir, "uboot.dat")
+	if err := os.WriteFile(runSlotA, slotAOrig, 0o600); err != nil {
+		t.Fatalf("WriteFile(runSlotA) error: %v", err)
+	}
+	if err := os.WriteFile(runSlotB, slotBOrig, 0o600); err != nil {
+		t.Fatalf("WriteFile(runSlotB) error: %v", err)
+	}
+	if err := WriteUbootDatAtomic(runUboot, initState); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(runUboot) error: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	var runAppliedCount atomic.Int32
+	appliedCh := make(chan string, 2)
+	runCfg := Config{
+		ReleaseURL:     srv.URL + "/releases/latest",
+		ArtifactName:   "rcn_os_update.img.gz",
+		CurrentVersion: "v1.0.0",
+		Verifier:       verifier,
+		Client:         srv.Client(),
+		PollInterval:   15 * time.Millisecond,
+		AutoApply:      true,
+		ABFlash: ABFlashConfig{
+			ActiveSlot:   SlotA,
+			SlotAPath:    runSlotA,
+			SlotBPath:    runSlotB,
+			UbootDatPath: runUboot,
+		},
+		OnApplied: func(version string) {
+			runAppliedCount.Add(1)
+			appliedCh <- version
+		},
+	}
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- Run(runCtx, runCfg)
+	}()
+
+	select {
+	case ver := <-appliedCh:
+		if ver != "v2.5.0" {
+			cancelRun()
+			t.Fatalf("Run() applied version = %q, want v2.5.0", ver)
+		}
+	case <-time.After(5 * time.Second):
+		cancelRun()
+		t.Fatal("timed out waiting for Run(AutoApply) to apply signed A/B update")
+	}
+
+	// Allow several poll intervals to pass and confirm the same version is NOT re-applied.
+	time.Sleep(60 * time.Millisecond)
+	cancelRun()
+	if err := <-runErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() exit error = %v, want context.Canceled", err)
+	}
+	if runAppliedCount.Load() != 1 {
+		t.Errorf("Run() applied count = %d, want 1 (must deduplicate via lastAppliedVersion)", runAppliedCount.Load())
+	}
 }

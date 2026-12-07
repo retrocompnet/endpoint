@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -18,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1977,4 +1980,272 @@ func TestRunMockBackendsPersistsWireGuardIdentityAcrossRestart(t *testing.T) {
 	if secondPub != firstPub {
 		t.Fatalf("--use-mock-backends restart changed WireGuard public key: got %q, want %q", secondPub, firstPub)
 	}
+}
+
+func TestRunSignedOTAWiring(t *testing.T) {
+	t.Parallel()
+
+	t.Run("readOSVersion_file_and_fallback", func(t *testing.T) {
+		t.Parallel()
+		verFile := filepath.Join(t.TempDir(), "version")
+		if err := os.WriteFile(verFile, []byte("  v2.1.0\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(version) error: %v", err)
+		}
+		if got := readOSVersion(verFile); got != "v2.1.0" {
+			t.Errorf("readOSVersion(%q) = %q, want v2.1.0", verFile, got)
+		}
+		if got := readOSVersion(filepath.Join(t.TempDir(), "missing")); got != RcnEndpointVersion {
+			t.Errorf("readOSVersion(missing) = %q, want %q", got, RcnEndpointVersion)
+		}
+	})
+
+	signer, err := keytable.GenerateSignerV1("endpoint-ota-test-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "ota-pub.json")
+	if err := keytable.SavePublicKeyV1(pubPath, signer.PublicKeyV1()); err != nil {
+		t.Fatalf("SavePublicKeyV1() error: %v", err)
+	}
+
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	wantRootfs := bytes.Repeat([]byte("RCN-OS-V3.0.0-ROOTFS-"), 512)
+	if _, err := gz.Write(wantRootfs); err != nil {
+		t.Fatalf("gzip.Write() error: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip.Close() error: %v", err)
+	}
+	gzBytes := gzBuf.Bytes()
+
+	manifest, err := updater.SignReleaseManifest(signer, "v3.0.0", "rcn_os_update.img.gz", gzBytes)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("json.Marshal(manifest) error: %v", err)
+	}
+
+	t.Run("disabled_without_v1_pubkey_never_polls", func(t *testing.T) {
+		t.Parallel()
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		var wg sync.WaitGroup
+		if err := startSignedOTAUpdater(t.Context(), logger, &wg, endpointConfig{
+			dataPath:     t.TempDir(),
+			otaUpdateURL: srv.URL + "/releases/latest",
+		}, nil, ""); err != nil {
+			t.Fatalf("startSignedOTAUpdater(no key) error: %v", err)
+		}
+		wg.Wait()
+		if hits.Load() != 0 {
+			t.Fatalf("unconfigured OTA updater made %d HTTP requests, want 0", hits.Load())
+		}
+		if !strings.Contains(logBuf.String(), "OTA updater disabled: no V1 public key file configured") {
+			t.Errorf("log output %q missing disabled info message", logBuf.String())
+		}
+	})
+
+	t.Run("run_stages_signed_release_in_mock_mode_and_stops_cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		var srv *httptest.Server
+		mux := http.NewServeMux()
+		mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+			resp := updater.GithubReleaseResult{
+				Name:    "v3.0.0",
+				TagName: "v3.0.0",
+				Assets: []updater.GithubAsset{
+					{Name: "rcn_os.img.gz", BrowserDownloadUrl: srv.URL + "/rcn_os.img.gz"},
+					{Name: "rcn_os_update.img.gz", BrowserDownloadUrl: srv.URL + "/rcn_os_update.img.gz"},
+					{Name: "release-manifest.json", BrowserDownloadUrl: srv.URL + "/release-manifest.json"},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp) // Test fixture response writer.
+		})
+		mux.HandleFunc("/rcn_os_update.img.gz", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(gzBytes) // Test fixture response writer.
+		})
+		mux.HandleFunc("/release-manifest.json", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(manifestJSON) // Test fixture response writer.
+		})
+		srv = httptest.NewServer(mux)
+		defer srv.Close()
+
+		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(probe) error: %v", err)
+		}
+		httpAddr := probeLis.Addr().String()
+		if err := probeLis.Close(); err != nil {
+			t.Fatalf("probeLis.Close() error: %v", err)
+		}
+
+		dataDir := t.TempDir()
+		verFile := filepath.Join(t.TempDir(), "version")
+		if err := os.WriteFile(verFile, []byte("v2.0.0\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(version) error: %v", err)
+		}
+
+		stagedCh := make(chan string, 1)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- run(runCtx, logger, endpointConfig{
+				listen:           httpAddr,
+				dataPath:         dataDir,
+				otaUpdateURL:     srv.URL + "/releases/latest",
+				otaPubFile:       pubPath,
+				otaArtifactName:  "rcn_os_update.img.gz",
+				otaOSVersionFile: verFile,
+				otaAutoApply:     true, // Must be ignored under useMockBackends.
+				otaCheckInterval: 50 * time.Millisecond,
+				otaHTTPClient:    srv.Client(),
+				useMockBackends:  true,
+				onOTAStaged: func(m *updater.ReleaseManifest, path string) {
+					select {
+					case stagedCh <- path:
+					default:
+					}
+				},
+			})
+		}()
+
+		select {
+		case stagedPath := <-stagedCh:
+			wantPath := filepath.Join(dataDir, "ota-staging", updater.StagedArtifactFilename)
+			if stagedPath != wantPath {
+				cancelRun()
+				t.Fatalf("stagedPath = %q, want %q", stagedPath, wantPath)
+			}
+			got, err := os.ReadFile(stagedPath)
+			if err != nil {
+				cancelRun()
+				t.Fatalf("ReadFile(%q) error: %v", stagedPath, err)
+			}
+			if !bytes.Equal(got, gzBytes) {
+				cancelRun()
+				t.Fatalf("staged artifact bytes mismatch")
+			}
+		case <-time.After(5 * time.Second):
+			cancelRun()
+			t.Fatal("timed out waiting for signed OTA artifact staging")
+		}
+
+		cancelRun()
+		if err := <-runErrCh; err != nil {
+			t.Fatalf("run() exited with error: %v", err)
+		}
+	})
+
+	t.Run("auto_apply_uses_coord_pub_fallback_and_triggers_reboot_hook", func(t *testing.T) {
+		t.Parallel()
+
+		var srv *httptest.Server
+		mux := http.NewServeMux()
+		mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+			resp := updater.GithubReleaseResult{
+				Name:    "v3.0.0",
+				TagName: "v3.0.0",
+				Assets: []updater.GithubAsset{
+					{Name: "rcn_os_update.img.gz", BrowserDownloadUrl: srv.URL + "/rcn_os_update.img.gz"},
+					{Name: "release-manifest.json", BrowserDownloadUrl: srv.URL + "/release-manifest.json"},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp) // Test fixture response writer.
+		})
+		mux.HandleFunc("/rcn_os_update.img.gz", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(gzBytes) // Test fixture response writer.
+		})
+		mux.HandleFunc("/release-manifest.json", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(manifestJSON) // Test fixture response writer.
+		})
+		srv = httptest.NewServer(mux)
+		defer srv.Close()
+
+		dir := t.TempDir()
+		slotAPath := filepath.Join(dir, "slotA.img")
+		slotBPath := filepath.Join(dir, "slotB.img")
+		ubootPath := filepath.Join(dir, "uboot.dat")
+		if err := os.WriteFile(slotAPath, []byte("slot-a-orig"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotA) error: %v", err)
+		}
+		if err := os.WriteFile(slotBPath, []byte("slot-b-old"), 0o600); err != nil {
+			t.Fatalf("WriteFile(slotB) error: %v", err)
+		}
+		if err := updater.WriteUbootDatAtomic(ubootPath, updater.UbootState{
+			Version:     updater.UbootDatVersion,
+			BootCounter: 0,
+			ActiveSlot:  updater.SlotA,
+		}); err != nil {
+			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+		}
+
+		rebootCh := make(chan struct{}, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		var wg sync.WaitGroup
+		if err := startSignedOTAUpdater(ctx, logger, &wg, endpointConfig{
+			dataPath:         dir,
+			coordPubFile:     pubPath, // Fallback when otaPubFile is empty.
+			otaUpdateURL:     srv.URL + "/releases/latest",
+			otaArtifactName:  "rcn_os_update.img.gz",
+			otaAutoApply:     true,
+			otaAutoReboot:    true,
+			otaCheckInterval: 50 * time.Millisecond,
+			otaHTTPClient:    srv.Client(),
+			otaABFlashConfig: &updater.ABFlashConfig{
+				ActiveSlot:   updater.SlotA,
+				SlotAPath:    slotAPath,
+				SlotBPath:    slotBPath,
+				UbootDatPath: ubootPath,
+			},
+			otaRebootFn: func() error {
+				select {
+				case rebootCh <- struct{}{}:
+				default:
+				}
+				return nil
+			},
+		}, nil, ""); err != nil {
+			cancel()
+			t.Fatalf("startSignedOTAUpdater(auto-apply) error: %v", err)
+		}
+
+		select {
+		case <-rebootCh:
+		case <-time.After(5 * time.Second):
+			cancel()
+			wg.Wait()
+			t.Fatal("timed out waiting for auto-apply + reboot hook")
+		}
+		cancel()
+		wg.Wait()
+
+		gotB, err := os.ReadFile(slotBPath)
+		if err != nil {
+			t.Fatalf("ReadFile(slotB) error: %v", err)
+		}
+		if !bytes.Equal(gotB, wantRootfs) {
+			t.Fatalf("slotB content mismatch after auto-apply")
+		}
+		gotUboot, err := updater.ReadUbootDat(ubootPath)
+		if err != nil {
+			t.Fatalf("ReadUbootDat() error: %v", err)
+		}
+		if gotUboot != (updater.UbootState{Version: updater.UbootDatVersion, BootCounter: 0, ActiveSlot: updater.SlotB}) {
+			t.Fatalf("uboot.dat = %+v, want SlotB with BootCounter=0", gotUboot)
+		}
+	})
 }

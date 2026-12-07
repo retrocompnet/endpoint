@@ -96,6 +96,12 @@ var (
 	flagTLSServerName    = flag.String("tls-server-name", "", "Optional TLS SNI server name override for coordination server")
 	flagUbootDat         = flag.String("uboot-dat", "", "Path to U-Boot A/B boot state file (e.g. /uboot/uboot.dat)")
 	flagConfirmBoot      = flag.Bool("confirm-boot", false, "Reset U-Boot A/B boot counter after startup checks and HTTP listener bind succeed")
+	flagOTAPubFile       = flag.String("ota-pub-file", "", "Path to pinned OTA PublicKeyV1 JSON file (defaults to --coord-pub-file when set)")
+	flagOTAArtifactName  = flag.String("ota-artifact-name", "rcn_os_update.img.gz", "Expected signed OTA release artifact filename")
+	flagOTAOSVersionFile = flag.String("ota-os-version-file", "/etc/rcn/version", "Path to file containing the currently running OS version string")
+	flagOTAAutoApply     = flag.Bool("ota-auto-apply", false, "Automatically flash verified OTA updates to the inactive A/B slot (disabled under --use-mock-backends)")
+	flagOTAAutoReboot    = flag.Bool("ota-auto-reboot", false, "Trigger /sbin/reboot after --ota-auto-apply succeeds")
+	flagOTACheckInterval = flag.Duration("ota-check-interval", time.Hour, "Interval between signed OTA update checks")
 	flagUseMockBackends  = flag.Bool("use-mock-backends", false, "Use in-memory WireGuard and NAT backends for non-root local testing")
 )
 
@@ -136,6 +142,18 @@ type endpointConfig struct {
 	confirmBoot      bool
 	remountBootRW    func() error
 	remountBootRO    func() error
+	otaUpdateURL     string
+	otaPubFile       string
+	otaArtifactName  string
+	otaOSVersionFile string
+	otaAutoApply     bool
+	otaAutoReboot    bool
+	otaCheckInterval time.Duration
+	otaHTTPClient    *http.Client
+	otaABFlashConfig *updater.ABFlashConfig
+	otaRebootFn      func() error
+	onOTAStaged      func(manifest *updater.ReleaseManifest, stagedPath string)
+	onOTAApplied     func(version string)
 	useMockBackends  bool
 	wgBackend        wireguard.Backend
 	probeInterval    time.Duration
@@ -300,6 +318,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	if cfg.wgSyncDebounce < 0 {
 		return fmt.Errorf("--wg-sync-debounce must be non-negative, got %v", cfg.wgSyncDebounce)
 	}
+	if cfg.otaCheckInterval < 0 {
+		return fmt.Errorf("--ota-check-interval must be non-negative, got %v", cfg.otaCheckInterval)
+	}
 	wgListenPort := uint16(cfg.wgListenPort)
 	if wgListenPort == 0 {
 		wgListenPort = wireguard.DefaultListenPort
@@ -386,6 +407,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		coordConn         *grpc.ClientConn
 		coordClient       rcnpb.CoordinationClient
 		ipAllocClient     rcnpb.IPAllocationClient
+		coordVerifier     *keytable.Verifier
+		coordKeyID        string
 		stunRefresher     *traversal.STUNRefresher
 		relayFallback     *traversal.RelayFallback
 		wgBridge          *traversal.WGBridge
@@ -470,6 +493,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		if err != nil {
 			return fmt.Errorf("initialize keytable verifier: %w", err)
 		}
+		coordVerifier = verifier
+		coordKeyID = pubKey.KeyID
 
 		dialOpt, err := buildCoordDialOption(cfg)
 		if err != nil {
@@ -729,6 +754,10 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		}
 	}()
 
+	if err := startSignedOTAUpdater(runCtx, logger, &syncWG, cfg, coordVerifier, coordKeyID); err != nil {
+		return err
+	}
+
 	lis, err := net.Listen("tcp", cfg.listen)
 	if err != nil {
 		return fmt.Errorf("listen on %q: %w", cfg.listen, err)
@@ -817,16 +846,184 @@ func bootRemountFuncs(cfg endpointConfig) (func() error, func() error) {
 	return nil, nil
 }
 
+func readOSVersion(path string) string {
+	if path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return RcnEndpointVersion
+}
+
+func triggerSystemReboot() error {
+	out, err := exec.Command("/sbin/reboot").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("/sbin/reboot: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func startSignedOTAUpdater(
+	ctx context.Context,
+	logger *slog.Logger,
+	wg *sync.WaitGroup,
+	cfg endpointConfig,
+	coordVerifier *keytable.Verifier,
+	coordKeyID string,
+) error {
+	otaPubFile := cfg.otaPubFile
+	if otaPubFile == "" {
+		otaPubFile = cfg.coordPubFile
+	}
+	if otaPubFile == "" {
+		logger.Info("OTA updater disabled: no V1 public key file configured (--ota-pub-file / --coord-pub-file)")
+		return nil
+	}
+	if cfg.otaUpdateURL == "" {
+		logger.Info("OTA updater disabled: empty --update-url")
+		return nil
+	}
+
+	var (
+		otaVerifier *keytable.Verifier
+		otaKeyID    string
+	)
+	if coordVerifier != nil && otaPubFile == cfg.coordPubFile {
+		otaVerifier = coordVerifier
+		otaKeyID = coordKeyID
+	} else {
+		pubKey, err := keytable.LoadPublicKeyV1(otaPubFile)
+		if err != nil {
+			return fmt.Errorf("load pinned OTA public key %q: %w", otaPubFile, err)
+		}
+		verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, pubKey)
+		if err != nil {
+			return fmt.Errorf("initialize OTA verifier: %w", err)
+		}
+		otaVerifier = verifier
+		otaKeyID = pubKey.KeyID
+	}
+
+	artifactName := cfg.otaArtifactName
+	if artifactName == "" {
+		artifactName = "rcn_os_update.img.gz"
+	}
+	currentVersion := readOSVersion(cfg.otaOSVersionFile)
+	stagingDir := filepath.Join(cfg.dataPath, "ota-staging")
+	checkInterval := cfg.otaCheckInterval
+	if checkInterval <= 0 {
+		checkInterval = time.Hour
+	}
+
+	autoApply := cfg.otaAutoApply && !cfg.useMockBackends
+	if cfg.otaAutoApply && cfg.useMockBackends {
+		logger.Warn("--ota-auto-apply ignored in --use-mock-backends mode; staging updates only")
+	}
+
+	otaCfg := updater.Config{
+		ReleaseURL:     cfg.otaUpdateURL,
+		ArtifactName:   artifactName,
+		CurrentVersion: currentVersion,
+		StagingDir:     stagingDir,
+		Verifier:       otaVerifier,
+		Client:         cfg.otaHTTPClient,
+		PollInterval:   checkInterval,
+		AutoApply:      autoApply,
+		OnStaged: func(manifest *updater.ReleaseManifest, stagedPath string) {
+			logger.Info("OTA update verified and staged",
+				"version", manifest.Version,
+				"artifact", manifest.ArtifactName,
+				"staged_path", stagedPath,
+			)
+			if cfg.onOTAStaged != nil {
+				cfg.onOTAStaged(manifest, stagedPath)
+			}
+		},
+	}
+
+	if autoApply {
+		if cfg.otaABFlashConfig != nil {
+			abCfg := *cfg.otaABFlashConfig
+			if abCfg.Verifier == nil {
+				abCfg.Verifier = otaVerifier
+			}
+			otaCfg.ABFlash = abCfg
+		} else {
+			ubootPath := cfg.ubootDatPath
+			if ubootPath == "" {
+				ubootPath = "/uboot/uboot.dat"
+			}
+			remountRW, remountRO := bootRemountFuncs(endpointConfig{
+				ubootDatPath:  ubootPath,
+				remountBootRW: cfg.remountBootRW,
+				remountBootRO: cfg.remountBootRO,
+			})
+			otaCfg.ResolveABFlash = func() (updater.ABFlashConfig, error) {
+				return updater.ResolveLiveABFlashConfig("/proc/cmdline", ubootPath, otaVerifier, remountRW, remountRO)
+			}
+		}
+		otaCfg.OnApplied = func(version string) {
+			logger.Info("OTA A/B update applied", "version", version)
+			if cfg.onOTAApplied != nil {
+				cfg.onOTAApplied(version)
+			}
+			if cfg.otaAutoReboot {
+				rebootFn := cfg.otaRebootFn
+				if rebootFn == nil {
+					rebootFn = triggerSystemReboot
+				}
+				logger.Info("triggering system reboot after OTA A/B update", "version", version)
+				if rebootErr := rebootFn(); rebootErr != nil {
+					logger.Error("OTA auto-reboot failed", "version", version, "err", rebootErr)
+				}
+			}
+		}
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if otaErr := updater.Run(ctx, otaCfg); otaErr != nil && !errors.Is(otaErr, context.Canceled) {
+			logger.Error("signed OTA updater exited with error", "err", otaErr)
+		}
+	}()
+
+	logger.Info("started signed OTA updater",
+		"update_url", cfg.otaUpdateURL,
+		"ota_key_id", otaKeyID,
+		"artifact_name", artifactName,
+		"current_version", currentVersion,
+		"auto_apply", autoApply,
+		"auto_reboot", autoApply && cfg.otaAutoReboot,
+		"check_interval", checkInterval,
+		"staging_dir", stagingDir,
+	)
+	return nil
+}
+
 func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	logger.Info("RCN Endpoint starting", "version", RcnEndpointVersion)
 
-	go updater.Updater()
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	updateURL := *updater.Flag_UpdateUrl
+	if *flagUseMockBackends {
+		updateURLSet := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "update-url" {
+				updateURLSet = true
+			}
+		})
+		if !updateURLSet {
+			updateURL = ""
+		}
+	}
 
 	cfg := endpointConfig{
 		listen:           *flagListen,
@@ -855,6 +1052,13 @@ func main() {
 		tlsServerName:    *flagTLSServerName,
 		ubootDatPath:     *flagUbootDat,
 		confirmBoot:      *flagConfirmBoot,
+		otaUpdateURL:     updateURL,
+		otaPubFile:       *flagOTAPubFile,
+		otaArtifactName:  *flagOTAArtifactName,
+		otaOSVersionFile: *flagOTAOSVersionFile,
+		otaAutoApply:     *flagOTAAutoApply,
+		otaAutoReboot:    *flagOTAAutoReboot,
+		otaCheckInterval: *flagOTACheckInterval,
 		useMockBackends:  *flagUseMockBackends,
 	}
 	if err := run(ctx, logger, cfg); err != nil {

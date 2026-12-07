@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -576,5 +578,365 @@ func FuzzVerifyReleaseManifest(f *testing.F) {
 		if err := VerifyReleaseManifest(verifier, m, artifact); err != nil {
 			t.Fatalf("non-deterministic VerifyReleaseManifest result: %v", err)
 		}
+	})
+}
+
+type repeatingByteReader struct {
+	pattern   byte
+	remaining int64
+}
+
+func (r *repeatingByteReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := range n {
+		p[i] = r.pattern
+	}
+	r.remaining -= int64(n)
+	return n, nil
+}
+
+func TestManifestSizeBoundsAndStreamingHelpers(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("ota-stream-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	// Verify MaxArtifactBytes is 256 MiB and accommodates >64 MiB Alpine rootfs images
+	// (e.g., 67 MiB) via streaming without allocating 67 MiB on the heap.
+	const size67MiB int64 = 67 << 20
+	if MaxArtifactBytes != 256<<20 {
+		t.Fatalf("MaxArtifactBytes = %d, want %d (256 MiB)", MaxArtifactBytes, int64(256<<20))
+	}
+
+	manifest67, err := SignReleaseManifestReader(signer, "v2.4.0", "rcn_os_update.img.gz", &repeatingByteReader{
+		pattern:   0x5a,
+		remaining: size67MiB,
+	}, 0)
+	if err != nil {
+		t.Fatalf("SignReleaseManifestReader(67 MiB) error: %v", err)
+	}
+	if manifest67.SizeBytes != size67MiB {
+		t.Fatalf("manifest67.SizeBytes = %d, want %d", manifest67.SizeBytes, size67MiB)
+	}
+
+	raw67, err := json.Marshal(manifest67)
+	if err != nil {
+		t.Fatalf("json.Marshal(manifest67) error: %v", err)
+	}
+	parsed67, err := ParseReleaseManifest(raw67)
+	if err != nil {
+		t.Fatalf("ParseReleaseManifest(67 MiB) error: %v", err)
+	}
+	if err := VerifyReleaseManifestReader(verifier, parsed67, &repeatingByteReader{
+		pattern:   0x5a,
+		remaining: size67MiB,
+	}); err != nil {
+		t.Fatalf("VerifyReleaseManifestReader(67 MiB valid) error: %v", err)
+	}
+
+	// Tampered byte in 67 MiB stream must fail with ErrHashMismatch.
+	if err := VerifyReleaseManifestReader(verifier, parsed67, &repeatingByteReader{
+		pattern:   0x5b,
+		remaining: size67MiB,
+	}); !errors.Is(err, ErrHashMismatch) {
+		t.Errorf("VerifyReleaseManifestReader(67 MiB tampered) error = %v, want %v", err, ErrHashMismatch)
+	}
+
+	// Truncated stream must fail with ErrSizeMismatch.
+	if err := VerifyReleaseManifestReader(verifier, parsed67, &repeatingByteReader{
+		pattern:   0x5a,
+		remaining: size67MiB - 1,
+	}); !errors.Is(err, ErrSizeMismatch) {
+		t.Errorf("VerifyReleaseManifestReader(truncated) error = %v, want %v", err, ErrSizeMismatch)
+	}
+
+	// Boundary checks on ParseReleaseManifest: exact 256 MiB valid, 256 MiB + 1 rejected.
+	exact256 := *manifest67
+	exact256.SizeBytes = MaxArtifactBytes
+	raw256, err := json.Marshal(&exact256)
+	if err != nil {
+		t.Fatalf("json.Marshal(256 MiB) error: %v", err)
+	}
+	if _, err := ParseReleaseManifest(raw256); err != nil {
+		t.Errorf("ParseReleaseManifest(256 MiB exact) error: %v", err)
+	}
+
+	over256 := *manifest67
+	over256.SizeBytes = MaxArtifactBytes + 1
+	rawOver256, err := json.Marshal(&over256)
+	if err != nil {
+		t.Fatalf("json.Marshal(256 MiB + 1) error: %v", err)
+	}
+	if _, err := ParseReleaseManifest(rawOver256); !errors.Is(err, ErrArtifactTooLarge) || !errors.Is(err, ErrInvalidManifest) {
+		t.Errorf("ParseReleaseManifest(256 MiB + 1) error = %v, want both ErrArtifactTooLarge and ErrInvalidManifest", err)
+	}
+
+	// SignReleaseManifestReader rejects streams exceeding custom maxBytes and MaxArtifactBytes.
+	if _, err := SignReleaseManifestReader(signer, "v2.4.1", "too-big.img.gz", &repeatingByteReader{
+		pattern:   0xaa,
+		remaining: 2048,
+	}, 1024); !errors.Is(err, ErrArtifactTooLarge) {
+		t.Errorf("SignReleaseManifestReader(>maxBytes) error = %v, want %v", err, ErrArtifactTooLarge)
+	}
+	if _, err := SignReleaseManifestReader(signer, "v2.4.1", "too-big.img.gz", &repeatingByteReader{
+		pattern:   0xaa,
+		remaining: MaxArtifactBytes + 1,
+	}, 0); !errors.Is(err, ErrArtifactTooLarge) {
+		t.Errorf("SignReleaseManifestReader(>MaxArtifactBytes) error = %v, want %v", err, ErrArtifactTooLarge)
+	}
+}
+
+func TestCheckAndStageRelease_ManifestDrivenAssetSelection(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("ota-select-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	updateArtifact := []byte("verified-rcn-os-update-payload-v2.4.0")
+	manifest, err := SignReleaseManifest(signer, "v2.4.0", "rcn_os_update.img.gz", updateArtifact)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("json.Marshal(manifest) error: %v", err)
+	}
+
+	newMultiAssetServer := func(t *testing.T, servedManifest []byte, includeManifest, includeTarget bool) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var wrongAssetHits atomic.Int32
+		var targetAssetHits atomic.Int32
+		var srv *httptest.Server
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+			assets := []GithubAsset{
+				{Name: "rcn_os.img.gz", BrowserDownloadUrl: srv.URL + "/assets/rcn_os.img.gz"},
+				{Name: "rcn_os.img.gz.sha256", BrowserDownloadUrl: srv.URL + "/assets/rcn_os.img.gz.sha256"},
+			}
+			if includeTarget {
+				assets = append(assets, GithubAsset{
+					Name:               "rcn_os_update.img.gz",
+					BrowserDownloadUrl: srv.URL + "/assets/rcn_os_update.img.gz",
+				})
+			}
+			assets = append(assets, GithubAsset{
+				Name:               "rcn_os_update.img.gz.sha256",
+				BrowserDownloadUrl: srv.URL + "/assets/rcn_os_update.img.gz.sha256",
+			})
+			if includeManifest {
+				assets = append(assets, GithubAsset{
+					Name:               "release-manifest.json",
+					BrowserDownloadUrl: srv.URL + "/assets/release-manifest.json",
+				})
+			}
+			resp := GithubReleaseResult{
+				Name:    "RCN OS v2.4.0",
+				TagName: "v2.4.0",
+				Assets:  assets,
+			}
+			_ = json.NewEncoder(w).Encode(resp) // Test fixture response writer.
+		})
+		mux.HandleFunc("/assets/rcn_os.img.gz", func(w http.ResponseWriter, r *http.Request) {
+			wrongAssetHits.Add(1)
+			_, _ = w.Write([]byte("wrong-full-disk-image")) // Test fixture response writer.
+		})
+		mux.HandleFunc("/assets/rcn_os.img.gz.sha256", func(w http.ResponseWriter, r *http.Request) {
+			wrongAssetHits.Add(1)
+			_, _ = w.Write([]byte("sha256-full")) // Test fixture response writer.
+		})
+		mux.HandleFunc("/assets/rcn_os_update.img.gz.sha256", func(w http.ResponseWriter, r *http.Request) {
+			wrongAssetHits.Add(1)
+			_, _ = w.Write([]byte("sha256-update")) // Test fixture response writer.
+		})
+		mux.HandleFunc("/assets/rcn_os_update.img.gz", func(w http.ResponseWriter, r *http.Request) {
+			targetAssetHits.Add(1)
+			_, _ = w.Write(updateArtifact) // Test fixture response writer.
+		})
+		mux.HandleFunc("/assets/release-manifest.json", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(servedManifest) // Test fixture response writer.
+		})
+		srv = httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		return srv, &wrongAssetHits, &targetAssetHits
+	}
+
+	t.Run("selects_manifest_artifact_even_when_full_image_is_first_asset", func(t *testing.T) {
+		t.Parallel()
+		srv, wrongHits, targetHits := newMultiAssetServer(t, manifestJSON, true, true)
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+
+		var stagedVersion string
+		gotManifest, stagedPath, err := CheckAndStageRelease(t.Context(), Config{
+			ReleaseURL: srv.URL + "/releases/latest",
+			// Intentionally leave ArtifactName empty so selection MUST come from release-manifest.json.
+			ArtifactName: "",
+			StagingDir:   stagingDir,
+			Verifier:     verifier,
+			Client:       srv.Client(),
+			OnStaged: func(m *ReleaseManifest, path string) {
+				stagedVersion = m.Version
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckAndStageRelease() error: %v", err)
+		}
+		if wrongHits.Load() != 0 {
+			t.Fatalf("wrong non-manifest assets were fetched %d times, want 0", wrongHits.Load())
+		}
+		if targetHits.Load() != 1 {
+			t.Fatalf("target asset rcn_os_update.img.gz fetched %d times, want 1", targetHits.Load())
+		}
+		if gotManifest.Version != "v2.4.0" || gotManifest.ArtifactName != "rcn_os_update.img.gz" {
+			t.Fatalf("gotManifest = %+v, want v2.4.0 / rcn_os_update.img.gz", gotManifest)
+		}
+		if stagedVersion != "v2.4.0" {
+			t.Errorf("OnStaged version = %q, want v2.4.0", stagedVersion)
+		}
+		stagedBytes, err := os.ReadFile(stagedPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error: %v", stagedPath, err)
+		}
+		if !bytes.Equal(stagedBytes, updateArtifact) {
+			t.Errorf("staged bytes = %q, want %q", stagedBytes, updateArtifact)
+		}
+	})
+
+	t.Run("skips_download_when_current_version_matches_manifest", func(t *testing.T) {
+		t.Parallel()
+		srv, wrongHits, targetHits := newMultiAssetServer(t, manifestJSON, true, true)
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+
+		var onStagedCalled bool
+		gotManifest, stagedPath, err := CheckAndStageRelease(t.Context(), Config{
+			ReleaseURL:     srv.URL + "/releases/latest",
+			ArtifactName:   "rcn_os_update.img.gz",
+			CurrentVersion: "v2.4.0",
+			StagingDir:     stagingDir,
+			Verifier:       verifier,
+			Client:         srv.Client(),
+			OnStaged: func(*ReleaseManifest, string) {
+				onStagedCalled = true
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckAndStageRelease(up-to-date) error: %v", err)
+		}
+		if gotManifest == nil || gotManifest.Version != "v2.4.0" {
+			t.Fatalf("gotManifest = %+v, want version v2.4.0", gotManifest)
+		}
+		if stagedPath != "" || onStagedCalled {
+			t.Errorf("up-to-date release staged unexpected file (stagedPath=%q, onStaged=%v)", stagedPath, onStagedCalled)
+		}
+		if wrongHits.Load() != 0 || targetHits.Load() != 0 {
+			t.Errorf("up-to-date release downloaded assets (wrong=%d, target=%d), want 0", wrongHits.Load(), targetHits.Load())
+		}
+		assertEmptyDir(t, stagingDir)
+	})
+
+	t.Run("rejects_manifest_artifact_name_mismatch", func(t *testing.T) {
+		t.Parallel()
+		srv, wrongHits, targetHits := newMultiAssetServer(t, manifestJSON, true, true)
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+
+		_, _, err := CheckAndStageRelease(t.Context(), Config{
+			ReleaseURL:   srv.URL + "/releases/latest",
+			ArtifactName: "other_artifact.img.gz",
+			StagingDir:   stagingDir,
+			Verifier:     verifier,
+			Client:       srv.Client(),
+		})
+		if !errors.Is(err, ErrArtifactNameMismatch) {
+			t.Fatalf("CheckAndStageRelease(mismatch) error = %v, want %v", err, ErrArtifactNameMismatch)
+		}
+		if wrongHits.Load() != 0 || targetHits.Load() != 0 {
+			t.Errorf("mismatch case downloaded assets (wrong=%d, target=%d), want 0", wrongHits.Load(), targetHits.Load())
+		}
+		assertEmptyDir(t, stagingDir)
+	})
+
+	t.Run("rejects_missing_release_manifest", func(t *testing.T) {
+		t.Parallel()
+		srv, wrongHits, targetHits := newMultiAssetServer(t, manifestJSON, false, true)
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+
+		_, _, err := CheckAndStageRelease(t.Context(), Config{
+			ReleaseURL: srv.URL + "/releases/latest",
+			StagingDir: stagingDir,
+			Verifier:   verifier,
+			Client:     srv.Client(),
+		})
+		if !errors.Is(err, ErrInvalidManifest) {
+			t.Fatalf("CheckAndStageRelease(missing manifest) error = %v, want %v", err, ErrInvalidManifest)
+		}
+		if wrongHits.Load() != 0 || targetHits.Load() != 0 {
+			t.Errorf("missing manifest downloaded assets (wrong=%d, target=%d), want 0", wrongHits.Load(), targetHits.Load())
+		}
+		assertEmptyDir(t, stagingDir)
+	})
+
+	t.Run("rejects_invalid_v1_signature_before_downloading_artifact", func(t *testing.T) {
+		t.Parallel()
+		tampered := *manifest
+		tampered.Version = "v9.9.9"
+		tamperedJSON, err := json.Marshal(&tampered)
+		if err != nil {
+			t.Fatalf("json.Marshal(tampered) error: %v", err)
+		}
+
+		srv, wrongHits, targetHits := newMultiAssetServer(t, tamperedJSON, true, true)
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+
+		_, _, err = CheckAndStageRelease(t.Context(), Config{
+			ReleaseURL: srv.URL + "/releases/latest",
+			StagingDir: stagingDir,
+			Verifier:   verifier,
+			Client:     srv.Client(),
+		})
+		if !errors.Is(err, keytable.ErrInvalidSignature) {
+			t.Fatalf("CheckAndStageRelease(invalid sig) error = %v, want %v", err, keytable.ErrInvalidSignature)
+		}
+		if wrongHits.Load() != 0 || targetHits.Load() != 0 {
+			t.Errorf("invalid sig downloaded assets (wrong=%d, target=%d), want 0", wrongHits.Load(), targetHits.Load())
+		}
+		assertEmptyDir(t, stagingDir)
+	})
+
+	t.Run("rejects_missing_manifest_target_asset_without_fallback", func(t *testing.T) {
+		t.Parallel()
+		srv, wrongHits, targetHits := newMultiAssetServer(t, manifestJSON, true, false)
+		stagingDir := filepath.Join(t.TempDir(), "staging")
+
+		_, _, err := CheckAndStageRelease(t.Context(), Config{
+			ReleaseURL: srv.URL + "/releases/latest",
+			StagingDir: stagingDir,
+			Verifier:   verifier,
+			Client:     srv.Client(),
+		})
+		if !errors.Is(err, ErrInvalidManifest) {
+			t.Fatalf("CheckAndStageRelease(missing target asset) error = %v, want %v", err, ErrInvalidManifest)
+		}
+		if wrongHits.Load() != 0 || targetHits.Load() != 0 {
+			t.Errorf("missing target asset fell back to wrong asset (wrong=%d, target=%d), want 0", wrongHits.Load(), targetHits.Load())
+		}
+		assertEmptyDir(t, stagingDir)
 	})
 }
