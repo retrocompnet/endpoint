@@ -55,8 +55,8 @@ type DashboardHandler struct {
 	t  *template.Template
 	db *db.Database
 
-	natMu sync.Mutex
-	dnsMu sync.Mutex
+	natMu *sync.Mutex
+	dnsMu *sync.Mutex
 
 	mu                sync.RWMutex
 	syncProvider      SyncStatusProvider
@@ -66,6 +66,54 @@ type DashboardHandler struct {
 	dnsDomain         string
 	ipAllocClient     rcnpb.IPAllocationClient
 	onSettingsChanged func(mgmtIP, lanMode, dnsZone string)
+}
+
+// SetSharedLocks configures shared mutexes used to serialize NAT and DNS
+// mutations across DashboardHandler and ApiHandler. Nil arguments default to
+// fresh mutexes.
+func (dh *DashboardHandler) SetSharedLocks(natMu, dnsMu *sync.Mutex) {
+	if natMu == nil {
+		natMu = new(sync.Mutex)
+	}
+	if dnsMu == nil {
+		dnsMu = new(sync.Mutex)
+	}
+	dh.mu.Lock()
+	dh.natMu = natMu
+	dh.dnsMu = dnsMu
+	dh.mu.Unlock()
+}
+
+func (dh *DashboardHandler) natLock() *sync.Mutex {
+	dh.mu.RLock()
+	m := dh.natMu
+	dh.mu.RUnlock()
+	if m != nil {
+		return m
+	}
+	dh.mu.Lock()
+	if dh.natMu == nil {
+		dh.natMu = new(sync.Mutex)
+	}
+	m = dh.natMu
+	dh.mu.Unlock()
+	return m
+}
+
+func (dh *DashboardHandler) dnsLock() *sync.Mutex {
+	dh.mu.RLock()
+	m := dh.dnsMu
+	dh.mu.RUnlock()
+	if m != nil {
+		return m
+	}
+	dh.mu.Lock()
+	if dh.dnsMu == nil {
+		dh.dnsMu = new(sync.Mutex)
+	}
+	m = dh.dnsMu
+	dh.mu.Unlock()
+	return m
 }
 
 // SetSyncStatusProvider attaches an optional SyncStatusProvider used to display
@@ -338,7 +386,9 @@ func NewDashboardHandler(database *db.Database, templateFS fs.FS) *DashboardHand
 	}
 
 	return &DashboardHandler{
-		t:  tmpl,
-		db: database,
+		t:     tmpl,
+		db:    database,
+		natMu: new(sync.Mutex),
+		dnsMu: new(sync.Mutex),
 	}
 }

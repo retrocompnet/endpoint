@@ -22,6 +22,7 @@
 package updater
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"retrocomp.network/pkg/keytable"
@@ -89,8 +92,197 @@ type Config struct {
 }
 
 var (
+	// ErrVersionRollback is returned when a signed release manifest advertises
+	// a semantic version strictly older than the currently running or already
+	// applied version.
+	ErrVersionRollback = errors.New("updater: release version is older than current version")
+
 	Flag_UpdateUrl = flag.String("update-url", "https://api.github.com/repos/retrocompnet/rcn-os/releases/latest", "The URL to query for operating system updates")
 )
+
+type parsedSemver struct {
+	major      uint64
+	minor      uint64
+	patch      uint64
+	prerelease []string
+}
+
+func isAllDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidSemverIdent(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isUpper := c >= 'A' && c <= 'Z'
+		isLower := c >= 'a' && c <= 'z'
+		if !isDigit && !isUpper && !isLower && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseCoreUint(s string) (uint64, bool) {
+	if !isAllDigits(s) || (len(s) > 1 && s[0] == '0') {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseSemver(raw string) (parsedSemver, bool) {
+	s := strings.TrimPrefix(raw, "v")
+	if s == "" {
+		return parsedSemver{}, false
+	}
+
+	// Optional +build metadata (validated syntactically, ignored for precedence).
+	if coreAndPre, build, hasBuild := strings.Cut(s, "+"); hasBuild {
+		if build == "" {
+			return parsedSemver{}, false
+		}
+		for _, part := range strings.Split(build, ".") {
+			if !isValidSemverIdent(part) {
+				return parsedSemver{}, false
+			}
+		}
+		s = coreAndPre
+	}
+
+	var preParts []string
+	if core, pre, hasPre := strings.Cut(s, "-"); hasPre {
+		if pre == "" {
+			return parsedSemver{}, false
+		}
+		parts := strings.Split(pre, ".")
+		for _, part := range parts {
+			if !isValidSemverIdent(part) {
+				return parsedSemver{}, false
+			}
+			if isAllDigits(part) && len(part) > 1 && part[0] == '0' {
+				return parsedSemver{}, false
+			}
+		}
+		preParts = parts
+		s = core
+	}
+
+	coreParts := strings.Split(s, ".")
+	if len(coreParts) != 3 {
+		return parsedSemver{}, false
+	}
+	major, ok := parseCoreUint(coreParts[0])
+	if !ok {
+		return parsedSemver{}, false
+	}
+	minor, ok := parseCoreUint(coreParts[1])
+	if !ok {
+		return parsedSemver{}, false
+	}
+	patch, ok := parseCoreUint(coreParts[2])
+	if !ok {
+		return parsedSemver{}, false
+	}
+	return parsedSemver{
+		major:      major,
+		minor:      minor,
+		patch:      patch,
+		prerelease: preParts,
+	}, true
+}
+
+func compareNumericStrings(a, b string) int {
+	if c := cmp.Compare(len(a), len(b)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+// compareVersions parses manifestVersion and currentVersion according to
+// SemVer 2.0.0 (allowing an optional leading "v") and returns (-1, true) when
+// manifestVersion < currentVersion, (0, true) when equal, or (1, true) when
+// manifestVersion > currentVersion. If either string is not valid semver, it
+// returns (0, false).
+func compareVersions(manifestVersion, currentVersion string) (int, bool) {
+	a, okA := parseSemver(manifestVersion)
+	b, okB := parseSemver(currentVersion)
+	if !okA || !okB {
+		return 0, false
+	}
+	if c := cmp.Compare(a.major, b.major); c != 0 {
+		return c, true
+	}
+	if c := cmp.Compare(a.minor, b.minor); c != 0 {
+		return c, true
+	}
+	if c := cmp.Compare(a.patch, b.patch); c != 0 {
+		return c, true
+	}
+	if len(a.prerelease) == 0 && len(b.prerelease) == 0 {
+		return 0, true
+	}
+	if len(a.prerelease) == 0 {
+		return 1, true
+	}
+	if len(b.prerelease) == 0 {
+		return -1, true
+	}
+	minLen := min(len(a.prerelease), len(b.prerelease))
+	for i := range minLen {
+		ai, bi := a.prerelease[i], b.prerelease[i]
+		aNum, bNum := isAllDigits(ai), isAllDigits(bi)
+		switch {
+		case aNum && bNum:
+			if c := compareNumericStrings(ai, bi); c != 0 {
+				return c, true
+			}
+		case aNum && !bNum:
+			return -1, true
+		case !aNum && bNum:
+			return 1, true
+		default:
+			if c := strings.Compare(ai, bi); c != 0 {
+				return c, true
+			}
+		}
+	}
+	return cmp.Compare(len(a.prerelease), len(b.prerelease)), true
+}
+
+func checkReleaseVersion(manifestVersion, baselineVersion, label string) (upToDate bool, err error) {
+	if baselineVersion == "" {
+		return false, nil
+	}
+	if c, ok := compareVersions(manifestVersion, baselineVersion); ok {
+		if c < 0 {
+			return false, fmt.Errorf("%w: manifest %q < %s %q", ErrVersionRollback, manifestVersion, label, baselineVersion)
+		}
+		if c == 0 {
+			return true, nil
+		}
+		return false, nil
+	}
+	if _, baselineSemver := parseSemver(baselineVersion); baselineSemver {
+		return false, fmt.Errorf("%w: non-semver %q cannot replace semver %q", ErrVersionRollback, manifestVersion, baselineVersion)
+	}
+	return manifestVersion == baselineVersion, nil
+}
 
 func checkOnce(client *http.Client, url string) (GithubReleaseResult, error) {
 	return checkOnceContext(context.Background(), client, url)
@@ -191,12 +383,23 @@ func resolveRelease(ctx context.Context, client *http.Client, cfg Config, skipVe
 		return nil, err
 	}
 
-	if (cfg.CurrentVersion != "" && manifest.Version == cfg.CurrentVersion) ||
-		(skipVersion != "" && manifest.Version == skipVersion) {
-		return &resolvedRelease{
-			manifest: manifest,
-			upToDate: true,
-		}, nil
+	for _, check := range []struct {
+		baseline string
+		label    string
+	}{
+		{baseline: cfg.CurrentVersion, label: "current"},
+		{baseline: skipVersion, label: "applied"},
+	} {
+		upToDate, verErr := checkReleaseVersion(manifest.Version, check.baseline, check.label)
+		if verErr != nil {
+			return nil, verErr
+		}
+		if upToDate {
+			return &resolvedRelease{
+				manifest: manifest,
+				upToDate: true,
+			}, nil
+		}
 	}
 
 	if cfg.ArtifactName != "" && manifest.ArtifactName != cfg.ArtifactName {

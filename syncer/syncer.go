@@ -26,6 +26,7 @@ package syncer
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +51,10 @@ const (
 	// LastSeenEpochSettingKey is the SQLite Settings key persisting the highest
 	// verified KeyTable epoch across restarts to prevent rollback attacks.
 	LastSeenEpochSettingKey = "coord.last_seen_epoch"
+
+	// RevocationGSetSettingKey is the SQLite Settings key persisting verified
+	// out-of-band CRDT revocation certificates across restarts.
+	RevocationGSetSettingKey = "coord.revocation_gset_json"
 
 	// DefaultWatchdogInterval is the default frequency at which the background
 	// lease-expiry watchdog checks whether the current KeyTable lease has expired.
@@ -134,6 +139,7 @@ type Config struct {
 	MonoNow           func() time.Duration
 	WatchdogInterval  time.Duration
 	OnKeyTableApplied func(kt *rcnpb.KeyTable)
+	OnApplyFailed     func()
 	OnLeaseExpired    func()
 	OnSelfRevoked     func()
 	EndpointOverride  func(peer wireguard.PeerConfig) []string
@@ -159,6 +165,7 @@ type Syncer struct {
 	monoNow           func() time.Duration
 	watchdogInterval  time.Duration
 	onKeyTableApplied func(kt *rcnpb.KeyTable)
+	onApplyFailed     func()
 	onLeaseExpired    func()
 	onSelfRevoked     func()
 	endpointOverride  func(peer wireguard.PeerConfig) []string
@@ -170,17 +177,27 @@ type Syncer struct {
 	backoffMax        time.Duration
 	revocations       *crdt.RevocationGSet
 
+	// callbackMu serializes downstream callbacks (OnKeyTableApplied,
+	// OnApplyFailed, OnSelfRevoked, OnLeaseExpired) with their triggering state
+	// transitions so an older callback can never execute after a newer table
+	// apply, revocation, or lease-expiry purge. Lock order: callbackMu -> applyMu -> mu.
+	callbackMu sync.Mutex
+
 	// applyMu serializes table verification/application, interface setup, PSK
 	// updates, debounce scheduling, persistence, and lease expiry purges so
 	// backend and database updates are strictly ordered.
-	applyMu       sync.Mutex
-	ensuredMgmtIP uint32
-	currentTable  *rcnpb.KeyTable
-	pskDirty      bool
-	debounceGen   uint64
-	debounceTimer *time.Timer
-	debounceDone  chan struct{}
-	closed        bool
+	applyMu                     sync.Mutex
+	coldStartPending            bool
+	unpersistedSelfRevokedEpoch uint64
+	unpersistedSelfRevokedTable *rcnpb.KeyTable
+	ensuredMgmtIP               uint32
+	currentTable                *rcnpb.KeyTable
+	pskDirty                    bool
+	debounceGen                 uint64
+	debounceTimer               *time.Timer
+	debounceDone                chan struct{}
+	debounceWG                  sync.WaitGroup
+	closed                      bool
 
 	// mu protects the in-memory status snapshot fields, peerPSKs, activePeers,
 	// epochNotify, and ML-KEM auto-registration state.
@@ -195,6 +212,7 @@ type Syncer struct {
 	lastErr             string
 	basePeers           []wireguard.PeerConfig
 	peers               []wireguard.PeerConfig
+	peerSet             map[[32]byte]struct{}
 	peerPSKs            map[[32]byte][32]byte
 	activePeers         map[[32]byte]bool
 	deltasApplied       uint64
@@ -256,14 +274,27 @@ func New(cfg Config) (*Syncer, error) {
 	}
 
 	var initialEpoch uint64
+	revocations := crdt.NewRevocationGSet()
 	if cfg.DB != nil {
-		raw := strings.TrimSpace(cfg.DB.GetKeyString(LastSeenEpochSettingKey))
+		rawEpoch, _, err := cfg.DB.GetKeyStringStrict(LastSeenEpochSettingKey)
+		if err != nil {
+			return nil, fmt.Errorf("syncer: read persisted %s: %w", LastSeenEpochSettingKey, err)
+		}
+		raw := strings.TrimSpace(rawEpoch)
 		if raw != "" {
 			parsed, err := strconv.ParseUint(raw, 10, 64)
 			if err != nil {
 				return nil, fmt.Errorf("syncer: parse persisted %s %q: %w", LastSeenEpochSettingKey, raw, err)
 			}
 			initialEpoch = parsed
+		}
+
+		rawRev, _, err := cfg.DB.GetKeyStringStrict(RevocationGSetSettingKey)
+		if err != nil {
+			return nil, fmt.Errorf("syncer: read persisted %s: %w", RevocationGSetSettingKey, err)
+		}
+		if err := loadPersistedRevocations(cfg.Verifier, revocations, strings.TrimSpace(rawRev)); err != nil {
+			return nil, fmt.Errorf("syncer: load persisted %s: %w", RevocationGSetSettingKey, err)
 		}
 	}
 
@@ -278,6 +309,7 @@ func New(cfg Config) (*Syncer, error) {
 		monoNow:           monoNowFn,
 		watchdogInterval:  watchdog,
 		onKeyTableApplied: cfg.OnKeyTableApplied,
+		onApplyFailed:     cfg.OnApplyFailed,
 		onLeaseExpired:    cfg.OnLeaseExpired,
 		onSelfRevoked:     cfg.OnSelfRevoked,
 		endpointOverride:  cfg.EndpointOverride,
@@ -287,9 +319,11 @@ func New(cfg Config) (*Syncer, error) {
 		lazyKeepalive:     cfg.LazyKeepalive,
 		backoffBase:       backoffBase,
 		backoffMax:        backoffMax,
-		revocations:       crdt.NewRevocationGSet(),
+		revocations:       revocations,
+		coldStartPending:  initialEpoch > 0,
 		lastSeenEpoch:     initialEpoch,
-		notifiedEpoch:     initialEpoch,
+		notifiedEpoch:     0,
+		peerSet:           make(map[[32]byte]struct{}),
 		peerPSKs:          make(map[[32]byte][32]byte),
 		activePeers:       make(map[[32]byte]bool),
 		epochNotify:       make(chan struct{}),
@@ -302,7 +336,7 @@ func New(cfg Config) (*Syncer, error) {
 // immediately to the backend, and durably persists last_seen_epoch when a
 // database is configured.
 func (s *Syncer) ApplySignedTable(skt *rcnpb.SignedKeyTable) error {
-	return s.applySignedTable(context.Background(), skt)
+	return s.applySignedTable(context.Background(), skt, false)
 }
 
 // ApplySignedDelta verifies sdelta fail-closed against the current verified
@@ -316,10 +350,10 @@ func (s *Syncer) ApplySignedDelta(sdelta *rcnpb.SignedKeyTableDelta) error {
 // ApplyUpdate applies either a full SignedKeyTable snapshot or a
 // SignedKeyTableDelta received from WatchKeyTableUpdates.
 func (s *Syncer) ApplyUpdate(upd *rcnpb.KeyTableUpdate) error {
-	return s.applyUpdate(context.Background(), upd)
+	return s.applyUpdate(context.Background(), upd, true)
 }
 
-func (s *Syncer) applyUpdate(ctx context.Context, upd *rcnpb.KeyTableUpdate) error {
+func (s *Syncer) applyUpdate(ctx context.Context, upd *rcnpb.KeyTableUpdate, allowColdStart bool) error {
 	if upd == nil {
 		err := errors.New("syncer: key table update is nil")
 		s.setLastError(err)
@@ -327,7 +361,7 @@ func (s *Syncer) applyUpdate(ctx context.Context, upd *rcnpb.KeyTableUpdate) err
 	}
 	switch u := upd.Update.(type) {
 	case *rcnpb.KeyTableUpdate_FullTable:
-		return s.applySignedTable(ctx, u.FullTable)
+		return s.applySignedTable(ctx, u.FullTable, allowColdStart)
 	case *rcnpb.KeyTableUpdate_Delta:
 		return s.applySignedDelta(ctx, u.Delta)
 	default:
@@ -337,12 +371,30 @@ func (s *Syncer) applyUpdate(ctx context.Context, upd *rcnpb.KeyTableUpdate) err
 	}
 }
 
-func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable) error {
+func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable, allowColdStart bool) error {
+	s.callbackMu.Lock()
+	defer s.callbackMu.Unlock()
+
 	s.applyMu.Lock()
 
 	lastSeen := s.lastSeen()
-	kt, err := s.verifier.VerifySignedKeyTable(skt, s.now(), lastSeen)
+	minEpoch := lastSeen
+	retryUnpersistedSelfRevoke := s.unpersistedSelfRevokedEpoch != 0 && s.unpersistedSelfRevokedEpoch == lastSeen && lastSeen > 0
+	if retryUnpersistedSelfRevoke || (allowColdStart && s.currentTable == nil && s.coldStartPending && lastSeen > 0) {
+		// Allow post-reboot cold-start hydration of the exact persisted epoch,
+		// or retrying persistence of an unpersisted self-revocation at exact
+		// epoch lastSeen, while still rejecting any strictly older rollback
+		// epoch (< lastSeen).
+		minEpoch = lastSeen - 1
+	}
+	kt, err := s.verifier.VerifySignedKeyTable(skt, s.now(), minEpoch)
 	if err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		return err
+	}
+	if retryUnpersistedSelfRevoke && kt.Epoch == s.unpersistedSelfRevokedEpoch && s.isSelfAuthorized(kt) {
+		err = fmt.Errorf("%w: got %d, last seen %d", keytable.ErrEpochRollback, kt.Epoch, lastSeen)
 		s.setLastError(err)
 		s.applyMu.Unlock()
 		return err
@@ -351,6 +403,9 @@ func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable
 }
 
 func (s *Syncer) applySignedDelta(ctx context.Context, sdelta *rcnpb.SignedKeyTableDelta) error {
+	s.callbackMu.Lock()
+	defer s.callbackMu.Unlock()
+
 	s.applyMu.Lock()
 
 	kt, err := s.verifier.VerifyAndApplyDelta(s.currentTable, sdelta, s.now())
@@ -368,11 +423,20 @@ func (s *Syncer) applySignedDelta(ctx context.Context, sdelta *rcnpb.SignedKeyTa
 	return s.applyVerifiedTableLocked(ctx, kt, true)
 }
 
-// applyVerifiedTableLocked finishes applying a verified KeyTable while s.applyMu
-// is held, and always unlocks s.applyMu before returning.
+// applyVerifiedTableLocked finishes applying a verified KeyTable while
+// s.callbackMu and s.applyMu are held, and always unlocks s.applyMu before
+// returning.
 func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTable, isDelta bool) error {
 	if !s.isSelfAuthorized(kt) {
 		return s.purgeSelfRevokedLocked(kt, isDelta)
+	}
+
+	leaseDuration := clampLeaseDuration(kt.IssuedAtUnix, kt.ExpiresAtUnix)
+	if leaseDuration <= 0 {
+		err := fmt.Errorf("%w: non-positive lease duration (issued=%d expires=%d)", keytable.ErrLeaseExpired, kt.IssuedAtUnix, kt.ExpiresAtUnix)
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		return err
 	}
 
 	reconcileOpts := wireguard.ReconcileOptions{
@@ -415,20 +479,11 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 	}
 	s.mu.RUnlock()
 
-	effectivePeers := s.applyEndpointOverrides(peers)
-
-	// Fail-closed invariant: cancel any pending PSK debounce timer and apply
-	// KeyTable updates (including peer revocations) immediately with zero delay.
+	// Fail-closed invariant: cancel any pending PSK debounce timer and persist
+	// anti-rollback epoch BEFORE invoking EndpointOverride or installing peers
+	// into WireGuard so a DB write failure never mutates authorization state or
+	// leaves live peers active without persisted epoch/lease state.
 	cancelDone := s.cancelDebounceLocked()
-
-	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
-		s.setLastError(err)
-		s.applyMu.Unlock()
-		if cancelDone != nil {
-			<-cancelDone
-		}
-		return fmt.Errorf("apply wireguard peers: %w", err)
-	}
 
 	if s.db != nil {
 		if err := s.db.PutKey(LastSeenEpochSettingKey, strconv.FormatUint(kt.Epoch, 10)); err != nil {
@@ -439,17 +494,36 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 			}
 			return fmt.Errorf("persist %s: %w", LastSeenEpochSettingKey, err)
 		}
+		if kt.Epoch >= s.unpersistedSelfRevokedEpoch {
+			s.unpersistedSelfRevokedEpoch = 0
+			s.unpersistedSelfRevokedTable = nil
+		}
 	}
 
-	s.currentTable = proto.Clone(kt).(*rcnpb.KeyTable)
+	effectivePeers := s.applyEndpointOverrides(peers)
+
+	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
+		if s.onApplyFailed != nil {
+			s.onApplyFailed()
+		}
+		return fmt.Errorf("apply wireguard peers: %w", err)
+	}
 
 	activeKeys := make(map[[32]byte]struct{}, len(peers))
 	for _, p := range peers {
 		activeKeys[p.PublicKey] = struct{}{}
 	}
-
 	acceptedMono := s.monoNow()
-	leaseDuration := clampLeaseDuration(kt.IssuedAtUnix, kt.ExpiresAtUnix)
+	newExpiresAt := time.Unix(kt.ExpiresAtUnix, 0).UTC()
+
+	s.currentTable = proto.Clone(kt).(*rcnpb.KeyTable)
+	s.coldStartPending = false
+	filteredKT := s.filterRevokedKeyTable(kt)
 
 	s.mu.Lock()
 	for pub := range s.peerPSKs {
@@ -464,13 +538,14 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 		}
 	}
 	s.lastSeenEpoch = kt.Epoch
-	s.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
+	s.expiresAt = newExpiresAt
 	s.acceptedMono = acceptedMono
 	s.leaseDuration = leaseDuration
 	s.leaseExpired = false
 	s.lastErr = ""
 	s.basePeers = wireguard.ClonePeerConfigs(peers)
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+	s.peerSet = activeKeys
 	if isDelta {
 		s.deltasApplied++
 	} else {
@@ -485,7 +560,7 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 	}
 
 	if s.onKeyTableApplied != nil {
-		s.onKeyTableApplied(kt)
+		s.onKeyTableApplied(filteredKT)
 	}
 
 	s.maybeAutoRegisterMLKEM(ctx, kt)
@@ -531,18 +606,24 @@ func (s *Syncer) purgeSelfRevokedLocked(kt *rcnpb.KeyTable, isDelta bool) error 
 		return fmt.Errorf("purge wireguard peers after self revocation: %w", err)
 	}
 
+	var persistErr error
 	if s.db != nil {
 		if err := s.db.PutKey(LastSeenEpochSettingKey, strconv.FormatUint(kt.Epoch, 10)); err != nil {
-			s.setLastError(err)
-			s.applyMu.Unlock()
-			if cancelDone != nil {
-				<-cancelDone
-			}
-			return fmt.Errorf("persist %s: %w", LastSeenEpochSettingKey, err)
+			persistErr = fmt.Errorf("persist %s: %w", LastSeenEpochSettingKey, err)
 		}
 	}
 
-	s.currentTable = proto.Clone(kt).(*rcnpb.KeyTable)
+	s.coldStartPending = false
+	if persistErr != nil {
+		s.currentTable = nil
+		s.unpersistedSelfRevokedEpoch = kt.Epoch
+		s.unpersistedSelfRevokedTable = proto.Clone(kt).(*rcnpb.KeyTable)
+	} else {
+		s.currentTable = proto.Clone(kt).(*rcnpb.KeyTable)
+		s.unpersistedSelfRevokedEpoch = 0
+		s.unpersistedSelfRevokedTable = nil
+	}
+	notifyKT := s.filterRevokedKeyTable(kt)
 	s.ensuredMgmtIP = 0
 
 	acceptedMono := s.monoNow()
@@ -554,18 +635,25 @@ func (s *Syncer) purgeSelfRevokedLocked(kt *rcnpb.KeyTable, isDelta bool) error 
 		delete(s.peerPSKs, pub)
 	}
 	clear(s.activePeers)
-	s.lastSeenEpoch = kt.Epoch
+	s.basePeers = nil
+	s.peers = nil
+	s.peerSet = nil
+	if kt.Epoch > s.lastSeenEpoch {
+		s.lastSeenEpoch = kt.Epoch
+	}
 	s.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
 	s.acceptedMono = acceptedMono
 	s.leaseDuration = leaseDuration
 	s.leaseExpired = false
-	s.lastErr = ""
-	s.basePeers = nil
-	s.peers = nil
-	if isDelta {
-		s.deltasApplied++
+	if persistErr != nil {
+		s.lastErr = persistErr.Error()
 	} else {
-		s.fullTablesApplied++
+		s.lastErr = ""
+		if isDelta {
+			s.deltasApplied++
+		} else {
+			s.fullTablesApplied++
+		}
 	}
 	s.mu.Unlock()
 
@@ -579,13 +667,11 @@ func (s *Syncer) purgeSelfRevokedLocked(kt *rcnpb.KeyTable, isDelta bool) error 
 		s.onSelfRevoked()
 	}
 	if s.onKeyTableApplied != nil {
-		notifyKT := kt
-		if s.revocations != nil && s.revocations.IsRevoked(s.selfPubKey) {
-			purgedKT := proto.Clone(kt).(*rcnpb.KeyTable)
-			purgedKT.Peers = nil
-			notifyKT = purgedKT
-		}
 		s.onKeyTableApplied(notifyKT)
+	}
+
+	if persistErr != nil {
+		return persistErr
 	}
 
 	s.mu.Lock()
@@ -687,7 +773,7 @@ func (s *Syncer) registerMLKEMKey(parentCtx context.Context, ekBytes []byte, com
 	s.mu.Unlock()
 
 	if resp != nil && resp.GetLatestTable() != nil {
-		if applyErr := s.applySignedTable(parentCtx, resp.GetLatestTable()); applyErr != nil && !errors.Is(applyErr, keytable.ErrEpochRollback) {
+		if applyErr := s.applySignedTable(parentCtx, resp.GetLatestTable(), false); applyErr != nil && !errors.Is(applyErr, keytable.ErrEpochRollback) {
 			s.setLastError(fmt.Errorf("apply key table after ML-KEM registration: %w", applyErr))
 		}
 	}
@@ -700,7 +786,6 @@ func (s *Syncer) registerMLKEMKey(parentCtx context.Context, ekBytes []byte, com
 // peerWGPub is unknown or revoked.
 func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
 
 	s.mu.RLock()
 	expired := s.leaseExpired || s.isLeaseExpiredLocked()
@@ -708,7 +793,12 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	s.mu.RUnlock()
 
 	if expired {
+		s.applyMu.Unlock()
 		return keytable.ErrLeaseExpired
+	}
+	if s.isPeerOrSelfRevoked(peerWGPub) {
+		s.applyMu.Unlock()
+		return ErrPeerNotActive
 	}
 
 	found := false
@@ -720,6 +810,7 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 		}
 	}
 	if !found {
+		s.applyMu.Unlock()
 		return ErrPeerNotActive
 	}
 
@@ -728,9 +819,12 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 	if s.pskApplyDebounce == 0 || s.closed {
 		if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 			s.setLastError(err)
+			s.applyMu.Unlock()
+			s.invokeOnApplyFailed()
 			return fmt.Errorf("apply wireguard peer PSK: %w", err)
 		}
-		s.recordPeerPSK(peerWGPub, psk, basePeers, effectivePeers)
+		s.recordPeerPSK(peerWGPub, psk, s.filterRevokedPeers(basePeers), effectivePeers)
+		s.applyMu.Unlock()
 		return nil
 	}
 
@@ -741,11 +835,17 @@ func (s *Syncer) SetPeerPSK(peerWGPub [32]byte, psk [32]byte) error {
 		gen := s.debounceGen
 		done := make(chan struct{})
 		s.debounceDone = done
+		s.debounceWG.Add(1)
 		s.debounceTimer = time.AfterFunc(s.pskApplyDebounce, func() {
-			defer close(done)
-			s.flushDebouncedPSK(gen)
+			defer s.debounceWG.Done()
+			applyFailed := s.flushDebouncedPSK(gen)
+			close(done)
+			if applyFailed {
+				s.invokeOnApplyFailed()
+			}
 		})
 	}
+	s.applyMu.Unlock()
 	return nil
 }
 
@@ -777,18 +877,19 @@ func (s *Syncer) cancelDebounceLocked() chan struct{} {
 	s.debounceTimer = nil
 	s.debounceDone = nil
 	if stopped {
+		s.debounceWG.Done()
 		close(done)
 		return nil
 	}
 	return done
 }
 
-func (s *Syncer) flushDebouncedPSK(gen uint64) {
+func (s *Syncer) flushDebouncedPSK(gen uint64) bool {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
 	if s.closed || !s.pskDirty || s.debounceGen != gen {
-		return
+		return false
 	}
 	s.debounceTimer = nil
 	s.debounceDone = nil
@@ -800,18 +901,20 @@ func (s *Syncer) flushDebouncedPSK(gen uint64) {
 	s.mu.RUnlock()
 
 	if expired {
-		return
+		return false
 	}
 
 	effectivePeers := s.applyEndpointOverrides(basePeers)
 	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
-		return
+		return true
 	}
 
 	s.mu.Lock()
+	s.basePeers = wireguard.ClonePeerConfigs(s.filterRevokedPeers(basePeers))
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
+	return false
 }
 
 func (s *Syncer) stopAndFlushDebounce(markClosed bool) error {
@@ -822,7 +925,10 @@ func (s *Syncer) stopAndFlushDebounce(markClosed bool) error {
 		s.closed = true
 	}
 
-	var flushErr error
+	var (
+		flushErr    error
+		applyFailed bool
+	)
 	if wasDirty {
 		s.mu.RLock()
 		expired := s.leaseExpired || s.isLeaseExpiredLocked()
@@ -833,8 +939,10 @@ func (s *Syncer) stopAndFlushDebounce(markClosed bool) error {
 			if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 				s.setLastError(err)
 				flushErr = fmt.Errorf("flush debounced wireguard peer PSK: %w", err)
+				applyFailed = true
 			} else {
 				s.mu.Lock()
+				s.basePeers = wireguard.ClonePeerConfigs(s.filterRevokedPeers(basePeers))
 				s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 				s.mu.Unlock()
 			}
@@ -845,6 +953,9 @@ func (s *Syncer) stopAndFlushDebounce(markClosed bool) error {
 	if cancelDone != nil {
 		<-cancelDone
 	}
+	if applyFailed {
+		s.invokeOnApplyFailed()
+	}
 	return flushErr
 }
 
@@ -852,7 +963,9 @@ func (s *Syncer) stopAndFlushDebounce(markClosed bool) error {
 // the lease is still valid, and waits for any in-flight debounce callback to
 // finish. Calling Close multiple times is safe.
 func (s *Syncer) Close() error {
-	return s.stopAndFlushDebounce(true)
+	err := s.stopAndFlushDebounce(true)
+	s.debounceWG.Wait()
+	return err
 }
 
 // MarkPeerActive marks peerWGPub as active for LazyKeepalive reconciliation.
@@ -862,32 +975,57 @@ func (s *Syncer) Close() error {
 func (s *Syncer) MarkPeerActive(peerWGPub [32]byte) {
 	s.applyMu.Lock()
 
-	s.mu.Lock()
-	alreadyActive := s.activePeers[peerWGPub]
-	s.activePeers[peerWGPub] = true
-	expired := s.leaseExpired || s.isLeaseExpiredLocked()
-	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
-	s.mu.Unlock()
-
-	if !s.lazyKeepalive || alreadyActive || expired {
+	if s.isPeerOrSelfRevoked(peerWGPub) {
 		s.applyMu.Unlock()
 		return
 	}
 
+	s.mu.RLock()
+	expired := s.leaseExpired || s.isLeaseExpiredLocked()
+	alreadyActive := s.activePeers[peerWGPub]
+	basePeers := wireguard.ClonePeerConfigs(s.basePeers)
+	s.mu.RUnlock()
+
+	if expired {
+		s.applyMu.Unlock()
+		return
+	}
+
+	if !s.lazyKeepalive {
+		s.mu.Lock()
+		if !s.isPeerOrSelfRevoked(peerWGPub) {
+			s.activePeers[peerWGPub] = true
+		}
+		s.mu.Unlock()
+		s.applyMu.Unlock()
+		return
+	}
+
+	if alreadyActive {
+		s.applyMu.Unlock()
+		return
+	}
+
+	filteredBase := s.filterRevokedPeers(basePeers)
 	changed := false
-	for i := range basePeers {
-		if basePeers[i].PublicKey == peerWGPub && basePeers[i].KeepaliveSeconds == 0 {
-			basePeers[i].KeepaliveSeconds = wireguard.DefaultPersistentKeepaliveSeconds
+	for i := range filteredBase {
+		if filteredBase[i].PublicKey == peerWGPub && filteredBase[i].KeepaliveSeconds == 0 {
+			filteredBase[i].KeepaliveSeconds = wireguard.DefaultPersistentKeepaliveSeconds
 			changed = true
 			break
 		}
 	}
 	if !changed {
+		s.mu.Lock()
+		if !s.isPeerOrSelfRevoked(peerWGPub) {
+			s.activePeers[peerWGPub] = true
+		}
+		s.mu.Unlock()
 		s.applyMu.Unlock()
 		return
 	}
 
-	effectivePeers := s.applyEndpointOverrides(basePeers)
+	effectivePeers := s.applyEndpointOverrides(filteredBase)
 	cancelDone := s.cancelDebounceLocked()
 	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
@@ -895,11 +1033,15 @@ func (s *Syncer) MarkPeerActive(peerWGPub [32]byte) {
 		if cancelDone != nil {
 			<-cancelDone
 		}
+		s.invokeOnApplyFailed()
 		return
 	}
 
 	s.mu.Lock()
-	s.basePeers = wireguard.ClonePeerConfigs(basePeers)
+	if !s.isPeerOrSelfRevoked(peerWGPub) {
+		s.activePeers[peerWGPub] = true
+	}
+	s.basePeers = wireguard.ClonePeerConfigs(filteredBase)
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
 	s.applyMu.Unlock()
@@ -907,6 +1049,14 @@ func (s *Syncer) MarkPeerActive(peerWGPub [32]byte) {
 	if cancelDone != nil {
 		<-cancelDone
 	}
+}
+
+// IsPeerActive reports whether peerWGPub is currently marked active for
+// LazyKeepalive reconciliation.
+func (s *Syncer) IsPeerActive(peerWGPub [32]byte) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activePeers[peerWGPub]
 }
 
 // ReapplyPeers re-evaluates EndpointOverride for the currently active peer set
@@ -929,7 +1079,8 @@ func (s *Syncer) ReapplyPeers() error {
 		return nil
 	}
 
-	effectivePeers := s.applyEndpointOverrides(basePeers)
+	filteredBase := s.filterRevokedPeers(basePeers)
+	effectivePeers := s.applyEndpointOverrides(filteredBase)
 	cancelDone := s.cancelDebounceLocked()
 	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
@@ -937,10 +1088,12 @@ func (s *Syncer) ReapplyPeers() error {
 		if cancelDone != nil {
 			<-cancelDone
 		}
+		s.invokeOnApplyFailed()
 		return fmt.Errorf("reapply wireguard peers: %w", err)
 	}
 
 	s.mu.Lock()
+	s.basePeers = wireguard.ClonePeerConfigs(filteredBase)
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
 	s.applyMu.Unlock()
@@ -951,8 +1104,27 @@ func (s *Syncer) ReapplyPeers() error {
 	return nil
 }
 
+func (s *Syncer) invokeOnApplyFailed() {
+	if s.onApplyFailed == nil {
+		return
+	}
+	s.callbackMu.Lock()
+	defer s.callbackMu.Unlock()
+	s.onApplyFailed()
+}
+
+func (s *Syncer) isPeerOrSelfRevoked(pub [32]byte) bool {
+	if s.revocations == nil {
+		return false
+	}
+	if s.selfPubKey != ([32]byte{}) && s.revocations.IsRevoked(s.selfPubKey) {
+		return true
+	}
+	return s.revocations.IsRevoked(pub)
+}
+
 func (s *Syncer) applyEndpointOverrides(basePeers []wireguard.PeerConfig) []wireguard.PeerConfig {
-	effective := wireguard.ClonePeerConfigs(basePeers)
+	effective := s.filterRevokedPeers(wireguard.ClonePeerConfigs(basePeers))
 	if s.endpointOverride == nil {
 		return effective
 	}
@@ -970,12 +1142,107 @@ func (s *Syncer) Revocations() *crdt.RevocationGSet {
 	return s.revocations
 }
 
+type persistedRevocationCert struct {
+	WGPublicKey   []byte `json:"wg_public_key"`
+	RevokedEpoch  uint64 `json:"revoked_epoch"`
+	RevokedAtUnix int64  `json:"revoked_at_unix"`
+	KeyID         string `json:"key_id"`
+	ECDSASig      []byte `json:"ecdsa_sig"`
+	MLDSASig      []byte `json:"mldsa_sig"`
+}
+
+func loadPersistedRevocations(verifier *keytable.Verifier, gset *crdt.RevocationGSet, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	var records []persistedRevocationCert
+	if err := json.Unmarshal([]byte(raw), &records); err != nil {
+		return fmt.Errorf("unmarshal revocation g-set: %w", err)
+	}
+	for i, rec := range records {
+		if len(rec.WGPublicKey) != keytable.WGKeySize {
+			return fmt.Errorf("revocation record %d: invalid WG public key length %d", i, len(rec.WGPublicKey))
+		}
+		var pub [keytable.WGKeySize]byte
+		copy(pub[:], rec.WGPublicKey)
+		cert := &crdt.RevocationCertificate{
+			WGPublicKey:   pub,
+			RevokedEpoch:  rec.RevokedEpoch,
+			RevokedAtUnix: rec.RevokedAtUnix,
+			KeyID:         rec.KeyID,
+			ECDSASig:      rec.ECDSASig,
+			MLDSASig:      rec.MLDSASig,
+		}
+		if _, err := gset.AddVerified(verifier, cert); err != nil {
+			return fmt.Errorf("verify persisted revocation record %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func (s *Syncer) persistRevocationsLocked() error {
+	if s.db == nil || s.revocations == nil {
+		return nil
+	}
+	certs := s.revocations.Certificates()
+	records := make([]persistedRevocationCert, 0, len(certs))
+	for _, c := range certs {
+		records = append(records, persistedRevocationCert{
+			WGPublicKey:   append([]byte(nil), c.WGPublicKey[:]...),
+			RevokedEpoch:  c.RevokedEpoch,
+			RevokedAtUnix: c.RevokedAtUnix,
+			KeyID:         c.KeyID,
+			ECDSASig:      c.ECDSASig,
+			MLDSASig:      c.MLDSASig,
+		})
+	}
+	raw, err := json.Marshal(records)
+	if err != nil {
+		return fmt.Errorf("marshal revocation g-set: %w", err)
+	}
+	if err := s.db.PutKey(RevocationGSetSettingKey, string(raw)); err != nil {
+		return fmt.Errorf("persist %s: %w", RevocationGSetSettingKey, err)
+	}
+	return nil
+}
+
+func (s *Syncer) filterRevokedKeyTable(kt *rcnpb.KeyTable) *rcnpb.KeyTable {
+	if kt == nil {
+		return nil
+	}
+	cloned := proto.Clone(kt).(*rcnpb.KeyTable)
+	if s.revocations == nil || s.revocations.Len() == 0 {
+		return cloned
+	}
+	if s.selfPubKey != ([32]byte{}) && s.revocations.IsRevoked(s.selfPubKey) {
+		cloned.Peers = nil
+		return cloned
+	}
+	filtered := make([]*rcnpb.PeerRecord, 0, len(cloned.Peers))
+	for _, p := range cloned.Peers {
+		if p != nil && len(p.WgPublicKey) == keytable.WGKeySize {
+			var pub [32]byte
+			copy(pub[:], p.WgPublicKey)
+			if s.revocations.IsRevoked(pub) {
+				continue
+			}
+		}
+		filtered = append(filtered, p)
+	}
+	cloned.Peers = filtered
+	return cloned
+}
+
 // MergeRevocationCert strictly verifies cert under the "rcn-revoke-v1" domain
 // using the Syncer's pinned verifier, inserts it into the Syncer's
-// RevocationGSet, and if the revoked key is currently active in the backend,
-// immediately cancels any pending PSK debounce timer, removes the peer, zeroes
-// its PSK, and applies the updated peer set to the backend.
+// RevocationGSet, persists the G-Set to SQLite when configured, and if the
+// revoked key is currently active in the backend, immediately cancels any
+// pending PSK debounce timer, removes the peer, zeroes its PSK, applies the
+// updated peer set to the backend, and notifies downstream consumers.
 func (s *Syncer) MergeRevocationCert(cert *crdt.RevocationCertificate) (bool, error) {
+	s.callbackMu.Lock()
+	defer s.callbackMu.Unlock()
+
 	s.applyMu.Lock()
 
 	added, err := s.revocations.AddVerified(s.verifier, cert)
@@ -985,26 +1252,44 @@ func (s *Syncer) MergeRevocationCert(cert *crdt.RevocationCertificate) (bool, er
 		return false, err
 	}
 
-	cancelDone, selfRevoked, applyErr := s.purgeRevokedPeersLocked()
+	res := s.purgeRevokedPeersLocked()
+	persistErr := s.persistRevocationsLocked()
 	s.applyMu.Unlock()
 
-	if cancelDone != nil {
-		<-cancelDone
+	if res.cancelDone != nil {
+		<-res.cancelDone
 	}
-	if applyErr != nil {
-		return added, applyErr
+	if res.err != nil {
+		if res.applyFailed && s.onApplyFailed != nil {
+			s.onApplyFailed()
+		}
+		return added, res.err
 	}
-	if selfRevoked && s.onSelfRevoked != nil {
+	if res.selfRevoked && s.onSelfRevoked != nil {
 		s.onSelfRevoked()
+	}
+	if res.leaseExpired && s.onLeaseExpired != nil {
+		s.onLeaseExpired()
+	}
+	if res.notifyKT != nil && s.onKeyTableApplied != nil {
+		s.onKeyTableApplied(res.notifyKT)
+	}
+	if persistErr != nil {
+		s.setLastError(persistErr)
+		return added, persistErr
 	}
 	return added, nil
 }
 
 // MergeRevocationGSet strictly verifies every certificate in other under
-// "rcn-revoke-v1", merges them into the Syncer's RevocationGSet, and
-// immediately removes any newly revoked active peers from the backend while
-// zeroing their PSKs and canceling any pending PSK debounce timer.
+// "rcn-revoke-v1", merges them into the Syncer's RevocationGSet, persists the
+// G-Set to SQLite when configured, immediately removes any newly revoked active
+// peers from the backend while zeroing their PSKs and canceling any pending PSK
+// debounce timer, and notifies downstream consumers.
 func (s *Syncer) MergeRevocationGSet(other *crdt.RevocationGSet) (int, error) {
+	s.callbackMu.Lock()
+	defer s.callbackMu.Unlock()
+
 	s.applyMu.Lock()
 
 	added, err := s.revocations.Merge(s.verifier, other)
@@ -1014,17 +1299,34 @@ func (s *Syncer) MergeRevocationGSet(other *crdt.RevocationGSet) (int, error) {
 		return 0, err
 	}
 
-	cancelDone, selfRevoked, applyErr := s.purgeRevokedPeersLocked()
+	res := s.purgeRevokedPeersLocked()
+	var persistErr error
+	if other != nil && other.Len() > 0 {
+		persistErr = s.persistRevocationsLocked()
+	}
 	s.applyMu.Unlock()
 
-	if cancelDone != nil {
-		<-cancelDone
+	if res.cancelDone != nil {
+		<-res.cancelDone
 	}
-	if applyErr != nil {
-		return added, applyErr
+	if res.err != nil {
+		if res.applyFailed && s.onApplyFailed != nil {
+			s.onApplyFailed()
+		}
+		return added, res.err
 	}
-	if selfRevoked && s.onSelfRevoked != nil {
+	if res.selfRevoked && s.onSelfRevoked != nil {
 		s.onSelfRevoked()
+	}
+	if res.leaseExpired && s.onLeaseExpired != nil {
+		s.onLeaseExpired()
+	}
+	if res.notifyKT != nil && s.onKeyTableApplied != nil {
+		s.onKeyTableApplied(res.notifyKT)
+	}
+	if persistErr != nil {
+		s.setLastError(persistErr)
+		return added, persistErr
 	}
 	return added, nil
 }
@@ -1032,6 +1334,9 @@ func (s *Syncer) MergeRevocationGSet(other *crdt.RevocationGSet) (int, error) {
 func (s *Syncer) filterRevokedPeers(peers []wireguard.PeerConfig) []wireguard.PeerConfig {
 	if s.revocations == nil || s.revocations.Len() == 0 {
 		return peers
+	}
+	if s.selfPubKey != ([32]byte{}) && s.revocations.IsRevoked(s.selfPubKey) {
+		return nil
 	}
 	filtered := make([]wireguard.PeerConfig, 0, len(peers))
 	for _, p := range peers {
@@ -1043,9 +1348,18 @@ func (s *Syncer) filterRevokedPeers(peers []wireguard.PeerConfig) []wireguard.Pe
 	return filtered
 }
 
-func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
+type purgeRevokedResult struct {
+	cancelDone   chan struct{}
+	selfRevoked  bool
+	leaseExpired bool
+	applyFailed  bool
+	notifyKT     *rcnpb.KeyTable
+	err          error
+}
+
+func (s *Syncer) purgeRevokedPeersLocked() purgeRevokedResult {
 	if s.revocations == nil || s.revocations.Len() == 0 {
-		return nil, false, nil
+		return purgeRevokedResult{}
 	}
 
 	if s.selfPubKey != ([32]byte{}) && s.revocations.IsRevoked(s.selfPubKey) {
@@ -1055,7 +1369,11 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
 		s.mu.RUnlock()
 
 		if !hasState {
-			return nil, true, nil
+			var notifyKT *rcnpb.KeyTable
+			if s.currentTable != nil {
+				notifyKT = s.filterRevokedKeyTable(s.currentTable)
+			}
+			return purgeRevokedResult{selfRevoked: true, notifyKT: notifyKT}
 		}
 
 		s.logger.Warn("local endpoint revoked or absent from verified KeyTable; purging all WireGuard peers",
@@ -1064,7 +1382,10 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
 		cancelDone := s.cancelDebounceLocked()
 		if err := s.backend.PurgeAllPeers(); err != nil {
 			s.setLastError(err)
-			return cancelDone, false, fmt.Errorf("purge wireguard peers after self revocation: %w", err)
+			return purgeRevokedResult{
+				cancelDone: cancelDone,
+				err:        fmt.Errorf("purge wireguard peers after self revocation: %w", err),
+			}
 		}
 
 		s.ensuredMgmtIP = 0
@@ -1076,11 +1397,17 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
 		clear(s.activePeers)
 		s.basePeers = nil
 		s.peers = nil
+		s.peerSet = nil
 		s.mu.Unlock()
-		return cancelDone, true, nil
+		var notifyKT *rcnpb.KeyTable
+		if s.currentTable != nil {
+			notifyKT = s.filterRevokedKeyTable(s.currentTable)
+		}
+		return purgeRevokedResult{cancelDone: cancelDone, selfRevoked: true, notifyKT: notifyKT}
 	}
 
 	s.mu.RLock()
+	expired := s.leaseExpired || s.isLeaseExpiredLocked()
 	hasRevoked := false
 	for _, p := range s.basePeers {
 		if s.revocations.IsRevoked(p.PublicKey) {
@@ -1106,10 +1433,34 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
 	}
 	if !hasRevoked {
 		s.mu.RUnlock()
-		return nil, false, nil
+		return purgeRevokedResult{}
 	}
 	remainingBase := s.filterRevokedPeers(wireguard.ClonePeerConfigs(s.basePeers))
 	s.mu.RUnlock()
+
+	if expired {
+		cancelDone := s.cancelDebounceLocked()
+		if err := s.backend.PurgeAllPeers(); err != nil {
+			s.setLastError(err)
+			return purgeRevokedResult{
+				cancelDone: cancelDone,
+				err:        fmt.Errorf("purge expired wireguard peers after revocation: %w", err),
+			}
+		}
+		s.mu.Lock()
+		for pub := range s.peerPSKs {
+			s.peerPSKs[pub] = [32]byte{}
+			delete(s.peerPSKs, pub)
+		}
+		clear(s.activePeers)
+		s.basePeers = nil
+		s.peers = nil
+		s.peerSet = nil
+		s.leaseExpired = true
+		s.lastErr = keytable.ErrLeaseExpired.Error()
+		s.mu.Unlock()
+		return purgeRevokedResult{cancelDone: cancelDone, leaseExpired: true}
+	}
 
 	effectivePeers := s.applyEndpointOverrides(remainingBase)
 
@@ -1119,7 +1470,16 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
 
 	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
-		return cancelDone, false, fmt.Errorf("apply wireguard peers after revocation: %w", err)
+		return purgeRevokedResult{
+			cancelDone:  cancelDone,
+			applyFailed: true,
+			err:         fmt.Errorf("apply wireguard peers after revocation: %w", err),
+		}
+	}
+
+	remainingKeys := make(map[[32]byte]struct{}, len(remainingBase))
+	for _, p := range remainingBase {
+		remainingKeys[p.PublicKey] = struct{}{}
 	}
 
 	s.mu.Lock()
@@ -1136,8 +1496,14 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
 	}
 	s.basePeers = wireguard.ClonePeerConfigs(remainingBase)
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
+	s.peerSet = remainingKeys
 	s.mu.Unlock()
-	return cancelDone, false, nil
+
+	var notifyKT *rcnpb.KeyTable
+	if s.currentTable != nil {
+		notifyKT = s.filterRevokedKeyTable(s.currentTable)
+	}
+	return purgeRevokedResult{cancelDone: cancelDone, notifyKT: notifyKT}
 }
 
 // clampLeaseDuration computes the nominal lease duration [issuedAtUnix, expiresAtUnix]
@@ -1156,7 +1522,9 @@ func clampLeaseDuration(issuedAtUnix, expiresAtUnix int64) time.Duration {
 
 // isLeaseExpiredLocked reports whether the installed KeyTable lease has expired
 // under either the wall clock (expires_at_unix) or the local monotonic uptime
-// clock (leaseDuration). Caller must hold s.mu (read or write lock).
+// clock (leaseDuration). A non-positive leaseDuration on an installed lease is
+// treated as expired immediately (fail-closed). Caller must hold s.mu (read or
+// write lock).
 func (s *Syncer) isLeaseExpiredLocked() bool {
 	if s.expiresAt.IsZero() {
 		return false
@@ -1164,16 +1532,51 @@ func (s *Syncer) isLeaseExpiredLocked() bool {
 	if s.now().Unix() > s.expiresAt.Unix() {
 		return true
 	}
-	return s.leaseDuration > 0 && s.monoNow()-s.acceptedMono > s.leaseDuration
+	if s.leaseDuration <= 0 {
+		return true
+	}
+	return s.monoNow()-s.acceptedMono > s.leaseDuration
+}
+
+func (s *Syncer) retryPersistSelfRevokedLocked() error {
+	if s.unpersistedSelfRevokedEpoch == 0 || s.db == nil {
+		return nil
+	}
+	epoch := s.unpersistedSelfRevokedEpoch
+	if err := s.db.PutKey(LastSeenEpochSettingKey, strconv.FormatUint(epoch, 10)); err != nil {
+		persistErr := fmt.Errorf("persist %s: %w", LastSeenEpochSettingKey, err)
+		s.setLastError(persistErr)
+		return persistErr
+	}
+	if s.unpersistedSelfRevokedTable != nil {
+		s.currentTable = s.unpersistedSelfRevokedTable
+		s.unpersistedSelfRevokedTable = nil
+	}
+	s.unpersistedSelfRevokedEpoch = 0
+	s.mu.Lock()
+	s.lastErr = ""
+	if epoch > s.notifiedEpoch {
+		s.notifiedEpoch = epoch
+		close(s.epochNotify)
+		s.epochNotify = make(chan struct{})
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // CheckLease checks whether the active verified KeyTable lease has expired
 // under either wall-clock time (expires_at_unix) or monotonic uptime
 // (leaseDuration). When expired, it immediately purges all peers from the
 // backend fail-closed, zeroes and clears stored peer PSKs, clears active peers,
-// and marks LeaseExpired true.
+// and marks LeaseExpired true. It also retries persisting any unpersisted
+// self-revocation epoch to SQLite when a database is configured.
 func (s *Syncer) CheckLease() (bool, error) {
+	s.callbackMu.Lock()
+	defer s.callbackMu.Unlock()
+
 	s.applyMu.Lock()
+
+	persistErr := s.retryPersistSelfRevokedLocked()
 
 	s.mu.RLock()
 	expired := s.isLeaseExpiredLocked()
@@ -1184,7 +1587,7 @@ func (s *Syncer) CheckLease() (bool, error) {
 
 	if !expired {
 		s.applyMu.Unlock()
-		return false, nil
+		return false, persistErr
 	}
 
 	// Fail-closed invariant: cancel any pending PSK debounce timer and purge
@@ -1211,6 +1614,7 @@ func (s *Syncer) CheckLease() (bool, error) {
 	clear(s.activePeers)
 	s.basePeers = nil
 	s.peers = nil
+	s.peerSet = nil
 	s.leaseExpired = true
 	s.lastErr = keytable.ErrLeaseExpired.Error()
 	s.mu.Unlock()
@@ -1224,28 +1628,34 @@ func (s *Syncer) CheckLease() (bool, error) {
 	if shouldPurge && s.onLeaseExpired != nil {
 		s.onLeaseExpired()
 	}
-	return true, nil
+	return true, persistErr
 }
 
 // SyncOnce performs a single GetKeyTable RPC and applies the returned signed
-// KeyTable. If the server's latest epoch matches the already-accepted epoch and
-// its lease is still valid, SyncOnce returns nil without error.
+// KeyTable. On cold start (before the first table is hydrated in this process),
+// it requests LastSeenEpoch=0 so the coordinator returns the current snapshot
+// immediately. If the server's latest epoch matches the already-hydrated epoch
+// and its lease is still valid, SyncOnce returns nil without error.
 func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if s.client == nil {
 		return errors.New("syncer: coordination client is required")
 	}
-	lastSeen := s.lastSeen()
-	skt, err := s.client.GetKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: lastSeen})
+	reqEpoch := s.syncRequestEpoch()
+	skt, err := s.client.GetKeyTable(ctx, &rcnpb.SyncRequest{LastSeenEpoch: reqEpoch})
 	if err != nil {
 		s.setLastError(err)
 		return fmt.Errorf("get key table: %w", err)
 	}
 
-	err = s.applySignedTable(ctx, skt)
+	err = s.applySignedTable(ctx, skt, true)
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, keytable.ErrEpochRollback) {
+		if s.hasUnpersistedSelfRevoked() {
+			return err
+		}
+		lastSeen := s.lastSeen()
 		// VerifySignedKeyTable validates signatures before checking epoch
 		// monotonicity, so an unchanged epoch (kt.Epoch == lastSeen) with an
 		// unexpired lease simply means coord has no newer snapshot yet.
@@ -1335,21 +1745,36 @@ func (s *Syncer) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s *Syncer) deltaBaseEpoch() uint64 {
+func (s *Syncer) hasUnpersistedSelfRevoked() bool {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	if s.currentTable == nil {
+	return s.unpersistedSelfRevokedEpoch != 0
+}
+
+func (s *Syncer) syncRequestEpoch() uint64 {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.unpersistedSelfRevokedEpoch != 0 {
 		return 0
+	}
+	if s.currentTable == nil {
+		if s.coldStartPending {
+			return 0
+		}
+		return s.lastSeen()
 	}
 	return s.currentTable.Epoch
 }
 
 func (s *Syncer) watchOnceUpdates(ctx context.Context, forceFullSync bool) (bool, bool, error) {
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
 	reqEpoch := uint64(0)
 	if !forceFullSync {
-		reqEpoch = s.deltaBaseEpoch()
+		reqEpoch = s.syncRequestEpoch()
 	}
-	stream, err := s.client.WatchKeyTableUpdates(ctx, &rcnpb.SyncRequest{
+	stream, err := s.client.WatchKeyTableUpdates(streamCtx, &rcnpb.SyncRequest{
 		LastSeenEpoch: reqEpoch,
 	})
 	if err != nil {
@@ -1365,10 +1790,15 @@ func (s *Syncer) watchOnceUpdates(ctx context.Context, forceFullSync bool) (bool
 		if err != nil {
 			return progressed, false, err
 		}
-		if err := s.applyUpdate(ctx, upd); err != nil {
+		if err := s.applyUpdate(ctx, upd, true); err != nil {
 			if errors.Is(err, keytable.ErrNilKeyTable) || errors.Is(err, keytable.ErrDeltaBaseEpochMismatch) {
 				// Reconnect with LastSeenEpoch=0 to request a full snapshot resync.
 				return progressed, true, err
+			}
+			if s.hasUnpersistedSelfRevoked() {
+				// Break out of the open stream so Run reconnects with
+				// syncRequestEpoch() == 0 and retries persisting the revocation epoch.
+				return progressed, false, err
 			}
 			// Keep listening on the open stream so a subsequent valid update
 			// (for example after RefreshLease) can still be received.
@@ -1379,8 +1809,11 @@ func (s *Syncer) watchOnceUpdates(ctx context.Context, forceFullSync bool) (bool
 }
 
 func (s *Syncer) watchOnce(ctx context.Context) (bool, error) {
-	stream, err := s.client.WatchKeyTable(ctx, &rcnpb.SyncRequest{
-		LastSeenEpoch: s.lastSeen(),
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+
+	stream, err := s.client.WatchKeyTable(streamCtx, &rcnpb.SyncRequest{
+		LastSeenEpoch: s.syncRequestEpoch(),
 	})
 	if err != nil {
 		s.setConnected(false)
@@ -1395,7 +1828,12 @@ func (s *Syncer) watchOnce(ctx context.Context) (bool, error) {
 		if err != nil {
 			return progressed, err
 		}
-		if err := s.applySignedTable(ctx, skt); err != nil {
+		if err := s.applySignedTable(ctx, skt, true); err != nil {
+			if s.hasUnpersistedSelfRevoked() {
+				// Break out of the open stream so Run reconnects with
+				// syncRequestEpoch() == 0 and retries persisting the revocation epoch.
+				return progressed, err
+			}
 			// Keep listening on the open stream so a subsequent valid epoch
 			// (for example after RefreshLease) can still be received.
 			continue
@@ -1418,6 +1856,29 @@ func (s *Syncer) runWatchdog(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// IsAuthorizedPeer reports whether pub is currently an authorized, non-revoked
+// remote peer under a valid, unexpired KeyTable lease.
+func (s *Syncer) IsAuthorizedPeer(pub [32]byte) bool {
+	if pub == ([32]byte{}) || pub == s.selfPubKey {
+		return false
+	}
+	if s.revocations != nil {
+		if s.selfPubKey != ([32]byte{}) && s.revocations.IsRevoked(s.selfPubKey) {
+			return false
+		}
+		if s.revocations.IsRevoked(pub) {
+			return false
+		}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.leaseExpired || s.isLeaseExpiredLocked() {
+		return false
+	}
+	_, ok := s.peerSet[pub]
+	return ok
 }
 
 // Status returns a concurrency-safe snapshot of the Syncer's state and active peers.

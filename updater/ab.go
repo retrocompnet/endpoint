@@ -29,6 +29,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
+	"syscall"
 
 	"retrocomp.network/pkg/keytable"
 )
@@ -39,14 +41,53 @@ const (
 	DefaultMaxRootfsBytes int64 = 512 << 20
 
 	abCopyBufSize = 32 << 10
+
+	posixFadvDontNeed = 4      // POSIX_FADV_DONTNEED on Linux
+	blkFlshBuf        = 0x1261 // BLKFLSBUF ioctl on Linux block devices
 )
+
+// ubootMu serializes /uboot remounts and uboot.dat reads/writes across A/B
+// updates and boot confirmation so concurrent calls cannot leave /uboot
+// remounted read-only mid-write.
+var ubootMu sync.Mutex
 
 // Sentinel errors returned by ApplySignedABUpdate.
 var (
 	ErrInvalidABConfig  = errors.New("updater: invalid A/B flash configuration")
 	ErrImageTooLarge    = errors.New("updater: decompressed rootfs image exceeds size limit")
 	ErrReadBackMismatch = errors.New("updater: flashed slot read-back SHA-384 digest mismatch")
+	ErrUnconfirmedBoot  = errors.New("updater: refusing A/B update on unconfirmed boot or mismatched active slot")
 )
+
+// ConfirmBootSerialized invokes ConfirmBoot while holding ubootMu so /uboot
+// remount+write operations cannot race with ApplySignedABUpdate.
+func ConfirmBootSerialized(ubootDatPath string, remountRW, remountRO func() error) error {
+	ubootMu.Lock()
+	defer ubootMu.Unlock()
+	return ConfirmBoot(ubootDatPath, remountRW, remountRO)
+}
+
+// ConfirmBootSerializedForSlot parses the currently running A/B rootfs slot
+// from cmdlinePath (default "/proc/cmdline") and invokes ConfirmBootForSlot
+// while holding ubootMu so /uboot remount+write operations cannot race with
+// ApplySignedABUpdate and a mismatched active slot is rejected with
+// ErrSlotMismatch.
+func ConfirmBootSerializedForSlot(cmdlinePath, ubootDatPath string, remountRW, remountRO func() error) error {
+	if cmdlinePath == "" {
+		cmdlinePath = "/proc/cmdline"
+	}
+	raw, err := os.ReadFile(cmdlinePath)
+	if err != nil {
+		return fmt.Errorf("read kernel cmdline %q: %w", cmdlinePath, err)
+	}
+	runningSlot, _, err := ParseActiveSlotFromCmdline(string(raw))
+	if err != nil {
+		return err
+	}
+	ubootMu.Lock()
+	defer ubootMu.Unlock()
+	return ConfirmBootForSlot(ubootDatPath, runningSlot, remountRW, remountRO)
+}
 
 // ABFlashConfig configures a verified A/B rootfs partition flash and uboot.dat
 // slot switch.
@@ -137,6 +178,19 @@ func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *Relea
 		return 0, err
 	}
 
+	// Step 1.5: Refuse to flash the inactive slot unless uboot.dat confirms the
+	// currently running slot booted cleanly (BootCounter == 0 && ActiveSlot == cfg.ActiveSlot).
+	ubootMu.Lock()
+	preState, err := ReadUbootDat(cfg.UbootDatPath)
+	ubootMu.Unlock()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrUnconfirmedBoot, err)
+	}
+	if preState.BootCounter != 0 || preState.ActiveSlot != cfg.ActiveSlot {
+		return 0, fmt.Errorf("%w: uboot.dat has active_slot=%s boot_counter=%d, running slot=%s",
+			ErrUnconfirmedBoot, preState.ActiveSlot, preState.BootCounter, cfg.ActiveSlot)
+	}
+
 	// Step 2: Always target the inactive slot; never write to ActiveSlot.
 	targetSlot := cfg.ActiveSlot.Other()
 	targetPath := cfg.SlotBPath
@@ -165,6 +219,18 @@ func ApplySignedABUpdate(ctx context.Context, cfg ABFlashConfig, manifest *Relea
 	}
 
 	// Step 5: Atomically flip uboot.dat to targetSlot with BootCounter = 0.
+	ubootMu.Lock()
+	defer ubootMu.Unlock()
+
+	curState, err := ReadUbootDat(cfg.UbootDatPath)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrUnconfirmedBoot, err)
+	}
+	if curState.BootCounter != 0 || curState.ActiveSlot != cfg.ActiveSlot {
+		return 0, fmt.Errorf("%w: uboot.dat changed before flip (active_slot=%s boot_counter=%d, running slot=%s)",
+			ErrUnconfirmedBoot, curState.ActiveSlot, curState.BootCounter, cfg.ActiveSlot)
+	}
+
 	if cfg.RemountBootRW != nil {
 		if err := cfg.RemountBootRW(); err != nil {
 			return 0, fmt.Errorf("remount boot rw: %w", err)
@@ -276,6 +342,28 @@ func flashAndVerifySlot(ctx context.Context, targetPath string, gzippedRootfs []
 	return written, hasher.Sum(nil), nil
 }
 
+func dropPageCache(f *os.File, length int64) {
+	if f == nil {
+		return
+	}
+	isBlockDev := false
+	if st, err := f.Stat(); err == nil && st.Mode()&os.ModeDevice != 0 && st.Mode()&os.ModeCharDevice == 0 {
+		isBlockDev = true
+	}
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return
+	}
+	// Best-effort Linux page cache eviction before hashing so read-back
+	// verifies storage media rather than dirty/clean RAM pages.
+	_ = rawConn.Control(func(fd uintptr) {
+		_, _, _ = syscall.Syscall6(syscall.SYS_FADVISE64, fd, 0, uintptr(length), posixFadvDontNeed, 0, 0)
+		if isBlockDev {
+			_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, fd, blkFlshBuf, 0)
+		}
+	})
+}
+
 func verifySlotReadBack(ctx context.Context, targetPath string, written int64, wantDigest []byte) error {
 	f, err := os.Open(targetPath)
 	if err != nil {
@@ -285,6 +373,8 @@ func verifySlotReadBack(ctx context.Context, targetPath string, written int64, w
 		// Read-only handle; close error cannot affect verified digest.
 		_ = f.Close()
 	}()
+
+	dropPageCache(f, written)
 
 	hasher := sha512.New384()
 	buf := make([]byte, abCopyBufSize)

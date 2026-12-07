@@ -238,8 +238,9 @@ func (dh *DashboardHandler) HandleNATAdd(w http.ResponseWriter, r *http.Request)
 	overlayIP := strings.TrimSpace(r.PostFormValue("overlay_client_ip"))
 	localIP := strings.TrimSpace(r.PostFormValue("local_lan_ip"))
 
-	dh.natMu.Lock()
-	defer dh.natMu.Unlock()
+	natMu := dh.natLock()
+	natMu.Lock()
+	defer natMu.Unlock()
 
 	existing, err := LoadNATMappings(dh.db)
 	if err != nil {
@@ -300,8 +301,9 @@ func (dh *DashboardHandler) HandleNATDelete(w http.ResponseWriter, r *http.Reque
 
 	overlayIP := strings.TrimSpace(r.PostFormValue("overlay_client_ip"))
 
-	dh.natMu.Lock()
-	defer dh.natMu.Unlock()
+	natMu := dh.natLock()
+	natMu.Lock()
+	defer natMu.Unlock()
 
 	existing, err := LoadNATMappings(dh.db)
 	if err != nil {
@@ -380,8 +382,9 @@ func (dh *DashboardHandler) HandleDNSAdd(w http.ResponseWriter, r *http.Request)
 	host := strings.TrimSpace(r.PostFormValue("host"))
 	address := strings.TrimSpace(r.PostFormValue("address"))
 
-	dh.dnsMu.Lock()
-	defer dh.dnsMu.Unlock()
+	dnsMu := dh.dnsLock()
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
 
 	existing, err := LoadDNSRecords(dh.db)
 	if err != nil {
@@ -447,8 +450,9 @@ func (dh *DashboardHandler) HandleDNSDelete(w http.ResponseWriter, r *http.Reque
 	host := strings.TrimSpace(r.PostFormValue("host"))
 	address := strings.TrimSpace(r.PostFormValue("address"))
 
-	dh.dnsMu.Lock()
-	defer dh.dnsMu.Unlock()
+	dnsMu := dh.dnsLock()
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
 
 	existing, err := LoadDNSRecords(dh.db)
 	if err != nil {

@@ -143,7 +143,7 @@ func RenderNFTables(tableName, wgIface, lanIface string, mappings []wireguard.NA
 		sb.WriteString(wgIface)
 		sb.WriteString("\" ip daddr ")
 		sb.WriteString(keytable.FormatIPv4(m.OverlayClientIP))
-		sb.WriteString(" dnat to ")
+		sb.WriteString(" counter dnat to ")
 		sb.WriteString(addr.String())
 		sb.WriteByte('\n')
 	}
@@ -159,7 +159,7 @@ func RenderNFTables(tableName, wgIface, lanIface string, mappings []wireguard.NA
 		sb.WriteString(wgIface)
 		sb.WriteString("\" ip saddr ")
 		sb.WriteString(addr.String())
-		sb.WriteString(" snat to ")
+		sb.WriteString(" counter snat to ")
 		sb.WriteString(keytable.FormatIPv4(m.OverlayClientIP))
 		sb.WriteByte('\n')
 	}

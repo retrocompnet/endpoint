@@ -182,13 +182,13 @@ func TestRenderNFTables(t *testing.T) {
 		"table ip rcn_nat {",
 		"\tchain prerouting {",
 		"\t\ttype nat hook prerouting priority dstnat; policy accept;",
-		"\t\tiifname \"wg0\" ip daddr 10.128.0.2 dnat to 192.168.1.10",
-		"\t\tiifname \"wg0\" ip daddr 10.128.0.20 dnat to 192.168.1.20",
+		"\t\tiifname \"wg0\" ip daddr 10.128.0.2 counter dnat to 192.168.1.10",
+		"\t\tiifname \"wg0\" ip daddr 10.128.0.20 counter dnat to 192.168.1.20",
 		"\t}",
 		"\tchain postrouting {",
 		"\t\ttype nat hook postrouting priority srcnat; policy accept;",
-		"\t\tiifname \"eth0\" oifname \"wg0\" ip saddr 192.168.1.10 snat to 10.128.0.2",
-		"\t\tiifname \"eth0\" oifname \"wg0\" ip saddr 192.168.1.20 snat to 10.128.0.20",
+		"\t\tiifname \"eth0\" oifname \"wg0\" ip saddr 192.168.1.10 counter snat to 10.128.0.2",
+		"\t\tiifname \"eth0\" oifname \"wg0\" ip saddr 192.168.1.20 counter snat to 10.128.0.20",
 		"\t}",
 		"}",
 		"",
@@ -356,8 +356,8 @@ func TestNFTablesBackend(t *testing.T) {
 	if len(scripts) != 2 {
 		t.Fatalf("runner invocation count = %d, want 2", len(scripts))
 	}
-	if !strings.Contains(scripts[0], "ip daddr 10.128.1.5 dnat to 192.168.10.5") ||
-		!strings.Contains(scripts[0], "ip saddr 192.168.10.5 snat to 10.128.1.5") {
+	if !strings.Contains(scripts[0], "ip daddr 10.128.1.5 counter dnat to 192.168.10.5") ||
+		!strings.Contains(scripts[0], "ip saddr 192.168.10.5 counter snat to 10.128.1.5") {
 		t.Errorf("ApplyMappings script missing expected rules:\n%s", scripts[0])
 	}
 	if strings.Contains(scripts[1], "dnat to") || strings.Contains(scripts[1], "snat to") {
@@ -423,10 +423,10 @@ func TestGenerativeNATBijection(t *testing.T) {
 			t.Fatalf("seed=%d iter=%d RenderNFTables not deterministic across input permutations", seed, iter)
 		}
 
-		if got := strings.Count(script1, " dnat to "); got != count {
+		if got := strings.Count(script1, " counter dnat to "); got != count {
 			t.Fatalf("seed=%d iter=%d DNAT rule count = %d, want %d", seed, iter, got, count)
 		}
-		if got := strings.Count(script1, " snat to "); got != count {
+		if got := strings.Count(script1, " counter snat to "); got != count {
 			t.Fatalf("seed=%d iter=%d SNAT rule count = %d, want %d", seed, iter, got, count)
 		}
 
@@ -497,7 +497,7 @@ func FuzzRenderNFTables(f *testing.F) {
 		if err != nil || script2 != script {
 			t.Fatalf("non-deterministic RenderNFTables output: err=%v", err)
 		}
-		if strings.Count(script, " dnat to ") != 1 || strings.Count(script, " snat to ") != 1 {
+		if strings.Count(script, " counter dnat to ") != 1 || strings.Count(script, " counter snat to ") != 1 {
 			t.Fatalf("unexpected NAT rule count in script:\n%s", script)
 		}
 	})

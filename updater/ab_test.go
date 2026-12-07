@@ -654,6 +654,12 @@ func TestGenerativeABUpdateAndPowerLoss(t *testing.T) {
 		action := rng.IntN(6)
 		switch action {
 		case 0: // Valid signed OTA with a good image
+			curUboot, err := ReadUbootDat(ubootPath)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d ReadUbootDat() error: %v", seed, step, err)
+			}
+			confirmedRunning := curUboot.BootCounter == 0 && curUboot.ActiveSlot == runningSlot
+
 			payload := make([]byte, 256+rng.IntN(2048))
 			for i := range payload {
 				payload[i] = byte(rng.Uint32())
@@ -671,6 +677,12 @@ func TestGenerativeABUpdateAndPowerLoss(t *testing.T) {
 				SlotBPath:    slotPaths[SlotB],
 				UbootDatPath: ubootPath,
 			}, manifest, gz)
+			if !confirmedRunning {
+				if !errors.Is(err, ErrUnconfirmedBoot) {
+					t.Fatalf("seed=%d step=%d ApplySignedABUpdate(unconfirmed good) error = %v, want %v", seed, step, err, ErrUnconfirmedBoot)
+				}
+				break
+			}
 			if err != nil {
 				t.Fatalf("seed=%d step=%d ApplySignedABUpdate(good) error: %v", seed, step, err)
 			}
@@ -684,6 +696,12 @@ func TestGenerativeABUpdateAndPowerLoss(t *testing.T) {
 			}
 
 		case 1: // Valid signed OTA with a bad (unconfirming) app
+			curUboot, err := ReadUbootDat(ubootPath)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d ReadUbootDat() error: %v", seed, step, err)
+			}
+			confirmedRunning := curUboot.BootCounter == 0 && curUboot.ActiveSlot == runningSlot
+
 			payload := make([]byte, 256+rng.IntN(1024))
 			for i := range payload {
 				payload[i] = byte(rng.Uint32())
@@ -700,6 +718,12 @@ func TestGenerativeABUpdateAndPowerLoss(t *testing.T) {
 				SlotBPath:    slotPaths[SlotB],
 				UbootDatPath: ubootPath,
 			}, manifest, gz)
+			if !confirmedRunning {
+				if !errors.Is(err, ErrUnconfirmedBoot) {
+					t.Fatalf("seed=%d step=%d ApplySignedABUpdate(unconfirmed bad) error = %v, want %v", seed, step, err, ErrUnconfirmedBoot)
+				}
+				break
+			}
 			if err != nil {
 				t.Fatalf("seed=%d step=%d ApplySignedABUpdate(bad) error: %v", seed, step, err)
 			}
@@ -742,6 +766,11 @@ func TestGenerativeABUpdateAndPowerLoss(t *testing.T) {
 			if err != nil {
 				t.Fatalf("seed=%d step=%d SignReleaseManifest(cut) error: %v", seed, step, err)
 			}
+			curUboot, err := ReadUbootDat(ubootPath)
+			if err != nil {
+				t.Fatalf("seed=%d step=%d ReadUbootDat() error: %v", seed, step, err)
+			}
+			confirmedRunning := curUboot.BootCounter == 0 && curUboot.ActiveSlot == runningSlot
 			if _, err := ApplySignedABUpdate(t.Context(), ABFlashConfig{
 				Verifier:     verifier,
 				ActiveSlot:   runningSlot,
@@ -751,8 +780,10 @@ func TestGenerativeABUpdateAndPowerLoss(t *testing.T) {
 			}, manifest, truncGz); err == nil {
 				t.Fatalf("seed=%d step=%d ApplySignedABUpdate(mid-flash cut) = nil, want error", seed, step)
 			}
-			// Inactive slot may contain partial bytes, so mark inactive as not good.
-			slots[runningSlot.Other()] = slotModel{good: false}
+			// Inactive slot is only written when boot was confirmed on runningSlot.
+			if confirmedRunning {
+				slots[runningSlot.Other()] = slotModel{good: false}
+			}
 			afterUboot, err := os.ReadFile(ubootPath)
 			if err != nil || !bytes.Equal(beforeUboot, afterUboot) {
 				t.Fatalf("seed=%d step=%d uboot.dat modified on mid-flash cut", seed, step)
@@ -1095,5 +1126,200 @@ func TestCheckAndApplyABRelease_EndToEnd(t *testing.T) {
 	}
 	if runAppliedCount.Load() != 1 {
 		t.Errorf("Run() applied count = %d, want 1 (must deduplicate via lastAppliedVersion)", runAppliedCount.Load())
+	}
+}
+
+func TestABUpdateRefusesUnconfirmedBootAndMismatchedSlot(t *testing.T) {
+	t.Parallel()
+
+	signer, verifier := newTestOTACrypto(t, "ota-ab-unconfirmed-v1")
+	dir := t.TempDir()
+	slotAPath := filepath.Join(dir, "slotA.img")
+	slotBPath := filepath.Join(dir, "slotB.img")
+	ubootPath := filepath.Join(dir, "uboot.dat")
+
+	slotAOrig := []byte("SLOT-A-CURRENT")
+	slotBOrig := []byte("SLOT-B-ROLLBACK-SAFETY")
+	if err := os.WriteFile(slotAPath, slotAOrig, 0o600); err != nil {
+		t.Fatalf("WriteFile(slotA) error: %v", err)
+	}
+	if err := os.WriteFile(slotBPath, slotBOrig, 0o600); err != nil {
+		t.Fatalf("WriteFile(slotB) error: %v", err)
+	}
+
+	newRootfs := bytes.Repeat([]byte("NEW-V3-ROOTFS-"), 256)
+	gzRootfs := gzipBytes(t, newRootfs)
+	manifest, err := SignReleaseManifest(signer, "v3.0.0", "rcn_os_update.img.gz", gzRootfs)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+
+	// 1. Missing uboot.dat must fail closed without touching inactive slot.
+	remounted := false
+	abCfg := ABFlashConfig{
+		Verifier:      verifier,
+		ActiveSlot:    SlotA,
+		SlotAPath:     slotAPath,
+		SlotBPath:     slotBPath,
+		UbootDatPath:  ubootPath,
+		RemountBootRW: func() error { remounted = true; return nil },
+		RemountBootRO: func() error { remounted = true; return nil },
+	}
+	if _, err := ApplySignedABUpdate(t.Context(), abCfg, manifest, gzRootfs); !errors.Is(err, ErrUnconfirmedBoot) {
+		t.Fatalf("ApplySignedABUpdate(missing uboot.dat) error = %v, want %v", err, ErrUnconfirmedBoot)
+	}
+	if remounted {
+		t.Error("remount hook called on missing uboot.dat")
+	}
+
+	// 2. Unconfirmed boot (BootCounter == 1) must refuse to overwrite fallback slot.
+	unconfirmed := UbootState{Version: UbootDatVersion, BootCounter: 1, ActiveSlot: SlotA}
+	if err := WriteUbootDatAtomic(ubootPath, unconfirmed); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(unconfirmed) error: %v", err)
+	}
+	if _, err := ApplySignedABUpdate(t.Context(), abCfg, manifest, gzRootfs); !errors.Is(err, ErrUnconfirmedBoot) {
+		t.Fatalf("ApplySignedABUpdate(BootCounter=1) error = %v, want %v", err, ErrUnconfirmedBoot)
+	}
+	if gotB, err := os.ReadFile(slotBPath); err != nil || !bytes.Equal(gotB, slotBOrig) {
+		t.Fatalf("inactive slot B modified on unconfirmed boot")
+	}
+	if gotUboot, err := ReadUbootDat(ubootPath); err != nil || gotUboot != unconfirmed {
+		t.Fatalf("uboot.dat = %+v, want unchanged %+v", gotUboot, unconfirmed)
+	}
+
+	// 3. ActiveSlot mismatch (uboot.dat already flipped to SlotB while running SlotA) must refuse.
+	mismatched := UbootState{Version: UbootDatVersion, BootCounter: 0, ActiveSlot: SlotB}
+	if err := WriteUbootDatAtomic(ubootPath, mismatched); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(mismatched) error: %v", err)
+	}
+	if _, err := ApplySignedABUpdate(t.Context(), abCfg, manifest, gzRootfs); !errors.Is(err, ErrUnconfirmedBoot) {
+		t.Fatalf("ApplySignedABUpdate(slot mismatch) error = %v, want %v", err, ErrUnconfirmedBoot)
+	}
+	if gotB, err := os.ReadFile(slotBPath); err != nil || !bytes.Equal(gotB, slotBOrig) {
+		t.Fatalf("inactive slot B modified on active slot mismatch")
+	}
+
+	// 4. Confirming boot on SlotA via ConfirmBootSerialized allows flashing SlotB.
+	if err := WriteUbootDatAtomic(ubootPath, unconfirmed); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(reset) error: %v", err)
+	}
+	if err := ConfirmBootSerialized(ubootPath, nil, nil); err != nil {
+		t.Fatalf("ConfirmBootSerialized() error: %v", err)
+	}
+	target, err := ApplySignedABUpdate(t.Context(), abCfg, manifest, gzRootfs)
+	if err != nil {
+		t.Fatalf("ApplySignedABUpdate(after confirm) error: %v", err)
+	}
+	if target != SlotB {
+		t.Fatalf("targetSlot = %v, want %v", target, SlotB)
+	}
+	if gotB, err := os.ReadFile(slotBPath); err != nil || !bytes.Equal(gotB, newRootfs) {
+		t.Fatalf("slot B mismatch after confirmed flash")
+	}
+}
+
+func TestConfirmBootForSlotRejectsMismatchWithoutModifyingUbootDat(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ubootPath := filepath.Join(dir, "uboot.dat")
+
+	// 1. ActiveSlot=SlotB with BootCounter=1 must be rejected when running SlotA.
+	initState := UbootState{
+		Version:     UbootDatVersion,
+		BootCounter: 1,
+		ActiveSlot:  SlotB,
+	}
+	if err := WriteUbootDatAtomic(ubootPath, initState); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(init) error: %v", err)
+	}
+	origBytes, err := os.ReadFile(ubootPath)
+	if err != nil {
+		t.Fatalf("ReadFile(uboot) error: %v", err)
+	}
+
+	remounted := false
+	err = ConfirmBootForSlot(ubootPath, SlotA,
+		func() error { remounted = true; return nil },
+		func() error { remounted = true; return nil },
+	)
+	if !errors.Is(err, ErrSlotMismatch) {
+		t.Fatalf("ConfirmBootForSlot(active=B, running=A) error = %v, want %v", err, ErrSlotMismatch)
+	}
+	if remounted {
+		t.Error("remount hook called despite slot mismatch")
+	}
+	afterBytes, err := os.ReadFile(ubootPath)
+	if err != nil {
+		t.Fatalf("ReadFile(uboot after mismatch) error: %v", err)
+	}
+	if !bytes.Equal(afterBytes, origBytes) {
+		t.Fatal("uboot.dat modified despite slot mismatch")
+	}
+
+	// 2. Even when BootCounter == 0, a mismatched slot must fail with ErrSlotMismatch.
+	zeroMismatch := UbootState{
+		Version:     UbootDatVersion,
+		BootCounter: 0,
+		ActiveSlot:  SlotB,
+	}
+	if err := WriteUbootDatAtomic(ubootPath, zeroMismatch); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(zeroMismatch) error: %v", err)
+	}
+	if err := ConfirmBootForSlot(ubootPath, SlotA, nil, nil); !errors.Is(err, ErrSlotMismatch) {
+		t.Fatalf("ConfirmBootForSlot(counter=0, active=B, running=A) error = %v, want %v", err, ErrSlotMismatch)
+	}
+
+	// 3. Invalid running slot must return ErrInvalidSlot.
+	if err := ConfirmBootForSlot(ubootPath, Slot(99), nil, nil); !errors.Is(err, ErrInvalidSlot) {
+		t.Fatalf("ConfirmBootForSlot(invalid slot) error = %v, want %v", err, ErrInvalidSlot)
+	}
+
+	// 4. ConfirmBootSerializedForSlot parses cmdlinePath and enforces exact slot match.
+	if err := WriteUbootDatAtomic(ubootPath, initState); err != nil {
+		t.Fatalf("WriteUbootDatAtomic(reset) error: %v", err)
+	}
+	cmdlineSlotA := filepath.Join(dir, "cmdline_a")
+	if err := os.WriteFile(cmdlineSlotA, []byte("console=tty1 root=/dev/mmcblk0p2 ro rootwait\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(cmdline_a) error: %v", err)
+	}
+	remounted = false
+	err = ConfirmBootSerializedForSlot(cmdlineSlotA, ubootPath,
+		func() error { remounted = true; return nil },
+		func() error { remounted = true; return nil },
+	)
+	if !errors.Is(err, ErrSlotMismatch) {
+		t.Fatalf("ConfirmBootSerializedForSlot(cmdline=A, active=B) error = %v, want %v", err, ErrSlotMismatch)
+	}
+	if remounted {
+		t.Error("ConfirmBootSerializedForSlot called remount hook despite slot mismatch")
+	}
+	if gotState, err := ReadUbootDat(ubootPath); err != nil || gotState != initState {
+		t.Fatalf("uboot.dat = %+v (err=%v), want unchanged %+v", gotState, err, initState)
+	}
+
+	// 5. Matching cmdlinePath (SlotB) confirms boot and resets BootCounter to 0.
+	cmdlineSlotB := filepath.Join(dir, "cmdline_b")
+	if err := os.WriteFile(cmdlineSlotB, []byte("console=tty1 root=/dev/mmcblk0p3 ro rootwait\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(cmdline_b) error: %v", err)
+	}
+	remountCalls := 0
+	err = ConfirmBootSerializedForSlot(cmdlineSlotB, ubootPath,
+		func() error { remountCalls++; return nil },
+		func() error { remountCalls++; return nil },
+	)
+	if err != nil {
+		t.Fatalf("ConfirmBootSerializedForSlot(cmdline=B, active=B) error: %v", err)
+	}
+	if remountCalls != 2 {
+		t.Errorf("remountCalls = %d, want 2", remountCalls)
+	}
+	wantConfirmed := UbootState{
+		Version:     UbootDatVersion,
+		BootCounter: 0,
+		ActiveSlot:  SlotB,
+	}
+	if gotState, err := ReadUbootDat(ubootPath); err != nil || gotState != wantConfirmed {
+		t.Fatalf("uboot.dat after matching confirm = %+v (err=%v), want %+v", gotState, err, wantConfirmed)
 	}
 }

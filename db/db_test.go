@@ -159,6 +159,48 @@ func TestDatabase_PutKeyAndGetKey(t *testing.T) {
 			t.Errorf("PutKey on closed DB = nil, want non-nil error")
 		}
 	})
+
+	t.Run("get_key_string_strict", func(t *testing.T) {
+		t.Parallel()
+		dbPath := filepath.Join(t.TempDir(), "strict.db")
+		d, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New(%q) unexpected error: %v", dbPath, err)
+		}
+
+		// Absent key returns ("", false, nil).
+		val, found, err := d.GetKeyStringStrict("missing.key")
+		if err != nil || found || val != "" {
+			t.Fatalf("GetKeyStringStrict(missing) = (%q, %v, %v), want (\"\", false, nil)", val, found, err)
+		}
+
+		// Present key returns (val, true, nil).
+		if err := d.PutKey("present.key", "stored-value"); err != nil {
+			t.Fatalf("PutKey(present.key) error: %v", err)
+		}
+		val, found, err = d.GetKeyStringStrict("present.key")
+		if err != nil || !found || val != "stored-value" {
+			t.Fatalf("GetKeyStringStrict(present) = (%q, %v, %v), want (\"stored-value\", true, nil)", val, found, err)
+		}
+
+		// Empty stored string distinguishes found=true from sql.ErrNoRows.
+		if err := d.PutKey("empty.key", ""); err != nil {
+			t.Fatalf("PutKey(empty.key) error: %v", err)
+		}
+		val, found, err = d.GetKeyStringStrict("empty.key")
+		if err != nil || !found || val != "" {
+			t.Fatalf("GetKeyStringStrict(empty) = (%q, %v, %v), want (\"\", true, nil)", val, found, err)
+		}
+
+		// Closed DB surfaces a real SQLite read error instead of swallowing it.
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close() unexpected error: %v", err)
+		}
+		val, found, err = d.GetKeyStringStrict("present.key")
+		if err == nil || found || val != "" {
+			t.Fatalf("GetKeyStringStrict(closed DB) = (%q, %v, %v), want (\"\", false, non-nil error)", val, found, err)
+		}
+	})
 }
 
 func TestDatabaseCrashSafetyPragmasAndIntegrity(t *testing.T) {

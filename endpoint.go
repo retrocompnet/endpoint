@@ -42,6 +42,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -138,6 +139,7 @@ type endpointConfig struct {
 	tlsCert          string
 	tlsKey           string
 	tlsServerName    string
+	cmdlinePath      string
 	ubootDatPath     string
 	confirmBoot      bool
 	remountBootRW    func() error
@@ -194,6 +196,47 @@ func buildCoordDialOption(cfg endpointConfig) (grpc.DialOption, error) {
 	return grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)), nil
 }
 
+var overlayClientSubnets = []netip.Prefix{
+	netip.MustParsePrefix("10.253.0.0/16"),
+	netip.MustParsePrefix("10.128.0.0/10"),
+	netip.MustParsePrefix("10.254.0.0/16"),
+}
+
+func isOverlayClientAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return false
+	}
+	for _, prefix := range overlayClientSubnets {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func overlayAccessMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isOverlayClientAddr(r.RemoteAddr) {
+			allowedMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
+			allowedPath := r.URL.Path == "/metrics" || r.URL.Path == "/api/v1/health"
+			if !allowedMethod || !allowedPath {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(w, r)
@@ -211,6 +254,8 @@ type routerDeps struct {
 	dnsZone            *rcndns.ZoneStore
 	dnsDomain          string
 	ipAllocClient      rcnpb.IPAllocationClient
+	natMu              *sync.Mutex
+	dnsMu              *sync.Mutex
 	onSettingsChanged  func(mgmtIP, lanMode, dnsZone string)
 }
 
@@ -220,9 +265,20 @@ func newRouter(deps routerDeps) *mux.Router {
 		http.FileServer(http.FS(statics)))
 	router.Handle("/favicon.ico",
 		http.RedirectHandler("/static/images/favicon.ico", http.StatusFound))
-	router.Use(loggingMiddleware)
+	router.Use(overlayAccessMiddleware, loggingMiddleware)
+	router.NotFoundHandler = overlayAccessMiddleware(http.NotFoundHandler())
+
+	natMu := deps.natMu
+	if natMu == nil {
+		natMu = new(sync.Mutex)
+	}
+	dnsMu := deps.dnsMu
+	if dnsMu == nil {
+		dnsMu = new(sync.Mutex)
+	}
 
 	dashboardHandler := controllers.NewDashboardHandler(deps.database, templates)
+	dashboardHandler.SetSharedLocks(natMu, dnsMu)
 	if deps.syncProvider != nil {
 		dashboardHandler.SetSyncStatusProvider(deps.syncProvider)
 	}
@@ -241,6 +297,7 @@ func newRouter(deps routerDeps) *mux.Router {
 	dashboardHandler.RegisterPages(router)
 
 	apiHandler := controllers.NewApiHandler(deps.database, nil)
+	apiHandler.SetSharedLocks(natMu, dnsMu)
 	if deps.syncProvider != nil {
 		apiHandler.SetSyncStatusProvider(deps.syncProvider)
 	}
@@ -261,14 +318,18 @@ func newRouter(deps routerDeps) *mux.Router {
 	handleSettingsChanged := func(mgmtIP, lanMode, newDNSZone string) {
 		if deps.dnsZone != nil && newDNSZone != "" {
 			if norm := rcndns.NormalizeName(newDNSZone); norm != "" {
-				deps.dnsZone.SetAuthoritativeZone(norm)
-				dashboardHandler.SetDNSZone(deps.dnsZone, norm)
-				apiHandler.SetDNSZone(deps.dnsZone, norm)
-				if recs, loadErr := controllers.LoadDNSRecords(deps.database); loadErr != nil {
-					log.Printf("Failed to reload persisted DNS records for zone %q: %v", norm, loadErr)
-				} else {
-					controllers.ApplyDNSRecordsToZone(deps.dnsZone, norm, recs)
-				}
+				func() {
+					dnsMu.Lock()
+					defer dnsMu.Unlock()
+					deps.dnsZone.SetAuthoritativeZone(norm)
+					dashboardHandler.SetDNSZone(deps.dnsZone, norm)
+					apiHandler.SetDNSZone(deps.dnsZone, norm)
+					if recs, loadErr := controllers.LoadDNSRecords(deps.database); loadErr != nil {
+						log.Printf("Failed to reload persisted DNS records for zone %q: %v", norm, loadErr)
+					} else {
+						controllers.ApplyDNSRecordsToZone(deps.dnsZone, norm, recs)
+					}
+				}()
 			}
 		}
 		if deps.wgBackend != nil && mgmtIP != "" {
@@ -309,8 +370,8 @@ func newRouter(deps routerDeps) *mux.Router {
 }
 
 func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
-	if (cfg.coordAddr != "") != (cfg.coordPubFile != "") {
-		return errors.New("both --coord-addr and --coord-pub-file must be provided together")
+	if cfg.coordAddr != "" && cfg.coordPubFile == "" {
+		return errors.New("--coord-pub-file is required when --coord-addr is set")
 	}
 	if cfg.wgListenPort < 0 || cfg.wgListenPort > 65535 {
 		return fmt.Errorf("--wg-listen-port must be between 1 and 65535, got %d", cfg.wgListenPort)
@@ -341,10 +402,64 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	if err != nil {
 		return fmt.Errorf("open database %q: %w", dbPath, err)
 	}
+
+	var (
+		syncProvider      controllers.SyncStatusProvider
+		keySyncer         *syncer.Syncer
+		keySyncerRef      atomic.Pointer[syncer.Syncer]
+		traversalProvider controllers.TraversalStatusProvider
+		syncWG            sync.WaitGroup
+		dnsConn           net.PacketConn
+		coordConn         *grpc.ClientConn
+		pqConn            net.PacketConn
+		coordClient       rcnpb.CoordinationClient
+		ipAllocClient     rcnpb.IPAllocationClient
+		coordVerifier     *keytable.Verifier
+		coordKeyID        string
+		stunRefresher     *traversal.STUNRefresher
+		relayFallback     *traversal.RelayFallback
+		wgBridge          *traversal.WGBridge
+		dnsZone           *rcndns.ZoneStore
+		dnsDomain         string
+	)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+
+	// Register resource closes FIRST so they run LAST in LIFO defer order,
+	// strictly after cancelRun() + syncWG.Wait() stop every background goroutine.
 	defer func() {
+		if keySyncer != nil {
+			if closeErr := keySyncer.Close(); closeErr != nil {
+				logger.Warn("close keytable syncer", "err", closeErr)
+			}
+		}
+		if wgBridge != nil {
+			if closeErr := wgBridge.Close(); closeErr != nil {
+				logger.Warn("close WireGuard relay bridge", "err", closeErr)
+			}
+		}
+		if pqConn != nil {
+			if closeErr := pqConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				logger.Warn("close PQ UDP listener", "err", closeErr)
+			}
+		}
+		if coordConn != nil {
+			if closeErr := coordConn.Close(); closeErr != nil {
+				logger.Warn("close coordination gRPC connection", "err", closeErr)
+			}
+		}
+		if dnsConn != nil {
+			if closeErr := dnsConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				logger.Warn("close DNS UDP listener", "err", closeErr)
+			}
+		}
 		if closeErr := database.Close(); closeErr != nil {
 			logger.Warn("close database", "err", closeErr)
 		}
+	}()
+	defer func() {
+		cancelRun()
+		syncWG.Wait()
 	}()
 
 	mlkemKP, err := wireguard.EnsureMLKEMKeyPair(database)
@@ -378,6 +493,13 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		}
 	}
 
+	var selfPriv [32]byte
+	if pkp, ok := wgBackend.(interface{ PrivateKey() ([32]byte, bool) }); ok {
+		if priv, hasPriv := pkp.PrivateKey(); hasPriv {
+			selfPriv = priv
+		}
+	}
+
 	var natBackend wireguard.NATBackend
 	if cfg.useMockBackends {
 		natBackend = nat.NewMemoryBackend()
@@ -398,33 +520,6 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			logger.Info("applied persisted 1:1 NAT mappings", "count", len(persistedNAT))
 		}
 	}
-
-	var (
-		syncProvider      controllers.SyncStatusProvider
-		keySyncer         *syncer.Syncer
-		traversalProvider controllers.TraversalStatusProvider
-		syncWG            sync.WaitGroup
-		coordConn         *grpc.ClientConn
-		coordClient       rcnpb.CoordinationClient
-		ipAllocClient     rcnpb.IPAllocationClient
-		coordVerifier     *keytable.Verifier
-		coordKeyID        string
-		stunRefresher     *traversal.STUNRefresher
-		relayFallback     *traversal.RelayFallback
-		wgBridge          *traversal.WGBridge
-		dnsZone           *rcndns.ZoneStore
-		dnsDomain         string
-	)
-
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-	defer func() {
-		if wgBridge != nil {
-			if closeErr := wgBridge.Close(); closeErr != nil {
-				logger.Warn("close WireGuard relay bridge", "err", closeErr)
-			}
-		}
-	}()
 
 	if cfg.dnsListen != "" {
 		dnsDomain = cfg.dnsDomain
@@ -449,15 +544,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		}
 
 		var lc net.ListenConfig
-		dnsConn, listenErr := lc.ListenPacket(runCtx, "udp", cfg.dnsListen)
+		var listenErr error
+		dnsConn, listenErr = lc.ListenPacket(runCtx, "udp", cfg.dnsListen)
 		if listenErr != nil {
 			return fmt.Errorf("listen DNS UDP on %q: %w", cfg.dnsListen, listenErr)
 		}
-		defer func() {
-			if closeErr := dnsConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-				logger.Warn("close DNS UDP listener", "err", closeErr)
-			}
-		}()
 
 		dnsSrv := rcndns.NewServer(rcndns.Config{
 			Zone:         dnsZone,
@@ -504,11 +595,6 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		if err != nil {
 			return fmt.Errorf("dial coordination server %q: %w", cfg.coordAddr, err)
 		}
-		defer func() {
-			if closeErr := coordConn.Close(); closeErr != nil {
-				logger.Warn("close coordination gRPC connection", "err", closeErr)
-			}
-		}()
 
 		coordClient = rcnpb.NewCoordinationClient(coordConn)
 		ipAllocClient = rcnpb.NewIPAllocationClient(coordConn)
@@ -525,6 +611,10 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			LazyKeepalive:    cfg.lazyKeepalive,
 		}
 
+		var (
+			relayPeersMu    sync.Mutex
+			knownRelayPeers = make(map[[32]byte]struct{})
+		)
 		if cfg.relayAddr != "" {
 			relayFallback, err = traversal.NewRelayFallback(traversal.RelayConfig{
 				RelayAddr: cfg.relayAddr,
@@ -533,7 +623,14 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			if err != nil {
 				return fmt.Errorf("initialize blind relay fallback: %w", err)
 			}
-			wgBridge, err = traversal.NewWGBridge(fmt.Sprintf("127.0.0.1:%d", wgListenPort), relayFallback.SendViaRelay)
+			wgBridge, err = traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+				WGLocalAddr:  fmt.Sprintf("127.0.0.1:%d", wgListenPort),
+				SendViaRelay: relayFallback.SendViaRelay,
+				AuthorizePeer: func(peerWGPub [32]byte) bool {
+					ks := keySyncerRef.Load()
+					return ks != nil && ks.IsAuthorizedPeer(peerWGPub)
+				},
+			})
 			if err != nil {
 				return fmt.Errorf("initialize local WireGuard relay bridge: %w", err)
 			}
@@ -541,19 +638,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 				if relayFallback.PathFor(peer.PublicKey) != traversal.PathBlindRelay {
 					return nil
 				}
-				ep, ensureErr := wgBridge.EnsurePeer(peer.PublicKey)
+				ep, ensureErr := wgBridge.EnsurePeerForVerifiedTable(peer.PublicKey)
 				if ensureErr != nil {
 					logger.Warn("ensure local WireGuard relay bridge", "node_id", peer.NodeID, "err", ensureErr)
 					return nil
 				}
 				return []string{ep}
 			}
+			syncerCfg.OnApplyFailed = func() {
+				wgBridge.PruneUnauthorized()
+			}
 		}
 
 		var (
-			s      *syncer.Syncer
-			pqd    *pqdaemon.Daemon
-			pqConn net.PacketConn
+			s   *syncer.Syncer
+			pqd *pqdaemon.Daemon
 		)
 		if cfg.pqListen != "" {
 			var lc net.ListenConfig
@@ -561,14 +660,10 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			if err != nil {
 				return fmt.Errorf("listen PQ UDP %q: %w", cfg.pqListen, err)
 			}
-			defer func() {
-				if closeErr := pqConn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-					logger.Warn("close PQ UDP listener", "err", closeErr)
-				}
-			}()
 
 			pqCfg := pqdaemon.Config{
 				SelfWGPub:      selfPub,
+				SelfWGPriv:     selfPriv,
 				SelfMLKEM:      mlkemKP,
 				RotateInterval: cfg.pqRotateInterval,
 				LazyRotation:   cfg.lazyPQRotation,
@@ -590,6 +685,10 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			}
 			if relayFallback != nil {
 				pqCfg.SendPacket = func(peerWGPub [32]byte, directAddr string, pkt []byte) error {
+					relayPeersMu.Lock()
+					knownRelayPeers[peerWGPub] = struct{}{}
+					relayPeersMu.Unlock()
+
 					prevMode := relayFallback.PathFor(peerWGPub)
 					directSend := func(addr string, payload []byte) error {
 						udpAddr, resolveErr := net.ResolveUDPAddr("udp", addr)
@@ -619,17 +718,68 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			if err != nil {
 				return fmt.Errorf("initialize PQ PSK daemon: %w", err)
 			}
-			syncerCfg.OnKeyTableApplied = func(kt *rcnpb.KeyTable) {
+		}
+
+		pruneRelayState := func(kt *rcnpb.KeyTable) {
+			if relayFallback != nil {
+				allowed := make(map[[32]byte]struct{})
+				ks := keySyncerRef.Load()
+				if kt != nil {
+					for _, p := range kt.Peers {
+						if p == nil || len(p.WgPublicKey) != keytable.WGKeySize {
+							continue
+						}
+						var pub [32]byte
+						copy(pub[:], p.WgPublicKey)
+						if pub == selfPub {
+							continue
+						}
+						if ks != nil && !ks.IsAuthorizedPeer(pub) {
+							continue
+						}
+						allowed[pub] = struct{}{}
+					}
+				}
+				relayPeersMu.Lock()
+				for pub := range knownRelayPeers {
+					if _, ok := allowed[pub]; !ok {
+						relayFallback.RemovePeer(pub)
+						delete(knownRelayPeers, pub)
+					}
+				}
+				for pub := range allowed {
+					knownRelayPeers[pub] = struct{}{}
+				}
+				relayPeersMu.Unlock()
+			}
+			if wgBridge != nil {
+				if kt == nil {
+					wgBridge.PurgeAll()
+				} else {
+					wgBridge.PruneUnauthorized()
+				}
+			}
+		}
+
+		syncerCfg.OnKeyTableApplied = func(kt *rcnpb.KeyTable) {
+			if pqd != nil {
 				if updErr := pqd.UpdateKeyTable(kt); updErr != nil {
 					logger.Warn("update PQ PSK daemon key table", "err", updErr)
 				}
 			}
-			syncerCfg.OnLeaseExpired = func() {
+			pruneRelayState(kt)
+		}
+		syncerCfg.OnLeaseExpired = func() {
+			if pqd != nil {
 				pqd.PurgeAll()
 			}
-			syncerCfg.OnSelfRevoked = func() {
+			pruneRelayState(nil)
+		}
+		syncerCfg.OnSelfRevoked = func() {
+			if pqd != nil {
 				pqd.PurgeAll()
 			}
+			pruneRelayState(nil)
 		}
 
 		s, err = syncer.New(syncerCfg)
@@ -637,6 +787,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			return fmt.Errorf("initialize keytable syncer: %w", err)
 		}
 		keySyncer = s
+		keySyncerRef.Store(s)
 		syncProvider = s
 
 		syncWG.Add(1)
@@ -669,7 +820,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 				onPacket := func(sender [32]byte, payload []byte) ([]byte, error) {
 					if len(payload) >= 4 && string(payload[:4]) == "RCNP" {
 						if pqd != nil {
-							return pqd.HandlePacket(payload, nil)
+							return pqd.HandleRelayedPacket(sender, payload)
 						}
 						return nil, nil
 					}
@@ -692,6 +843,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			"coord_key_id", pubKey.KeyID,
 			"wg_listen_port", wgListenPort,
 			"use_mock_backends", cfg.useMockBackends,
+		)
+	} else if cfg.coordPubFile != "" {
+		pubKey, err := keytable.LoadPublicKeyV1(cfg.coordPubFile)
+		if err != nil {
+			return fmt.Errorf("load pinned coord public key %q: %w", cfg.coordPubFile, err)
+		}
+		verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, pubKey)
+		if err != nil {
+			return fmt.Errorf("initialize keytable verifier: %w", err)
+		}
+		coordVerifier = verifier
+		coordKeyID = pubKey.KeyID
+		logger.Info("coordination sync disabled: --coord-addr is empty (loaded --coord-pub-file for OTA verification fallback)",
+			"coord_pub_file", cfg.coordPubFile,
+			"coord_key_id", coordKeyID,
 		)
 	}
 
@@ -754,22 +920,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		}
 	}()
 
-	if err := startSignedOTAUpdater(runCtx, logger, &syncWG, cfg, coordVerifier, coordKeyID); err != nil {
-		return err
-	}
-
-	lis, err := net.Listen("tcp", cfg.listen)
+	otaUpdater, err := prepareSignedOTAUpdater(logger, cfg, coordVerifier, coordKeyID)
 	if err != nil {
-		return fmt.Errorf("listen on %q: %w", cfg.listen, err)
-	}
-
-	if cfg.confirmBoot && cfg.ubootDatPath != "" {
-		remountRW, remountRO := bootRemountFuncs(cfg)
-		if confirmErr := updater.ConfirmBoot(cfg.ubootDatPath, remountRW, remountRO); confirmErr != nil {
-			logger.Error("confirm A/B boot failed", "uboot_dat", cfg.ubootDatPath, "err", confirmErr)
-		} else {
-			logger.Info("confirmed A/B boot", "uboot_dat", cfg.ubootDatPath)
-		}
+		return err
 	}
 
 	server := &http.Server{
@@ -788,6 +941,32 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		WriteTimeout: 15 * time.Second,
 		ReadTimeout:  15 * time.Second,
 	}
+
+	lis, err := net.Listen("tcp", cfg.listen)
+	if err != nil {
+		return fmt.Errorf("listen on %q: %w", cfg.listen, err)
+	}
+
+	if cfg.confirmBoot {
+		if cfg.ubootDatPath == "" {
+			logger.Error("confirm A/B boot requested with empty --uboot-dat; disabling --ota-auto-apply")
+			otaUpdater.disableAutoApply()
+		} else {
+			cmdlinePath := cfg.cmdlinePath
+			if cmdlinePath == "" {
+				cmdlinePath = "/proc/cmdline"
+			}
+			remountRW, remountRO := bootRemountFuncs(cfg)
+			if confirmErr := updater.ConfirmBootSerializedForSlot(cmdlinePath, cfg.ubootDatPath, remountRW, remountRO); confirmErr != nil {
+				logger.Error("confirm A/B boot failed; disabling --ota-auto-apply", "uboot_dat", cfg.ubootDatPath, "cmdline", cmdlinePath, "err", confirmErr)
+				otaUpdater.disableAutoApply()
+			} else {
+				logger.Info("confirmed A/B boot", "uboot_dat", cfg.ubootDatPath, "cmdline", cmdlinePath)
+			}
+		}
+	}
+
+	otaUpdater.start(runCtx, logger, &syncWG)
 
 	serveErrCh := make(chan error, 1)
 	go func() {
@@ -816,11 +995,6 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	}
 
 	syncWG.Wait()
-	if keySyncer != nil {
-		if closeErr := keySyncer.Close(); closeErr != nil {
-			logger.Warn("close keytable syncer", "err", closeErr)
-		}
-	}
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP: %w", serveErr)
 	}
@@ -865,25 +1039,64 @@ func triggerSystemReboot() error {
 	return nil
 }
 
-func startSignedOTAUpdater(
-	ctx context.Context,
+type preparedOTAUpdater struct {
+	cfg        updater.Config
+	keyID      string
+	autoReboot bool
+}
+
+func (p *preparedOTAUpdater) disableAutoApply() {
+	if p == nil {
+		return
+	}
+	p.cfg.AutoApply = false
+	p.cfg.ABFlash = updater.ABFlashConfig{}
+	p.cfg.ResolveABFlash = nil
+	p.cfg.OnApplied = nil
+	p.autoReboot = false
+}
+
+func (p *preparedOTAUpdater) start(ctx context.Context, logger *slog.Logger, wg *sync.WaitGroup) {
+	if p == nil {
+		return
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if otaErr := updater.Run(ctx, p.cfg); otaErr != nil && !errors.Is(otaErr, context.Canceled) {
+			logger.Error("signed OTA updater exited with error", "err", otaErr)
+		}
+	}()
+
+	logger.Info("started signed OTA updater",
+		"update_url", p.cfg.ReleaseURL,
+		"ota_key_id", p.keyID,
+		"artifact_name", p.cfg.ArtifactName,
+		"current_version", p.cfg.CurrentVersion,
+		"auto_apply", p.cfg.AutoApply,
+		"auto_reboot", p.cfg.AutoApply && p.autoReboot,
+		"check_interval", p.cfg.PollInterval,
+		"staging_dir", p.cfg.StagingDir,
+	)
+}
+
+func prepareSignedOTAUpdater(
 	logger *slog.Logger,
-	wg *sync.WaitGroup,
 	cfg endpointConfig,
 	coordVerifier *keytable.Verifier,
 	coordKeyID string,
-) error {
+) (*preparedOTAUpdater, error) {
 	otaPubFile := cfg.otaPubFile
 	if otaPubFile == "" {
 		otaPubFile = cfg.coordPubFile
 	}
 	if otaPubFile == "" {
 		logger.Info("OTA updater disabled: no V1 public key file configured (--ota-pub-file / --coord-pub-file)")
-		return nil
+		return nil, nil
 	}
 	if cfg.otaUpdateURL == "" {
 		logger.Info("OTA updater disabled: empty --update-url")
-		return nil
+		return nil, nil
 	}
 
 	var (
@@ -896,11 +1109,11 @@ func startSignedOTAUpdater(
 	} else {
 		pubKey, err := keytable.LoadPublicKeyV1(otaPubFile)
 		if err != nil {
-			return fmt.Errorf("load pinned OTA public key %q: %w", otaPubFile, err)
+			return nil, fmt.Errorf("load pinned OTA public key %q: %w", otaPubFile, err)
 		}
 		verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, pubKey)
 		if err != nil {
-			return fmt.Errorf("initialize OTA verifier: %w", err)
+			return nil, fmt.Errorf("initialize OTA verifier: %w", err)
 		}
 		otaVerifier = verifier
 		otaKeyID = pubKey.KeyID
@@ -955,13 +1168,17 @@ func startSignedOTAUpdater(
 			if ubootPath == "" {
 				ubootPath = "/uboot/uboot.dat"
 			}
+			cmdlinePath := cfg.cmdlinePath
+			if cmdlinePath == "" {
+				cmdlinePath = "/proc/cmdline"
+			}
 			remountRW, remountRO := bootRemountFuncs(endpointConfig{
 				ubootDatPath:  ubootPath,
 				remountBootRW: cfg.remountBootRW,
 				remountBootRO: cfg.remountBootRO,
 			})
 			otaCfg.ResolveABFlash = func() (updater.ABFlashConfig, error) {
-				return updater.ResolveLiveABFlashConfig("/proc/cmdline", ubootPath, otaVerifier, remountRW, remountRO)
+				return updater.ResolveLiveABFlashConfig(cmdlinePath, ubootPath, otaVerifier, remountRW, remountRO)
 			}
 		}
 		otaCfg.OnApplied = func(version string) {
@@ -982,24 +1199,26 @@ func startSignedOTAUpdater(
 		}
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if otaErr := updater.Run(ctx, otaCfg); otaErr != nil && !errors.Is(otaErr, context.Canceled) {
-			logger.Error("signed OTA updater exited with error", "err", otaErr)
-		}
-	}()
+	return &preparedOTAUpdater{
+		cfg:        otaCfg,
+		keyID:      otaKeyID,
+		autoReboot: cfg.otaAutoReboot,
+	}, nil
+}
 
-	logger.Info("started signed OTA updater",
-		"update_url", cfg.otaUpdateURL,
-		"ota_key_id", otaKeyID,
-		"artifact_name", artifactName,
-		"current_version", currentVersion,
-		"auto_apply", autoApply,
-		"auto_reboot", autoApply && cfg.otaAutoReboot,
-		"check_interval", checkInterval,
-		"staging_dir", stagingDir,
-	)
+func startSignedOTAUpdater(
+	ctx context.Context,
+	logger *slog.Logger,
+	wg *sync.WaitGroup,
+	cfg endpointConfig,
+	coordVerifier *keytable.Verifier,
+	coordKeyID string,
+) error {
+	prepared, err := prepareSignedOTAUpdater(logger, cfg, coordVerifier, coordKeyID)
+	if err != nil {
+		return err
+	}
+	prepared.start(ctx, logger, wg)
 	return nil
 }
 
@@ -1050,6 +1269,7 @@ func main() {
 		tlsCert:          *flagTLSCert,
 		tlsKey:           *flagTLSKey,
 		tlsServerName:    *flagTLSServerName,
+		cmdlinePath:      "/proc/cmdline",
 		ubootDatPath:     *flagUbootDat,
 		confirmBoot:      *flagConfirmBoot,
 		otaUpdateURL:     updateURL,

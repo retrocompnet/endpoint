@@ -213,14 +213,27 @@ func (d *Database) IntegrityCheck() error {
 
 // GetKeyString returns the string value stored for key, or "" if absent.
 func (d *Database) GetKeyString(key string) string {
+	val, _, err := d.GetKeyStringStrict(key)
+	if err != nil {
+		log.Printf("Failed to read string setting %q: %v", key, err)
+	}
+	return val
+}
+
+// GetKeyStringStrict returns the string value stored for key and found=true if
+// present, ("", false, nil) if absent, or ("", false, err) on any SQLite read error.
+func (d *Database) GetKeyStringStrict(key string) (string, bool, error) {
 	var value string
 	result := d.db.QueryRow(
 		"SELECT val FROM Settings WHERE key=? LIMIT 1",
 		key)
-	if err := result.Scan(&value); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		log.Printf("Failed to read string setting %q: %v", key, err)
+	if err := result.Scan(&value); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("read string setting %q: %w", key, err)
 	}
-	return value
+	return value, true, nil
 }
 
 // GetKeyInt returns the integer value stored for key, or 0 if absent.

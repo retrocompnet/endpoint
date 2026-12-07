@@ -36,6 +36,7 @@ import (
 	"retrocomp.network/endpoint/controllers"
 	"retrocomp.network/endpoint/db"
 	"retrocomp.network/endpoint/nat"
+	"retrocomp.network/endpoint/probe"
 	"retrocomp.network/endpoint/syncer"
 	"retrocomp.network/endpoint/updater"
 	"retrocomp.network/endpoint/wireguard"
@@ -1773,6 +1774,10 @@ func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
 		t.Parallel()
 
 		ubootPath := filepath.Join(t.TempDir(), "uboot.dat")
+		cmdlinePath := filepath.Join(t.TempDir(), "cmdline")
+		if err := os.WriteFile(cmdlinePath, []byte("console=tty1 root=/dev/mmcblk0p3 ro rootwait\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(cmdline) error: %v", err)
+		}
 		initState := updater.UbootState{
 			Version:     updater.UbootDatVersion,
 			BootCounter: 2,
@@ -1795,6 +1800,7 @@ func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
 		err = run(t.Context(), logger, endpointConfig{
 			listen:          blocker.Addr().String(),
 			dataPath:        t.TempDir(),
+			cmdlinePath:     cmdlinePath,
 			ubootDatPath:    ubootPath,
 			confirmBoot:     true,
 			remountBootRW:   func() error { remounted = true; return nil },
@@ -1820,7 +1826,12 @@ func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
 	t.Run("resets_boot_counter_after_http_listener_binds", func(t *testing.T) {
 		t.Parallel()
 
-		ubootPath := filepath.Join(t.TempDir(), "uboot.dat")
+		dir := t.TempDir()
+		ubootPath := filepath.Join(dir, "uboot.dat")
+		cmdlinePath := filepath.Join(dir, "cmdline")
+		if err := os.WriteFile(cmdlinePath, []byte("console=tty1 root=/dev/mmcblk0p3 ro rootwait\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(cmdline) error: %v", err)
+		}
 		initState := updater.UbootState{
 			Version:     updater.UbootDatVersion,
 			BootCounter: 2,
@@ -1851,6 +1862,7 @@ func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
 			runErrCh <- run(runCtx, logger, endpointConfig{
 				listen:       httpAddr,
 				dataPath:     t.TempDir(),
+				cmdlinePath:  cmdlinePath,
 				ubootDatPath: ubootPath,
 				confirmBoot:  true,
 				remountBootRW: func() error {
@@ -2248,4 +2260,478 @@ func TestRunSignedOTAWiring(t *testing.T) {
 			t.Fatalf("uboot.dat = %+v, want SlotB with BootCounter=0", gotUboot)
 		}
 	})
+}
+
+func TestRenderNFTablesCountersParsedByProbe(t *testing.T) {
+	t.Parallel()
+
+	mappings := []wireguard.NATMapping{
+		{OverlayClientIP: keytable.IPv4(10, 128, 0, 2), LocalLANIP: "192.168.1.10"},
+		{OverlayClientIP: keytable.IPv4(10, 128, 0, 20), LocalLANIP: "192.168.1.20"},
+	}
+	script, err := nat.RenderNFTables("rcn_nat", "wg0", "eth0", mappings)
+	if err != nil {
+		t.Fatalf("RenderNFTables() error: %v", err)
+	}
+
+	// Simulate `nft list table ip rcn_nat` output expanding `counter` into
+	// `counter packets <N> bytes <M>`.
+	listed := strings.Replace(
+		script,
+		"10.128.0.2 counter dnat to 192.168.1.10",
+		"10.128.0.2 counter packets 42 bytes 3528 dnat to 192.168.1.10",
+		1,
+	)
+	listed = strings.Replace(
+		listed,
+		"10.128.0.20 counter dnat to 192.168.1.20",
+		"10.128.0.20 counter packets 9001 bytes 720080 dnat to 192.168.1.20",
+		1,
+	)
+
+	got := probe.ParseNFTablesCounters(listed)
+	if got[keytable.IPv4(10, 128, 0, 2)] != 42 {
+		t.Errorf("ParseNFTablesCounters(10.128.0.2) = %d, want 42\nlisted:\n%s", got[keytable.IPv4(10, 128, 0, 2)], listed)
+	}
+	if got[keytable.IPv4(10, 128, 0, 20)] != 9001 {
+		t.Errorf("ParseNFTablesCounters(10.128.0.20) = %d, want 9001\nlisted:\n%s", got[keytable.IPv4(10, 128, 0, 20)], listed)
+	}
+	if len(got) != 2 {
+		t.Errorf("len(ParseNFTablesCounters) = %d, want 2: %+v", len(got), got)
+	}
+}
+
+func TestOverlayAccessRestrictionMiddleware(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "endpoint.db")
+	database, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("database.Close() error: %v", err)
+		}
+	})
+
+	natBackend := nat.NewMemoryBackend()
+	router := newRouter(routerDeps{
+		database:   database,
+		natBackend: natBackend,
+	})
+
+	doReq := func(remoteAddr, method, target, body, contentType string) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.RemoteAddr = remoteAddr
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Overlay source IPs (mgmt 10.253.0.0/16, client 10.128.0.0/10, service 10.254.0.0/16,
+	// plus IPv4-mapped IPv6 form) may only GET/HEAD /metrics and /api/v1/health.
+	overlayAddrs := []string{
+		"10.253.0.2:12345",
+		"10.128.0.5:54321",
+		"10.254.0.10:44444",
+		"[::ffff:10.253.0.2]:12345",
+	}
+	for _, remote := range overlayAddrs {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, allowed := range []string{"/metrics", "/api/v1/health"} {
+				rec := doReq(remote, method, allowed, "", "")
+				if rec.Code != http.StatusOK {
+					t.Errorf("%s %s from overlay %s = %d, want 200", method, allowed, remote, rec.Code)
+				}
+			}
+		}
+
+		blocked := []struct {
+			method      string
+			path        string
+			body        string
+			contentType string
+		}{
+			{method: http.MethodGet, path: "/"},
+			{method: http.MethodGet, path: "/api/v1/nat"},
+			{method: http.MethodPost, path: "/api/v1/nat", body: `[{"overlay_client_ip":"10.128.0.5","local_lan_ip":"192.168.1.5"}]`, contentType: "application/json"},
+			{method: http.MethodPost, path: "/ui/nat/add", body: "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", contentType: "application/x-www-form-urlencoded"},
+			{method: http.MethodGet, path: "/api/v1/settings"},
+			{method: http.MethodPost, path: "/api/v1/settings", body: `{"lan_mode":"nat"}`, contentType: "application/json"},
+			{method: http.MethodGet, path: "/api/v1/dns"},
+			{method: http.MethodPost, path: "/metrics"},
+			{method: http.MethodPost, path: "/api/v1/health"},
+			{method: http.MethodGet, path: "/nonexistent"},
+		}
+		for _, tc := range blocked {
+			rec := doReq(remote, tc.method, tc.path, tc.body, tc.contentType)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s %s from overlay %s = %d, want 403", tc.method, tc.path, remote, rec.Code)
+			}
+		}
+	}
+
+	if got := len(natBackend.Mappings()); got != 0 {
+		t.Fatalf("overlay requests mutated NAT backend: len=%d, want 0", got)
+	}
+
+	// LAN IP (192.168.1.50:12345) retains full management access.
+	const lanAddr = "192.168.1.50:12345"
+	if rec := doReq(lanAddr, http.MethodGet, "/metrics", "", ""); rec.Code != http.StatusOK {
+		t.Errorf("GET /metrics from LAN = %d, want 200", rec.Code)
+	}
+	if rec := doReq(lanAddr, http.MethodGet, "/api/v1/health", "", ""); rec.Code != http.StatusOK {
+		t.Errorf("GET /api/v1/health from LAN = %d, want 200", rec.Code)
+	}
+	if rec := doReq(lanAddr, http.MethodGet, "/api/v1/nat", "", ""); rec.Code != http.StatusOK {
+		t.Errorf("GET /api/v1/nat from LAN = %d, want 200", rec.Code)
+	}
+	if rec := doReq(lanAddr, http.MethodGet, "/api/v1/settings", "", ""); rec.Code != http.StatusOK {
+		t.Errorf("GET /api/v1/settings from LAN = %d, want 200", rec.Code)
+	}
+	if rec := doReq(lanAddr, http.MethodPost, "/ui/nat/add", "overlay_client_ip=10.128.0.5&local_lan_ip=192.168.1.5", "application/x-www-form-urlencoded"); rec.Code != http.StatusOK {
+		t.Errorf("POST /ui/nat/add from LAN = %d, want 200; body=%q", rec.Code, rec.Body.String())
+	}
+	if got := len(natBackend.Mappings()); got != 1 {
+		t.Errorf("LAN POST /ui/nat/add mappings len = %d, want 1", got)
+	}
+}
+
+func TestRunWithCoordPubFileWithoutCoordAddrConfirmsBoot(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("coord-pub-only-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "coord-v1.pub.json")
+	if err := keytable.SavePublicKeyV1(pubPath, signer.PublicKeyV1()); err != nil {
+		t.Fatalf("SavePublicKeyV1() error: %v", err)
+	}
+
+	dir := t.TempDir()
+	ubootPath := filepath.Join(dir, "uboot.dat")
+	cmdlinePath := filepath.Join(dir, "cmdline")
+	if err := os.WriteFile(cmdlinePath, []byte("console=tty1 root=/dev/mmcblk0p3 ro rootwait\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(cmdline) error: %v", err)
+	}
+	initState := updater.UbootState{
+		Version:     updater.UbootDatVersion,
+		BootCounter: 2,
+		ActiveSlot:  updater.SlotB,
+	}
+	if err := updater.WriteUbootDatAtomic(ubootPath, initState); err != nil {
+		t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+	}
+
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(probe) error: %v", err)
+	}
+	httpAddr := probeLis.Addr().String()
+	if err := probeLis.Close(); err != nil {
+		t.Fatalf("probeLis.Close() error: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- run(runCtx, logger, endpointConfig{
+			listen:          httpAddr,
+			dataPath:        t.TempDir(),
+			coordAddr:       "",
+			coordPubFile:    pubPath,
+			cmdlinePath:     cmdlinePath,
+			ubootDatPath:    ubootPath,
+			confirmBoot:     true,
+			useMockBackends: true,
+		})
+	}()
+
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, reqErr := client.Get("http://" + httpAddr + "/api/v1/health")
+		if reqErr == nil {
+			_ = resp.Body.Close() // Best-effort close during readiness poll.
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ready {
+		cancelRun()
+		t.Fatalf("endpoint with --coord-pub-file and empty --coord-addr failed to become ready")
+	}
+
+	gotState, err := updater.ReadUbootDat(ubootPath)
+	if err != nil {
+		cancelRun()
+		t.Fatalf("ReadUbootDat() error: %v", err)
+	}
+	wantState := updater.UbootState{
+		Version:     updater.UbootDatVersion,
+		BootCounter: 0,
+		ActiveSlot:  updater.SlotB,
+	}
+	if gotState != wantState {
+		t.Errorf("uboot.dat = %+v, want %+v", gotState, wantState)
+	}
+
+	cancelRun()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("run() exited with error: %v", err)
+	}
+}
+
+func TestRunDisablesOTAAutoApplyWhenConfirmBootFails(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("ota-confirm-fail-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "ota-pub.json")
+	if err := keytable.SavePublicKeyV1(pubPath, signer.PublicKeyV1()); err != nil {
+		t.Fatalf("SavePublicKeyV1() error: %v", err)
+	}
+
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write([]byte("rootfs-v3-payload")); err != nil {
+		t.Fatalf("gzip.Write() error: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip.Close() error: %v", err)
+	}
+	gzBytes := gzBuf.Bytes()
+
+	manifest, err := updater.SignReleaseManifest(signer, "v3.0.0", "rcn_os_update.img.gz", gzBytes)
+	if err != nil {
+		t.Fatalf("SignReleaseManifest() error: %v", err)
+	}
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("json.Marshal() error: %v", err)
+	}
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		resp := updater.GithubReleaseResult{
+			Name:    "v3.0.0",
+			TagName: "v3.0.0",
+			Assets: []updater.GithubAsset{
+				{Name: "rcn_os_update.img.gz", BrowserDownloadUrl: srv.URL + "/update.img.gz"},
+				{Name: "release-manifest.json", BrowserDownloadUrl: srv.URL + "/manifest.json"},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp) // Test fixture response writer.
+	})
+	mux.HandleFunc("/update.img.gz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(gzBytes) // Test fixture response writer.
+	})
+	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(manifestJSON) // Test fixture response writer.
+	})
+	srv = httptest.NewServer(mux)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	slotAPath := filepath.Join(dir, "slotA.img")
+	slotBPath := filepath.Join(dir, "slotB.img")
+	ubootPath := filepath.Join(dir, "uboot.dat")
+	cmdlinePath := filepath.Join(dir, "cmdline")
+	if err := os.WriteFile(cmdlinePath, []byte("console=tty1 root=/dev/mmcblk0p2 ro rootwait\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(cmdline) error: %v", err)
+	}
+	if err := os.WriteFile(slotAPath, []byte("slot-a-orig"), 0o600); err != nil {
+		t.Fatalf("WriteFile(slotA) error: %v", err)
+	}
+	if err := os.WriteFile(slotBPath, []byte("slot-b-fallback"), 0o600); err != nil {
+		t.Fatalf("WriteFile(slotB) error: %v", err)
+	}
+	unconfirmed := updater.UbootState{
+		Version:     updater.UbootDatVersion,
+		BootCounter: 1,
+		ActiveSlot:  updater.SlotA,
+	}
+	if err := updater.WriteUbootDatAtomic(ubootPath, unconfirmed); err != nil {
+		t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+	}
+
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(probe) error: %v", err)
+	}
+	httpAddr := probeLis.Addr().String()
+	if err := probeLis.Close(); err != nil {
+		t.Fatalf("probeLis.Close() error: %v", err)
+	}
+
+	stagedCh := make(chan string, 1)
+	var applied atomic.Bool
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- run(runCtx, logger, endpointConfig{
+			listen:           httpAddr,
+			dataPath:         dir,
+			wgIface:          "wg0",
+			lanIface:         "eth0",
+			natTable:         "rcn_nat",
+			cmdlinePath:      cmdlinePath,
+			ubootDatPath:     ubootPath,
+			confirmBoot:      true,
+			remountBootRW:    func() error { return errors.New("simulated /uboot remount failure") },
+			otaUpdateURL:     srv.URL + "/releases/latest",
+			otaPubFile:       pubPath,
+			otaArtifactName:  "rcn_os_update.img.gz",
+			otaAutoApply:     true,
+			otaCheckInterval: 50 * time.Millisecond,
+			otaHTTPClient:    srv.Client(),
+			otaABFlashConfig: &updater.ABFlashConfig{
+				ActiveSlot:   updater.SlotA,
+				SlotAPath:    slotAPath,
+				SlotBPath:    slotBPath,
+				UbootDatPath: ubootPath,
+			},
+			wgBackend:      wireguard.NewMemoryBackend(),
+			probePingFn:    func(context.Context, string) bool { return false },
+			probeCounterFn: func(context.Context) (map[uint32]uint64, error) { return nil, nil },
+			onOTAStaged: func(_ *updater.ReleaseManifest, p string) {
+				select {
+				case stagedCh <- p:
+				default:
+				}
+			},
+			onOTAApplied: func(string) {
+				applied.Store(true)
+			},
+		})
+	}()
+
+	// Because ConfirmBoot failed, auto-apply must be downgraded to staging-only
+	// so the fallback slot B is never overwritten on an unconfirmed boot.
+	select {
+	case <-stagedCh:
+	case <-time.After(5 * time.Second):
+		cancelRun()
+		t.Fatal("timed out waiting for staging-only fallback when ConfirmBoot fails")
+	}
+	cancelRun()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("run() exited with error: %v", err)
+	}
+	if applied.Load() {
+		t.Error("onOTAApplied called despite ConfirmBoot failure")
+	}
+	if gotB, err := os.ReadFile(slotBPath); err != nil || string(gotB) != "slot-b-fallback" {
+		t.Errorf("slot B modified despite ConfirmBoot failure: %q (err=%v)", string(gotB), err)
+	}
+}
+
+func TestRunDoesNotConfirmBootWhenOTAPubFileMissingOrCorrupt(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string) string
+	}{
+		{
+			name: "missing_ota_pub_file",
+			setup: func(_ *testing.T, dir string) string {
+				return filepath.Join(dir, "does-not-exist.pub.json")
+			},
+		},
+		{
+			name: "corrupt_ota_pub_file",
+			setup: func(t *testing.T, dir string) string {
+				t.Helper()
+				p := filepath.Join(dir, "corrupt-ota.pub.json")
+				if err := os.WriteFile(p, []byte("{not-valid-v1-public-key"), 0o644); err != nil {
+					t.Fatalf("WriteFile(corrupt ota pub) error: %v", err)
+				}
+				return p
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			ubootPath := filepath.Join(dir, "uboot.dat")
+			cmdlinePath := filepath.Join(dir, "cmdline")
+			if err := os.WriteFile(cmdlinePath, []byte("console=tty1 root=/dev/mmcblk0p3 ro rootwait\n"), 0o644); err != nil {
+				t.Fatalf("WriteFile(cmdline) error: %v", err)
+			}
+			initState := updater.UbootState{
+				Version:     updater.UbootDatVersion,
+				BootCounter: 2,
+				ActiveSlot:  updater.SlotB,
+			}
+			if err := updater.WriteUbootDatAtomic(ubootPath, initState); err != nil {
+				t.Fatalf("WriteUbootDatAtomic() error: %v", err)
+			}
+
+			probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("net.Listen(probe) error: %v", err)
+			}
+			httpAddr := probeLis.Addr().String()
+			if err := probeLis.Close(); err != nil {
+				t.Fatalf("probeLis.Close() error: %v", err)
+			}
+
+			otaPubPath := tc.setup(t, dir)
+			remounted := false
+			err = run(t.Context(), logger, endpointConfig{
+				listen:          httpAddr,
+				dataPath:        t.TempDir(),
+				cmdlinePath:     cmdlinePath,
+				ubootDatPath:    ubootPath,
+				confirmBoot:     true,
+				remountBootRW:   func() error { remounted = true; return nil },
+				remountBootRO:   func() error { remounted = true; return nil },
+				otaUpdateURL:    "https://example.invalid/releases/latest",
+				otaPubFile:      otaPubPath,
+				useMockBackends: true,
+			})
+			if err == nil {
+				t.Fatalf("run(%s) = nil, want non-nil error", tc.name)
+			}
+			if remounted {
+				t.Errorf("remount hook was called despite OTA pub file failure (%s)", tc.name)
+			}
+
+			gotState, err := updater.ReadUbootDat(ubootPath)
+			if err != nil {
+				t.Fatalf("ReadUbootDat() error: %v", err)
+			}
+			if gotState != initState {
+				t.Fatalf("uboot.dat state = %+v, want unchanged %+v (BootCounter must not be reset on startup error)", gotState, initState)
+			}
+		})
+	}
 }

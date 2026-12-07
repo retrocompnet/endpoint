@@ -940,3 +940,182 @@ func TestCheckAndStageRelease_ManifestDrivenAssetSelection(t *testing.T) {
 		assertEmptyDir(t, stagingDir)
 	})
 }
+
+func TestVersionRollbackProtection(t *testing.T) {
+	t.Parallel()
+
+	t.Run("compareVersions_semver_rules", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			a, b    string
+			wantCmp int
+			wantOK  bool
+		}{
+			{a: "v0.0.9", b: "v0.1.0", wantCmp: -1, wantOK: true},
+			{a: "v0.1.0-rc1", b: "v0.1.0", wantCmp: -1, wantOK: true},
+			{a: "v0.1.0-alpha", b: "v0.1.0-alpha.1", wantCmp: -1, wantOK: true},
+			{a: "v0.1.0-rc.2", b: "v0.1.0-rc.10", wantCmp: -1, wantOK: true},
+			{a: "v0.1.0-1", b: "v0.1.0-alpha", wantCmp: -1, wantOK: true},
+			{a: "v0.1.0", b: "v0.1.0", wantCmp: 0, wantOK: true},
+			{a: "0.1.0", b: "v0.1.0+build.123", wantCmp: 0, wantOK: true},
+			{a: "v0.1.1", b: "v0.1.0", wantCmp: 1, wantOK: true},
+			{a: "v0.2.0", b: "v0.1.0", wantCmp: 1, wantOK: true},
+			{a: "v1.0.0", b: "v0.99.99", wantCmp: 1, wantOK: true},
+			{a: "v0.1.0", b: "dev", wantCmp: 0, wantOK: false},
+			{a: "dev", b: "v0.1.0", wantCmp: 0, wantOK: false},
+			{a: "v01.0.0", b: "v1.0.0", wantCmp: 0, wantOK: false},
+		}
+		for _, tc := range cases {
+			gotCmp, gotOK := compareVersions(tc.a, tc.b)
+			if gotOK != tc.wantOK || gotCmp != tc.wantCmp {
+				t.Errorf("compareVersions(%q, %q) = (%d, %v), want (%d, %v)", tc.a, tc.b, gotCmp, gotOK, tc.wantCmp, tc.wantOK)
+			}
+		}
+	})
+
+	signer, err := keytable.GenerateSignerV1("ota-rollback-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	verifier, err := keytable.NewVerifier(rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1, signer.PublicKeyV1())
+	if err != nil {
+		t.Fatalf("NewVerifier() error: %v", err)
+	}
+
+	const currentVersion = "v0.1.0"
+	artifact := []byte("signed-release-payload")
+
+	tests := []struct {
+		name         string
+		manifestVer  string
+		wantErr      error
+		wantStaged   bool
+		wantArtFires int32
+	}{
+		{
+			name:         "reject_older_patch_v0.0.9",
+			manifestVer:  "v0.0.9",
+			wantErr:      ErrVersionRollback,
+			wantStaged:   false,
+			wantArtFires: 0,
+		},
+		{
+			name:         "reject_prerelease_v0.1.0-rc1",
+			manifestVer:  "v0.1.0-rc1",
+			wantErr:      ErrVersionRollback,
+			wantStaged:   false,
+			wantArtFires: 0,
+		},
+		{
+			name:         "reject_non_semver_dev_replacing_semver",
+			manifestVer:  "dev",
+			wantErr:      ErrVersionRollback,
+			wantStaged:   false,
+			wantArtFires: 0,
+		},
+		{
+			name:         "reject_non_semver_legacy_replacing_semver",
+			manifestVer:  "nightly-20250101",
+			wantErr:      ErrVersionRollback,
+			wantStaged:   false,
+			wantArtFires: 0,
+		},
+		{
+			name:         "skip_equal_v0.1.0",
+			manifestVer:  "v0.1.0",
+			wantErr:      nil,
+			wantStaged:   false,
+			wantArtFires: 0,
+		},
+		{
+			name:         "accept_newer_patch_v0.1.1",
+			manifestVer:  "v0.1.1",
+			wantErr:      nil,
+			wantStaged:   true,
+			wantArtFires: 1,
+		},
+		{
+			name:         "accept_newer_minor_v0.2.0",
+			manifestVer:  "v0.2.0",
+			wantErr:      nil,
+			wantStaged:   true,
+			wantArtFires: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			manifest, err := SignReleaseManifest(signer, tc.manifestVer, "rcn_os_update.img.gz", artifact)
+			if err != nil {
+				t.Fatalf("SignReleaseManifest(%q) error: %v", tc.manifestVer, err)
+			}
+			manifestJSON, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatalf("json.Marshal() error: %v", err)
+			}
+
+			var artifactHits atomic.Int32
+			var srv *httptest.Server
+			mux := http.NewServeMux()
+			mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+				resp := GithubReleaseResult{
+					Name:    tc.manifestVer,
+					TagName: tc.manifestVer,
+					Assets: []GithubAsset{
+						{Name: "release-manifest.json", BrowserDownloadUrl: srv.URL + "/manifest.json"},
+						{Name: "rcn_os_update.img.gz", BrowserDownloadUrl: srv.URL + "/update.img.gz"},
+					},
+				}
+				_ = json.NewEncoder(w).Encode(resp) // Test fixture response writer.
+			})
+			mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(manifestJSON) // Test fixture response writer.
+			})
+			mux.HandleFunc("/update.img.gz", func(w http.ResponseWriter, r *http.Request) {
+				artifactHits.Add(1)
+				_, _ = w.Write(artifact) // Test fixture response writer.
+			})
+			srv = httptest.NewServer(mux)
+			defer srv.Close()
+
+			stagingDir := filepath.Join(t.TempDir(), "staging")
+			gotManifest, stagedPath, err := CheckAndStageRelease(t.Context(), Config{
+				ReleaseURL:     srv.URL + "/releases/latest",
+				ArtifactName:   "rcn_os_update.img.gz",
+				CurrentVersion: currentVersion,
+				StagingDir:     stagingDir,
+				Verifier:       verifier,
+				Client:         srv.Client(),
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("CheckAndStageRelease(%s) error = %v, want %v", tc.manifestVer, err, tc.wantErr)
+			}
+			if got := artifactHits.Load(); got != tc.wantArtFires {
+				t.Errorf("artifact download count = %d, want %d", got, tc.wantArtFires)
+			}
+			if tc.wantStaged {
+				if stagedPath == "" || gotManifest == nil || gotManifest.Version != tc.manifestVer {
+					t.Errorf("expected staged artifact for %s, got manifest=%+v path=%q", tc.manifestVer, gotManifest, stagedPath)
+				}
+			} else {
+				if stagedPath != "" {
+					t.Errorf("expected no staged artifact for %s, got path=%q", tc.manifestVer, stagedPath)
+				}
+				assertEmptyDir(t, stagingDir)
+			}
+		})
+	}
+
+	if upToDate, err := checkReleaseVersion("dev", "v0.1.0", "current"); upToDate || !errors.Is(err, ErrVersionRollback) {
+		t.Errorf("checkReleaseVersion(dev, v0.1.0) = (%v, %v), want (false, %v)", upToDate, err, ErrVersionRollback)
+	}
+	if upToDate, err := checkReleaseVersion("v0.1.0", "dev", "current"); upToDate || err != nil {
+		t.Errorf("checkReleaseVersion(v0.1.0, dev) = (%v, %v), want (false, nil)", upToDate, err)
+	}
+	if upToDate, err := checkReleaseVersion("dev", "dev", "current"); !upToDate || err != nil {
+		t.Errorf("checkReleaseVersion(dev, dev) = (%v, %v), want (true, nil)", upToDate, err)
+	}
+}

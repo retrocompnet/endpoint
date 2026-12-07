@@ -29,7 +29,27 @@ import (
 	"retrocomp.network/relay"
 )
 
-const maxWGBridgeDatagramSize = 65535
+const (
+	maxWGBridgeDatagramSize = 65535
+
+	// DefaultWGBridgeMaxPeers caps the number of concurrent per-peer loopback
+	// sockets managed by a WGBridge when WGBridgeConfig.MaxPeers is unset.
+	DefaultWGBridgeMaxPeers = 1024
+)
+
+// Sentinel errors returned by WGBridge authorization and capacity checks.
+var (
+	ErrUnauthorizedPeer  = errors.New("traversal: peer is not authorized")
+	ErrWGBridgePeerLimit = errors.New("traversal: WireGuard relay bridge peer limit reached")
+)
+
+// WGBridgeConfig configures a WGBridge instance.
+type WGBridgeConfig struct {
+	WGLocalAddr   string
+	SendViaRelay  func(peerWGPub [32]byte, payload []byte) error
+	AuthorizePeer func(peerWGPub [32]byte) bool
+	MaxPeers      int
+}
 
 type peerBridge struct {
 	peerWGPub     [32]byte
@@ -47,8 +67,10 @@ type peerBridge struct {
 // All exported methods are safe for concurrent use; callers must call Close
 // when finished.
 type WGBridge struct {
-	wgLocalAddr  *net.UDPAddr
-	sendViaRelay func(peerWGPub [32]byte, payload []byte) error
+	wgLocalAddr   *net.UDPAddr
+	sendViaRelay  func(peerWGPub [32]byte, payload []byte) error
+	authorizePeer func(peerWGPub [32]byte) bool
+	maxPeers      int
 
 	mu     sync.RWMutex
 	closed bool
@@ -65,24 +87,43 @@ func NewWGBridge(
 	wgLocalAddr string,
 	sendViaRelay func(peerWGPub [32]byte, payload []byte) error,
 ) (*WGBridge, error) {
-	if wgLocalAddr == "" {
+	return NewWGBridgeWithConfig(WGBridgeConfig{
+		WGLocalAddr:  wgLocalAddr,
+		SendViaRelay: sendViaRelay,
+	})
+}
+
+// NewWGBridgeWithConfig creates a WGBridge from cfg, applying
+// DefaultWGBridgeMaxPeers when cfg.MaxPeers is zero.
+func NewWGBridgeWithConfig(cfg WGBridgeConfig) (*WGBridge, error) {
+	if cfg.WGLocalAddr == "" {
 		return nil, errors.New("traversal: local WireGuard address is required")
 	}
-	resolved, err := net.ResolveUDPAddr("udp", wgLocalAddr)
+	resolved, err := net.ResolveUDPAddr("udp", cfg.WGLocalAddr)
 	if err != nil {
-		return nil, fmt.Errorf("traversal: resolve local WireGuard address %q: %w", wgLocalAddr, err)
+		return nil, fmt.Errorf("traversal: resolve local WireGuard address %q: %w", cfg.WGLocalAddr, err)
 	}
 	if resolved.Port <= 0 {
 		return nil, fmt.Errorf("traversal: local WireGuard port must be positive, got %d", resolved.Port)
 	}
-	if sendViaRelay == nil {
+	if cfg.SendViaRelay == nil {
 		return nil, errors.New("traversal: sendViaRelay callback is required")
+	}
+	if cfg.MaxPeers < 0 {
+		return nil, fmt.Errorf("traversal: max peers must be non-negative, got %d", cfg.MaxPeers)
+	}
+
+	maxPeers := cfg.MaxPeers
+	if maxPeers == 0 {
+		maxPeers = DefaultWGBridgeMaxPeers
 	}
 
 	return &WGBridge{
-		wgLocalAddr:  resolved,
-		sendViaRelay: sendViaRelay,
-		peers:        make(map[[32]byte]*peerBridge),
+		wgLocalAddr:   resolved,
+		sendViaRelay:  cfg.SendViaRelay,
+		authorizePeer: cfg.AuthorizePeer,
+		maxPeers:      maxPeers,
+		peers:         make(map[[32]byte]*peerBridge),
 	}, nil
 }
 
@@ -98,19 +139,45 @@ func (b *WGBridge) EnsurePeer(peerWGPub [32]byte) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	pb, err := b.ensurePeerLocked(peerWGPub)
+	pb, err := b.ensurePeerLocked(peerWGPub, true)
 	if err != nil {
 		return "", err
 	}
 	return pb.localEndpoint, nil
 }
 
-func (b *WGBridge) ensurePeerLocked(peerWGPub [32]byte) (*peerBridge, error) {
+// EnsurePeerForVerifiedTable binds (or reuses) a dedicated 127.0.0.1:<ephemeral>
+// UDP loopback socket for peerWGPub without invoking AuthorizePeer. It is
+// intended strictly for Syncer.EndpointOverride calls during verified KeyTable
+// reconciliation before the new peer set is atomically committed; callers must
+// invoke PruneUnauthorized if applying the verified table subsequently fails.
+func (b *WGBridge) EnsurePeerForVerifiedTable(peerWGPub [32]byte) (string, error) {
+	if peerWGPub == ([32]byte{}) {
+		return "", relay.ErrZeroPublicKey
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	pb, err := b.ensurePeerLocked(peerWGPub, false)
+	if err != nil {
+		return "", err
+	}
+	return pb.localEndpoint, nil
+}
+
+func (b *WGBridge) ensurePeerLocked(peerWGPub [32]byte, checkAuth bool) (*peerBridge, error) {
+	if checkAuth && b.authorizePeer != nil && !b.authorizePeer(peerWGPub) {
+		return nil, ErrUnauthorizedPeer
+	}
 	if b.closed {
 		return nil, net.ErrClosed
 	}
 	if existing, ok := b.peers[peerWGPub]; ok {
 		return existing, nil
+	}
+	if b.maxPeers > 0 && len(b.peers) >= b.maxPeers {
+		return nil, fmt.Errorf("%w (%d)", ErrWGBridgePeerLimit, b.maxPeers)
 	}
 
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{
@@ -149,6 +216,9 @@ func (b *WGBridge) readLoop(pb *peerBridge) {
 		if n == 0 {
 			continue
 		}
+		if b.authorizePeer != nil && !b.authorizePeer(pb.peerWGPub) {
+			continue
+		}
 
 		if srcAddr != nil {
 			addrCopy := &net.UDPAddr{
@@ -181,9 +251,9 @@ func (b *WGBridge) DeliverFromRelay(senderWGPub [32]byte, payload []byte) error 
 	}
 
 	b.mu.Lock()
-	pb, err := b.ensurePeerLocked(senderWGPub)
-	b.mu.Unlock()
+	pb, err := b.ensurePeerLocked(senderWGPub, true)
 	if err != nil {
+		b.mu.Unlock()
 		return err
 	}
 
@@ -191,8 +261,10 @@ func (b *WGBridge) DeliverFromRelay(senderWGPub [32]byte, payload []byte) error 
 	if dst == nil {
 		dst = b.wgLocalAddr
 	}
-	if _, err := pb.conn.WriteToUDP(payload, dst); err != nil {
-		return fmt.Errorf("traversal: deliver relayed datagram to local WireGuard %s: %w", dst, err)
+	_, writeErr := pb.conn.WriteToUDP(payload, dst)
+	b.mu.Unlock()
+	if writeErr != nil {
+		return fmt.Errorf("traversal: deliver relayed datagram to local WireGuard %s: %w", dst, writeErr)
 	}
 	return nil
 }
@@ -213,6 +285,60 @@ func (b *WGBridge) RemovePeer(peerWGPub [32]byte) {
 	// Unblocks readLoop; net.ErrClosed on concurrent teardown is benign.
 	_ = pb.conn.Close()
 	<-pb.done
+}
+
+// PruneUnauthorized tears down loopback sockets and forwarding goroutines for
+// every active peer no longer authorized by AuthorizePeer. When AuthorizePeer
+// is nil, PruneUnauthorized is a no-op and returns 0.
+func (b *WGBridge) PruneUnauthorized() int {
+	if b.authorizePeer == nil {
+		return 0
+	}
+
+	b.mu.Lock()
+	if b.closed || len(b.peers) == 0 {
+		b.mu.Unlock()
+		return 0
+	}
+	var removed []*peerBridge
+	for k, pb := range b.peers {
+		if !b.authorizePeer(k) {
+			delete(b.peers, k)
+			pb.closed.Store(true)
+			removed = append(removed, pb)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, pb := range removed {
+		// Unblocks readLoop; net.ErrClosed on concurrent teardown is benign.
+		_ = pb.conn.Close()
+		<-pb.done
+	}
+	return len(removed)
+}
+
+// PurgeAll tears down all active per-peer loopback sockets and forwarding
+// goroutines while keeping the WGBridge open for future authorized peers.
+func (b *WGBridge) PurgeAll() {
+	b.mu.Lock()
+	if b.closed || len(b.peers) == 0 {
+		b.mu.Unlock()
+		return
+	}
+	removed := make([]*peerBridge, 0, len(b.peers))
+	for k, pb := range b.peers {
+		pb.closed.Store(true)
+		removed = append(removed, pb)
+		delete(b.peers, k)
+	}
+	b.mu.Unlock()
+
+	for _, pb := range removed {
+		// Unblocks readLoop; net.ErrClosed on concurrent teardown is benign.
+		_ = pb.conn.Close()
+		<-pb.done
+	}
 }
 
 // PeerEndpoint returns the local loopback endpoint ("127.0.0.1:<port>") bound

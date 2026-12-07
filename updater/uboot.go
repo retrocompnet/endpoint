@@ -62,6 +62,7 @@ var (
 	ErrInvalidUbootDat  = errors.New("updater: invalid uboot.dat")
 	ErrUbootCRCMismatch = errors.New("updater: uboot.dat CRC32 mismatch")
 	ErrInvalidSlot      = errors.New("updater: invalid A/B boot slot")
+	ErrSlotMismatch     = errors.New("updater: uboot.dat active slot does not match running rootfs slot")
 )
 
 // Valid reports whether s is SlotA or SlotB.
@@ -289,6 +290,30 @@ func ConfirmBoot(ubootDatPath string, remountRW, remountRO func() error) error {
 	if err != nil {
 		return err
 	}
+	return confirmBootState(ubootDatPath, st, remountRW, remountRO)
+}
+
+// ConfirmBootForSlot verifies that ubootDatPath's ActiveSlot matches
+// runningSlot before resetting BootCounter to 0 so U-Boot knows the running
+// rootfs booted cleanly. It returns ErrInvalidSlot if runningSlot is invalid,
+// and refuses with ErrSlotMismatch without remounting or modifying uboot.dat if
+// st.ActiveSlot != runningSlot. If ActiveSlot matches and BootCounter is
+// already 0, it returns nil without remounting or writing uboot.dat.
+func ConfirmBootForSlot(ubootDatPath string, runningSlot Slot, remountRW, remountRO func() error) error {
+	if !runningSlot.Valid() {
+		return fmt.Errorf("%w: running slot %d", ErrInvalidSlot, uint8(runningSlot))
+	}
+	st, err := ReadUbootDat(ubootDatPath)
+	if err != nil {
+		return err
+	}
+	if st.ActiveSlot != runningSlot {
+		return fmt.Errorf("%w: uboot.dat active_slot=%s, running slot=%s", ErrSlotMismatch, st.ActiveSlot, runningSlot)
+	}
+	return confirmBootState(ubootDatPath, st, remountRW, remountRO)
+}
+
+func confirmBootState(ubootDatPath string, st UbootState, remountRW, remountRO func() error) error {
 	if st.BootCounter == 0 {
 		return nil
 	}

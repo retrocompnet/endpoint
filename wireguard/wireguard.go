@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"slices"
@@ -172,8 +173,8 @@ func ReconcileWithOptions(kt *rcnpb.KeyTable, selfPubKey [32]byte, opts Reconcil
 
 		endpoints := make([]string, 0, len(p.UnderlayEndpoints))
 		for _, ep := range p.UnderlayEndpoints {
-			if ep == nil || ep.Host == "" || ep.Port == 0 || ep.Port > 65535 {
-				continue
+			if ep == nil || !isValidEndpointHost(ep.Host) || ep.Port == 0 || ep.Port > 65535 {
+				return nil, fmt.Errorf("%w: node %d", keytable.ErrInvalidUnderlay, p.NodeId)
 			}
 			endpoints = append(endpoints, net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10)))
 		}
@@ -307,6 +308,20 @@ func (b *MemoryBackend) EnsureKeyPair() ([32]byte, error) {
 	return pub, nil
 }
 
+// PrivateKey returns the loaded 32-byte X25519 static private key and true
+// after EnsureKeyPair has succeeded, or the zero key and false before then.
+func (b *MemoryBackend) PrivateKey() ([32]byte, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	if !b.hasKey || b.privKey == nil {
+		return [32]byte{}, false
+	}
+	var priv [32]byte
+	copy(priv[:], b.privKey.Bytes())
+	return priv, true
+}
+
 // ApplyPeers replaces the stored peer table with a deep copy of peers and
 // increments the apply counter.
 func (b *MemoryBackend) ApplyPeers(peers []PeerConfig) error {
@@ -407,6 +422,8 @@ type WGCommandBackend struct {
 
 	mu         sync.Mutex
 	listenPort uint16
+	hasKey     bool
+	privKey    [32]byte
 }
 
 // NewWGCommandBackend constructs a WGCommandBackend managing iface and storing
@@ -493,13 +510,34 @@ func (b *WGCommandBackend) EnsureKeyPair() ([32]byte, error) {
 	return pubKey, err
 }
 
+// PrivateKey returns the loaded 32-byte X25519 static private key and true
+// after EnsureKeyPair has succeeded, or the zero key and false before then.
+func (b *WGCommandBackend) PrivateKey() ([32]byte, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if !b.hasKey {
+		return [32]byte{}, false
+	}
+	return b.privKey, true
+}
+
 func (b *WGCommandBackend) ensureKeyPairLocked() (string, [32]byte, error) {
-	_, privB64, pub, err := ensureKeyPairInDB(b.db)
-	return privB64, pub, err
+	priv, privB64, pub, err := ensureKeyPairInDB(b.db)
+	if err != nil {
+		return "", [32]byte{}, err
+	}
+	copy(b.privKey[:], priv.Bytes())
+	b.hasKey = true
+	return privB64, pub, nil
 }
 
 func ensureKeyPairInDB(database *db.Database) (*ecdh.PrivateKey, string, [32]byte, error) {
-	privB64 := strings.TrimSpace(database.GetKeyString(PrivateKeySettingKey))
+	rawPriv, _, err := database.GetKeyStringStrict(PrivateKeySettingKey)
+	if err != nil {
+		return nil, "", [32]byte{}, fmt.Errorf("read stored private key: %w", err)
+	}
+	privB64 := strings.TrimSpace(rawPriv)
 	if privB64 != "" {
 		privBytes, err := base64.StdEncoding.DecodeString(privB64)
 		if err != nil {
@@ -512,7 +550,11 @@ func ensureKeyPairInDB(database *db.Database) (*ecdh.PrivateKey, string, [32]byt
 		var pub [32]byte
 		copy(pub[:], priv.PublicKey().Bytes())
 		wantPubB64 := base64.StdEncoding.EncodeToString(pub[:])
-		if strings.TrimSpace(database.GetKeyString(PublicKeySettingKey)) != wantPubB64 {
+		storedPub, _, err := database.GetKeyStringStrict(PublicKeySettingKey)
+		if err != nil {
+			return nil, "", [32]byte{}, fmt.Errorf("read stored public key: %w", err)
+		}
+		if strings.TrimSpace(storedPub) != wantPubB64 {
 			if err := database.PutKey(PublicKeySettingKey, wantPubB64); err != nil {
 				return nil, "", [32]byte{}, fmt.Errorf("persist public key: %w", err)
 			}
@@ -626,10 +668,13 @@ func RenderWGConfig(privKeyB64 string, listenPort uint16, peers []PeerConfig) st
 			sb.WriteString(base64.StdEncoding.EncodeToString(p.PresharedKey[:]))
 			sb.WriteByte('\n')
 		}
-		if len(p.Endpoints) > 0 {
-			sb.WriteString("Endpoint = ")
-			sb.WriteString(p.Endpoints[0])
-			sb.WriteByte('\n')
+		for _, ep := range p.Endpoints {
+			if isValidEndpointAddr(ep) {
+				sb.WriteString("Endpoint = ")
+				sb.WriteString(ep)
+				sb.WriteByte('\n')
+				break
+			}
 		}
 		if len(p.AllowedIPs) > 0 {
 			sb.WriteString("AllowedIPs = ")
@@ -661,7 +706,11 @@ func EnsureMLKEMKeyPair(database *db.Database) (*pqpsk.KeyPair, error) {
 		return nil, errors.New("wireguard: database is required")
 	}
 
-	seedB64 := strings.TrimSpace(database.GetKeyString(MLKEMSeedSettingKey))
+	rawSeed, _, err := database.GetKeyStringStrict(MLKEMSeedSettingKey)
+	if err != nil {
+		return nil, fmt.Errorf("read stored ML-KEM-1024 seed: %w", err)
+	}
+	seedB64 := strings.TrimSpace(rawSeed)
 	if seedB64 != "" {
 		seedRaw, err := base64.StdEncoding.DecodeString(seedB64)
 		if err != nil {
@@ -672,7 +721,11 @@ func EnsureMLKEMKeyPair(database *db.Database) (*pqpsk.KeyPair, error) {
 			return nil, fmt.Errorf("parse stored ML-KEM-1024 seed: %w", err)
 		}
 		wantFP := kp.FingerprintBase64()
-		if strings.TrimSpace(database.GetKeyString(MLKEMFingerprintSettingKey)) != wantFP {
+		storedFP, _, err := database.GetKeyStringStrict(MLKEMFingerprintSettingKey)
+		if err != nil {
+			return nil, fmt.Errorf("read stored ML-KEM-1024 fingerprint: %w", err)
+		}
+		if strings.TrimSpace(storedFP) != wantFP {
 			if err := database.PutKey(MLKEMFingerprintSettingKey, wantFP); err != nil {
 				return nil, fmt.Errorf("persist ML-KEM-1024 fingerprint: %w", err)
 			}
@@ -692,4 +745,48 @@ func EnsureMLKEMKeyPair(database *db.Database) (*pqpsk.KeyPair, error) {
 		return nil, fmt.Errorf("persist ML-KEM-1024 fingerprint: %w", err)
 	}
 	return kp, nil
+}
+
+// isValidEndpointHost reports whether host is a valid IPv4/IPv6 literal
+// (without zone identifier) or a valid RFC-1123 ASCII hostname. Control
+// characters, whitespace, brackets, and non-ASCII bytes are rejected to
+// prevent INI injection into `wg syncconf`.
+func isValidEndpointHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	for i := range len(host) {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f || c == '[' || c == ']' {
+			return false
+		}
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	return keytable.ValidateUnderlayHost(host) == nil
+}
+
+func isValidEndpointAddr(ep string) bool {
+	if ep == "" {
+		return false
+	}
+	for i := range len(ep) {
+		c := ep[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+	}
+	host, portStr, err := net.SplitHostPort(ep)
+	if err != nil {
+		return false
+	}
+	if !isValidEndpointHost(host) {
+		return false
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 || strconv.FormatUint(port, 10) != portStr {
+		return false
+	}
+	return true
 }

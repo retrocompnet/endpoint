@@ -22,9 +22,10 @@ package pqdaemon
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/mlkem"
-	"crypto/rand"
-	"encoding/binary"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	mathrand "math/rand/v2"
@@ -69,16 +70,23 @@ const (
 	initialBurstStep       = 25 * time.Millisecond
 	staggeredAutoThreshold = time.Second
 	mlkemFetchTimeout      = 5 * time.Second
-	udpReadBufferSize      = MessageSize + 64
+	udpReadBufferSize      = AuthenticatedMessageSize + 64
+	authKeyDomain          = "rcn-pqpsk-auth-v1"
+	replayWindowSize       = 256
 )
 
 // Daemon sentinel errors.
 var (
 	ErrInvalidSelfWGPub    = errors.New("pqdaemon: self WireGuard public key must be non-zero")
+	ErrInvalidSelfWGPriv   = errors.New("pqdaemon: self WireGuard private key does not match public key")
 	ErrUnknownPeer         = errors.New("pqdaemon: sender or target peer is not authorized")
-	ErrInvalidEpoch        = errors.New("pqdaemon: epoch must be non-zero")
+	ErrInvalidEpoch        = errors.New("pqdaemon: epoch must match active key table epoch")
 	ErrNoPendingSession    = errors.New("pqdaemon: no matching unexpired pending session")
 	ErrMLKEMKeyUnavailable = errors.New("pqdaemon: peer ML-KEM public key is unavailable")
+	ErrInvalidAuthTag      = errors.New("pqdaemon: invalid or missing message authentication tag")
+	ErrInvalidInitiator    = errors.New("pqdaemon: sender is not the deterministic initiator for this peer pair")
+	ErrReplayedInit        = errors.New("pqdaemon: replayed init session")
+	ErrSenderMismatch      = errors.New("pqdaemon: relayed sender does not match packet SenderWGPub")
 )
 
 // PeerTarget holds the verified ML-KEM-1024 material and resolved UDP address
@@ -94,6 +102,7 @@ type PeerTarget struct {
 // Config configures a Daemon instance.
 type Config struct {
 	SelfWGPub              [keytable.WGKeySize]byte
+	SelfWGPriv             [keytable.WGKeySize]byte
 	SelfMLKEM              *pqpsk.KeyPair
 	RotateInterval         time.Duration
 	PendingTTL             time.Duration
@@ -131,11 +140,82 @@ type pendingSession struct {
 	expiresAt time.Time
 }
 
+// peerReplayWindow implements a 256-bit RFC 6479 / WireGuard-style sliding
+// monotonic anti-replay window per peer within each KeyTable epoch.
+type peerReplayWindow struct {
+	epoch        uint64
+	maxSessionID uint64
+	bitmap       [4]uint64
+}
+
+func (w *peerReplayWindow) canAccept(epoch, sessionID uint64) bool {
+	if sessionID == 0 {
+		return false
+	}
+	if w == nil || w.maxSessionID == 0 {
+		return true
+	}
+	if epoch < w.epoch {
+		return false
+	}
+	if epoch > w.epoch {
+		return true
+	}
+	if sessionID > w.maxSessionID {
+		return true
+	}
+	diff := w.maxSessionID - sessionID
+	if diff >= replayWindowSize {
+		return false
+	}
+	return (w.bitmap[diff/64] & (uint64(1) << (diff % 64))) == 0
+}
+
+func (w *peerReplayWindow) accept(epoch, sessionID uint64) bool {
+	if !w.canAccept(epoch, sessionID) {
+		return false
+	}
+	if w.maxSessionID == 0 || epoch > w.epoch {
+		w.epoch = epoch
+		w.maxSessionID = sessionID
+		w.bitmap = [4]uint64{1, 0, 0, 0}
+		return true
+	}
+	if sessionID > w.maxSessionID {
+		shift := sessionID - w.maxSessionID
+		if shift >= replayWindowSize {
+			w.bitmap = [4]uint64{1, 0, 0, 0}
+		} else {
+			wordShift := int(shift / 64)
+			bitShift := uint(shift % 64)
+			for i := len(w.bitmap) - 1; i >= 0; i-- {
+				src := i - wordShift
+				if src < 0 {
+					w.bitmap[i] = 0
+					continue
+				}
+				val := w.bitmap[src] << bitShift
+				if bitShift > 0 && src-1 >= 0 {
+					val |= w.bitmap[src-1] >> (64 - bitShift)
+				}
+				w.bitmap[i] = val
+			}
+			w.bitmap[0] |= 1
+		}
+		w.maxSessionID = sessionID
+		return true
+	}
+	diff := w.maxSessionID - sessionID
+	w.bitmap[diff/64] |= uint64(1) << (diff % 64)
+	return true
+}
+
 // Daemon executes direct peer-to-peer ML-KEM-1024 WireGuard PresharedKey
 // handshakes over UDP for peers authorized by the latest verified KeyTable.
 // All exported methods are safe for concurrent use.
 type Daemon struct {
 	selfWGPub              [keytable.WGKeySize]byte
+	selfWGPriv             *ecdh.PrivateKey
 	selfMLKEM              *pqpsk.KeyPair
 	selfCommit             [pqpsk.CommitmentSize]byte
 	rotateInterval         time.Duration
@@ -155,15 +235,18 @@ type Daemon struct {
 
 	mu             sync.RWMutex
 	currentEpoch   uint64
+	purgedEpoch    uint64
 	peers          map[[keytable.WGKeySize]byte]*PeerTarget
 	psks           map[[keytable.WGKeySize]byte][pqpsk.PSKSize]byte
 	pending        map[[keytable.WGKeySize]byte]*pendingSession
+	seenInits      map[[keytable.WGKeySize]byte]*peerReplayWindow
 	mlkemCache     map[[keytable.WGKeySize]byte]cachedMLKEMKey
 	activeUntil    map[[keytable.WGKeySize]byte]time.Time
 	nextRotateAt   map[[keytable.WGKeySize]byte]time.Time
 	initialNextAt  map[[keytable.WGKeySize]byte]time.Time
 	initialBackoff map[[keytable.WGKeySize]byte]time.Duration
 
+	lastSessionID      atomic.Uint64
 	initsSent          atomic.Uint64
 	initsHandled       atomic.Uint64
 	respsHandled       atomic.Uint64
@@ -185,6 +268,18 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	if cfg.RotationJitterFraction < 0 || cfg.RotationJitterFraction >= 1 {
 		return nil, fmt.Errorf("pqdaemon: rotation jitter fraction must be in [0, 1), got %v", cfg.RotationJitterFraction)
+	}
+
+	var selfWGPriv *ecdh.PrivateKey
+	if cfg.SelfWGPriv != ([keytable.WGKeySize]byte{}) {
+		priv, err := ecdh.X25519().NewPrivateKey(cfg.SelfWGPriv[:])
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidSelfWGPriv, err)
+		}
+		if !bytes.Equal(priv.PublicKey().Bytes(), cfg.SelfWGPub[:]) {
+			return nil, ErrInvalidSelfWGPriv
+		}
+		selfWGPriv = priv
 	}
 
 	rotateInterval := cfg.RotateInterval
@@ -219,6 +314,7 @@ func New(cfg Config) (*Daemon, error) {
 
 	return &Daemon{
 		selfWGPub:              cfg.SelfWGPub,
+		selfWGPriv:             selfWGPriv,
 		selfMLKEM:              cfg.SelfMLKEM,
 		selfCommit:             cfg.SelfMLKEM.CommitmentSHA256(),
 		rotateInterval:         rotateInterval,
@@ -237,6 +333,7 @@ func New(cfg Config) (*Daemon, error) {
 		peers:                  make(map[[keytable.WGKeySize]byte]*PeerTarget),
 		psks:                   make(map[[keytable.WGKeySize]byte][pqpsk.PSKSize]byte),
 		pending:                make(map[[keytable.WGKeySize]byte]*pendingSession),
+		seenInits:              make(map[[keytable.WGKeySize]byte]*peerReplayWindow),
 		mlkemCache:             make(map[[keytable.WGKeySize]byte]cachedMLKEMKey),
 		activeUntil:            make(map[[keytable.WGKeySize]byte]time.Time),
 		nextRotateAt:           make(map[[keytable.WGKeySize]byte]time.Time),
@@ -317,6 +414,11 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 	wallNow := time.Now()
 	shouldWake := false
 	d.mu.Lock()
+	if kt.Epoch < d.currentEpoch || (d.purgedEpoch > 0 && kt.Epoch <= d.purgedEpoch) {
+		minEpoch := max(d.currentEpoch, d.purgedEpoch)
+		d.mu.Unlock()
+		return fmt.Errorf("%w: got %d, min allowed %d", keytable.ErrEpochRollback, kt.Epoch, minEpoch)
+	}
 	for wgPub, cached := range d.mlkemCache {
 		next, stillAuthorized := nextPeers[wgPub]
 		if !stillAuthorized || next.MLKEMCommitment != cached.commitment {
@@ -391,6 +493,11 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 			delete(d.initialBackoff, wgPub)
 		}
 	}
+	for wgPub := range d.seenInits {
+		if _, stillAuthorized := nextPeers[wgPub]; !stillAuthorized {
+			delete(d.seenInits, wgPub)
+		}
+	}
 
 	d.currentEpoch = kt.Epoch
 	d.peers = nextPeers
@@ -425,7 +532,11 @@ func (d *Daemon) PurgeAll() {
 	d.nextRotateAt = make(map[[keytable.WGKeySize]byte]time.Time)
 	d.initialNextAt = make(map[[keytable.WGKeySize]byte]time.Time)
 	d.initialBackoff = make(map[[keytable.WGKeySize]byte]time.Duration)
+	d.seenInits = make(map[[keytable.WGKeySize]byte]*peerReplayWindow)
 	d.peers = make(map[[keytable.WGKeySize]byte]*PeerTarget)
+	if d.currentEpoch > d.purgedEpoch {
+		d.purgedEpoch = d.currentEpoch
+	}
 	d.currentEpoch = 0
 }
 
@@ -526,9 +637,94 @@ func (d *Daemon) resolvePeerMLKEMKey(
 	return ek, nil
 }
 
+func derivePeerAuthKey(selfPriv *ecdh.PrivateKey, peerWGPub [keytable.WGKeySize]byte) ([sha256.Size]byte, error) {
+	pub, err := ecdh.X25519().NewPublicKey(peerWGPub[:])
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("parse peer X25519 public key: %w", err)
+	}
+	shared, err := selfPriv.ECDH(pub)
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("compute X25519 shared secret: %w", err)
+	}
+	defer clear(shared)
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(authKeyDomain))
+	_, _ = h.Write(shared)
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	return key, nil
+}
+
+func computeAuthTag(authKey [sha256.Size]byte, body []byte) [AuthTagSize]byte {
+	mac := hmac.New(sha256.New, authKey[:])
+	_, _ = mac.Write(body)
+	var tag [AuthTagSize]byte
+	mac.Sum(tag[:0])
+	return tag
+}
+
+func (d *Daemon) encodeMessageForPeer(msg *Message, peerWGPub [keytable.WGKeySize]byte) ([]byte, error) {
+	if d.selfWGPriv == nil {
+		return EncodeMessage(msg)
+	}
+	authKey, err := derivePeerAuthKey(d.selfWGPriv, peerWGPub)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { authKey = [sha256.Size]byte{} }()
+
+	msg.Flags = FlagAuthenticated
+	pkt, err := EncodeMessage(msg)
+	if err != nil {
+		return nil, err
+	}
+	tag := computeAuthTag(authKey, pkt[:MessageSize])
+	msg.AuthTag = tag
+	copy(pkt[MessageSize:AuthenticatedMessageSize], tag[:])
+	return pkt, nil
+}
+
+func (d *Daemon) verifyPacketAuth(pkt []byte, msg *Message) error {
+	if d.selfWGPriv == nil {
+		return nil
+	}
+	if msg.Flags&FlagAuthenticated == 0 || len(pkt) != AuthenticatedMessageSize {
+		return ErrInvalidAuthTag
+	}
+	authKey, err := derivePeerAuthKey(d.selfWGPriv, msg.SenderWGPub)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidAuthTag, err)
+	}
+	defer func() { authKey = [sha256.Size]byte{} }()
+
+	expected := computeAuthTag(authKey, pkt[:MessageSize])
+	if !hmac.Equal(msg.AuthTag[:], expected[:]) {
+		return ErrInvalidAuthTag
+	}
+	return nil
+}
+
+// HandleRelayedPacket verifies that the authenticated relay envelope sender
+// matches the inner PQ PSK message's SenderWGPub before processing raw via
+// HandlePacket.
+func (d *Daemon) HandleRelayedPacket(sender [keytable.WGKeySize]byte, raw []byte) ([]byte, error) {
+	msg, err := ParseMessage(raw)
+	if err != nil {
+		d.packetsDropped.Add(1)
+		return nil, err
+	}
+	if sender == ([keytable.WGKeySize]byte{}) || msg.SenderWGPub != sender {
+		d.packetsDropped.Add(1)
+		return nil, ErrSenderMismatch
+	}
+	return d.HandlePacket(raw, nil)
+}
+
 // HandlePacket parses and processes a single incoming PQ PSK UDP datagram.
-// Invalid, unauthorized, replayed, or expired datagrams are dropped cleanly
-// with a non-nil error and nil reply.
+// Invalid, unauthorized, unauthenticated (when SelfWGPriv is configured),
+// wrong-epoch, wrong-initiator, replayed, or expired datagrams are dropped
+// cleanly with a non-nil error and nil reply.
 func (d *Daemon) HandlePacket(pkt []byte, _ net.Addr) ([]byte, error) {
 	msg, err := ParseMessage(pkt)
 	if err != nil {
@@ -542,21 +738,31 @@ func (d *Daemon) HandlePacket(pkt []byte, _ net.Addr) ([]byte, error) {
 
 	d.mu.RLock()
 	peer, ok := d.peers[msg.SenderWGPub]
+	currentEpoch := d.currentEpoch
 	var (
 		peerNodeID uint64
 		peerEK     *mlkem.EncapsulationKey1024
 		peerCommit [pqpsk.CommitmentSize]byte
+		isReplayed bool
 	)
 	if ok {
 		peerNodeID = peer.NodeID
 		peerEK = peer.MLKEMPubKey
 		peerCommit = peer.MLKEMCommitment
+		if msg.Type == MsgTypeInit {
+			isReplayed = !d.seenInits[msg.SenderWGPub].canAccept(msg.Epoch, msg.SessionID)
+		}
 	}
 	d.mu.RUnlock()
 
 	if !ok || msg.SenderWGPub == d.selfWGPub {
 		d.packetsDropped.Add(1)
 		return nil, ErrUnknownPeer
+	}
+
+	if err := d.verifyPacketAuth(pkt, msg); err != nil {
+		d.packetsDropped.Add(1)
+		return nil, err
 	}
 
 	selfID := pqpsk.PeerIdentity{
@@ -570,6 +776,18 @@ func (d *Daemon) HandlePacket(pkt []byte, _ net.Addr) ([]byte, error) {
 
 	switch msg.Type {
 	case MsgTypeInit:
+		if msg.Epoch != currentEpoch {
+			d.packetsDropped.Add(1)
+			return nil, ErrInvalidEpoch
+		}
+		if bytes.Compare(msg.SenderWGPub[:], d.selfWGPub[:]) >= 0 {
+			d.packetsDropped.Add(1)
+			return nil, ErrInvalidInitiator
+		}
+		if isReplayed {
+			d.packetsDropped.Add(1)
+			return nil, ErrReplayedInit
+		}
 		if peerEK == nil {
 			var resolveErr error
 			peerEK, resolveErr = d.resolvePeerMLKEMKey(context.Background(), msg.SenderWGPub, peerNodeID, peerCommit, nil)
@@ -592,6 +810,11 @@ func (d *Daemon) handleInit(
 	peerEK *mlkem.EncapsulationKey1024,
 	selfID, peerID pqpsk.PeerIdentity,
 ) ([]byte, error) {
+	if bytes.Compare(msg.SenderWGPub[:], d.selfWGPub[:]) >= 0 {
+		d.packetsDropped.Add(1)
+		return nil, ErrInvalidInitiator
+	}
+
 	respCT, psk, err := pqpsk.Respond(d.selfMLKEM, peerEK, msg.Ciphertext[:], selfID, peerID, msg.Epoch)
 	if err != nil {
 		d.packetsDropped.Add(1)
@@ -608,7 +831,7 @@ func (d *Daemon) handleInit(
 	}
 	copy(respMsg.Ciphertext[:], respCT)
 
-	reply, err := EncodeMessage(respMsg)
+	reply, err := d.encodeMessageForPeer(respMsg, msg.SenderWGPub)
 	if err != nil {
 		psk = [pqpsk.PSKSize]byte{}
 		d.packetsDropped.Add(1)
@@ -622,6 +845,23 @@ func (d *Daemon) handleInit(
 		psk = [pqpsk.PSKSize]byte{}
 		d.packetsDropped.Add(1)
 		return nil, ErrUnknownPeer
+	}
+	if msg.Epoch != d.currentEpoch {
+		d.mu.Unlock()
+		psk = [pqpsk.PSKSize]byte{}
+		d.packetsDropped.Add(1)
+		return nil, ErrInvalidEpoch
+	}
+	win := d.seenInits[msg.SenderWGPub]
+	if win == nil {
+		win = &peerReplayWindow{}
+		d.seenInits[msg.SenderWGPub] = win
+	}
+	if !win.accept(msg.Epoch, msg.SessionID) {
+		d.mu.Unlock()
+		psk = [pqpsk.PSKSize]byte{}
+		d.packetsDropped.Add(1)
+		return nil, ErrReplayedInit
 	}
 	d.psks[msg.SenderWGPub] = psk
 	delete(d.initialNextAt, msg.SenderWGPub)
@@ -706,6 +946,29 @@ func (d *Daemon) handleResp(msg *Message, selfID, peerID pqpsk.PeerIdentity) err
 	return nil
 }
 
+// nextSessionID returns a strictly monotonic non-zero session ID seeded from
+// the daemon clock so Init packets within an epoch (and across restarts) always
+// advance the responder's sliding anti-replay window.
+func (d *Daemon) nextSessionID() uint64 {
+	var nowNS uint64
+	if ns := d.now().UnixNano(); ns > 0 {
+		nowNS = uint64(ns)
+	}
+	for {
+		last := d.lastSessionID.Load()
+		next := last + 1
+		if next == 0 {
+			next = 1
+		}
+		if nowNS > next {
+			next = nowNS
+		}
+		if d.lastSessionID.CompareAndSwap(last, next) {
+			return next
+		}
+	}
+}
+
 // InitiatePeer starts a new ML-KEM-1024 PSK handshake toward peerWGPub, recording
 // a bounded single-slot pending session for the peer and returning the encoded
 // MsgTypeInit datagram and resolved peer UDP address.
@@ -742,11 +1005,7 @@ func (d *Daemon) InitiatePeer(peerWGPub [keytable.WGKeySize]byte) ([]byte, strin
 		}
 	}
 
-	var sidBuf [8]byte
-	if _, err := rand.Read(sidBuf[:]); err != nil {
-		return nil, "", fmt.Errorf("generate session ID: %w", err)
-	}
-	sessionID := binary.BigEndian.Uint64(sidBuf[:])
+	sessionID := d.nextSessionID()
 
 	ss, ct, err := pqpsk.Initiate(peerEK)
 	if err != nil {
@@ -763,7 +1022,7 @@ func (d *Daemon) InitiatePeer(peerWGPub [keytable.WGKeySize]byte) ([]byte, strin
 	}
 	copy(initMsg.Ciphertext[:], ct)
 
-	pkt, err := EncodeMessage(initMsg)
+	pkt, err := d.encodeMessageForPeer(initMsg, peerWGPub)
 	if err != nil {
 		clear(ss)
 		return nil, "", err

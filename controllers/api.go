@@ -97,10 +97,10 @@ type ApiHandler struct {
 
 	// natMu serializes NAT backend application and SQLite persistence so kernel
 	// nftables state and nat.mappings_json remain consistent under concurrency.
-	natMu sync.Mutex
+	natMu *sync.Mutex
 
 	// dnsMu serializes SQLite persistence and live ZoneStore updates for /api/v1/dns.
-	dnsMu sync.Mutex
+	dnsMu *sync.Mutex
 
 	mu                sync.RWMutex
 	syncProvider      SyncStatusProvider
@@ -109,6 +109,54 @@ type ApiHandler struct {
 	dnsZone           *rcndns.ZoneStore
 	dnsDomain         string
 	onSettingsChanged func(mgmtIP, lanMode, dnsZone string)
+}
+
+// SetSharedLocks configures shared mutexes used to serialize NAT and DNS
+// mutations across ApiHandler and DashboardHandler. Nil arguments default to
+// fresh mutexes.
+func (h *ApiHandler) SetSharedLocks(natMu, dnsMu *sync.Mutex) {
+	if natMu == nil {
+		natMu = new(sync.Mutex)
+	}
+	if dnsMu == nil {
+		dnsMu = new(sync.Mutex)
+	}
+	h.mu.Lock()
+	h.natMu = natMu
+	h.dnsMu = dnsMu
+	h.mu.Unlock()
+}
+
+func (h *ApiHandler) natLock() *sync.Mutex {
+	h.mu.RLock()
+	m := h.natMu
+	h.mu.RUnlock()
+	if m != nil {
+		return m
+	}
+	h.mu.Lock()
+	if h.natMu == nil {
+		h.natMu = new(sync.Mutex)
+	}
+	m = h.natMu
+	h.mu.Unlock()
+	return m
+}
+
+func (h *ApiHandler) dnsLock() *sync.Mutex {
+	h.mu.RLock()
+	m := h.dnsMu
+	h.mu.RUnlock()
+	if m != nil {
+		return m
+	}
+	h.mu.Lock()
+	if h.dnsMu == nil {
+		h.dnsMu = new(sync.Mutex)
+	}
+	m = h.dnsMu
+	h.mu.Unlock()
+	return m
 }
 
 // SetSyncStatusProvider attaches an optional SyncStatusProvider used to enrich
@@ -494,7 +542,11 @@ func LoadNATMappings(database *db.Database) ([]wireguard.NATMapping, error) {
 	if database == nil {
 		return nil, nil
 	}
-	rawStr := strings.TrimSpace(database.GetKeyString(NATMappingsSettingKey))
+	rawVal, _, err := database.GetKeyStringStrict(NATMappingsSettingKey)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", NATMappingsSettingKey, err)
+	}
+	rawStr := strings.TrimSpace(rawVal)
 	if rawStr == "" {
 		return nil, nil
 	}
@@ -561,8 +613,9 @@ func (h *ApiHandler) natMappings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		h.natMu.Lock()
-		defer h.natMu.Unlock()
+		natMu := h.natLock()
+		natMu.Lock()
+		defer natMu.Unlock()
 
 		canonical, err := applyAndPersistNATMappings(h.db, h.natBackendRef(), validated)
 		if err != nil {
@@ -650,7 +703,11 @@ func LoadDNSRecords(database *db.Database) ([]DNSRecord, error) {
 	if database == nil {
 		return []DNSRecord{}, nil
 	}
-	rawStr := strings.TrimSpace(database.GetKeyString(DNSRecordsSettingKey))
+	rawVal, _, err := database.GetKeyStringStrict(DNSRecordsSettingKey)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", DNSRecordsSettingKey, err)
+	}
+	rawStr := strings.TrimSpace(rawVal)
 	if rawStr == "" {
 		return []DNSRecord{}, nil
 	}
@@ -725,8 +782,9 @@ func (h *ApiHandler) dnsRecords(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		h.dnsMu.Lock()
-		defer h.dnsMu.Unlock()
+		dnsMu := h.dnsLock()
+		dnsMu.Lock()
+		defer dnsMu.Unlock()
 
 		zone, domain := h.dnsZoneRef()
 		if err := persistAndApplyDNSRecords(h.db, zone, domain, canonical); err != nil {
@@ -761,6 +819,8 @@ func NewApiHandler(database *db.Database, r *mux.Router) *ApiHandler {
 	handler := &ApiHandler{
 		db:     database,
 		router: mux.NewRouter(),
+		natMu:  new(sync.Mutex),
+		dnsMu:  new(sync.Mutex),
 	}
 
 	handler.registerApiPaths(handler.router)

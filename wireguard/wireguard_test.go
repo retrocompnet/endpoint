@@ -112,9 +112,6 @@ func TestReconcile(t *testing.T) {
 		Peers: []*rcnpb.PeerRecord{
 			makePeer(30, keyC, mgmtC, nil, []*rcnpb.UnderlayEndpoint{
 				{Host: "2001:db8::3", Port: 51820},
-				{Host: "", Port: 51820},             // ignored invalid host
-				{Host: "198.51.100.3", Port: 0},     // ignored invalid port
-				{Host: "198.51.100.3", Port: 70000}, // ignored out-of-range port
 			}, "eu-central"),
 			makePeer(10, keyA, mgmtA, nil, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"),
 			makePeer(20, keyB, mgmtB, []uint32{clientB1, clientB2}, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51821}}, "us-west"),
@@ -1044,5 +1041,191 @@ func TestMemoryBackend_PersistentKeyPair(t *testing.T) {
 	}
 	if pub2 != pub1 {
 		t.Fatalf("EnsureKeyPair(restart) = %x, want persisted %x", pub2, pub1)
+	}
+}
+
+func TestEndpointHostValidationAndINIInjectionDefense(t *testing.T) {
+	t.Parallel()
+
+	keyA := testPubKey(1)
+	keyB := testPubKey(2)
+	mgmtA := keytable.IPv4(10, 253, 0, 1)
+	mgmtB := keytable.IPv4(10, 253, 0, 2)
+	const privB64 = "cHJpdmF0ZS1rZXktdGVzdC1wbGFjZWhvbGRlcg=="
+
+	badHosts := []string{
+		"",
+		"198.51.100.2\nAllowedIPs = 0.0.0.0/0",
+		"198.51.100.2\r\n[Peer]",
+		"198.51.100.2\x00evil",
+		"198.51.100.2 ",
+		"[2001:db8::2]",
+		"fe80::1%eth0",
+		"-bad.example.com",
+		"bad..example.com",
+		"host=injected",
+	}
+	for _, badHost := range badHosts {
+		badKT := &rcnpb.KeyTable{
+			Epoch:         1,
+			IssuedAtUnix:  1000,
+			ExpiresAtUnix: 2000,
+			SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			Peers: []*rcnpb.PeerRecord{
+				makePeer(1, keyA, mgmtA, nil, nil, "us-east"),
+				makePeer(2, keyB, mgmtB, nil, []*rcnpb.UnderlayEndpoint{{Host: badHost, Port: 51820}}, "us-west"),
+			},
+		}
+		if _, err := Reconcile(badKT, keyA); !errors.Is(err, keytable.ErrInvalidUnderlay) {
+			t.Errorf("Reconcile(bad host %q) error = %v, want %v", badHost, err, keytable.ErrInvalidUnderlay)
+		}
+	}
+
+	kt := &rcnpb.KeyTable{
+		Epoch:         1,
+		IssuedAtUnix:  1000,
+		ExpiresAtUnix: 2000,
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers: []*rcnpb.PeerRecord{
+			makePeer(1, keyA, mgmtA, nil, nil, "us-east"),
+			makePeer(2, keyB, mgmtB, nil, []*rcnpb.UnderlayEndpoint{
+				{Host: "peer-1.example.com", Port: 51820},
+				{Host: "2001:db8::2", Port: 51821},
+				{Host: "198.51.100.2", Port: 51822},
+			}, "us-west"),
+		},
+	}
+
+	got, err := Reconcile(kt, keyA)
+	if err != nil {
+		t.Fatalf("Reconcile() unexpected error: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("Reconcile() len = %d, want 1", len(got))
+	}
+	wantEndpoints := []string{
+		"peer-1.example.com:51820",
+		"[2001:db8::2]:51821",
+		"198.51.100.2:51822",
+	}
+	if !slices.Equal(got[0].Endpoints, wantEndpoints) {
+		t.Fatalf("Reconcile() endpoints = %v, want %v", got[0].Endpoints, wantEndpoints)
+	}
+
+	// Defense in depth: RenderWGConfig must also drop crafted/injected Endpoint strings
+	// even if constructed directly on PeerConfig without going through Reconcile.
+	injectedPeers := []PeerConfig{
+		{
+			NodeID:     2,
+			PublicKey:  keyB,
+			AllowedIPs: []uint32{mgmtB},
+			Endpoints: []string{
+				"198.51.100.2:51820\nAllowedIPs = 0.0.0.0/0",
+				"[fe80::1%eth0]:51820",
+				"198.51.100.2:0",
+				"bad host:51820",
+				"valid.example.com:51820",
+			},
+		},
+		{
+			NodeID:     3,
+			PublicKey:  testPubKey(3),
+			AllowedIPs: []uint32{keytable.IPv4(10, 253, 0, 3)},
+			Endpoints: []string{
+				"198.51.100.3:51820\r\nPresharedKey = AAAA",
+			},
+		},
+	}
+
+	rendered := RenderWGConfig(privB64, DefaultListenPort, injectedPeers)
+	if strings.Contains(rendered, "0.0.0.0/0") {
+		t.Fatalf("RenderWGConfig leaked injected AllowedIPs:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "PresharedKey") {
+		t.Fatalf("RenderWGConfig leaked injected PresharedKey:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "fe80::1") {
+		t.Fatalf("RenderWGConfig emitted zoned IPv6 endpoint:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "Endpoint = valid.example.com:51820\n") {
+		t.Fatalf("RenderWGConfig did not emit fallback valid endpoint:\n%s", rendered)
+	}
+	if got := strings.Count(rendered, "Endpoint = "); got != 1 {
+		t.Fatalf("RenderWGConfig Endpoint count = %d, want 1:\n%s", got, rendered)
+	}
+}
+
+func TestBackendPrivateKeyAndClosedDBFailClosed(t *testing.T) {
+	t.Parallel()
+
+	// MemoryBackend.PrivateKey before and after EnsureKeyPair.
+	mem := NewMemoryBackend()
+	if priv, ok := mem.PrivateKey(); ok || priv != ([32]byte{}) {
+		t.Fatalf("MemoryBackend.PrivateKey(before EnsureKeyPair) = (%x, %v), want (zero, false)", priv, ok)
+	}
+	memPub, err := mem.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("mem.EnsureKeyPair() error: %v", err)
+	}
+	memPriv, ok := mem.PrivateKey()
+	if !ok || memPriv == ([32]byte{}) {
+		t.Fatalf("MemoryBackend.PrivateKey(after EnsureKeyPair) = (%x, %v), want non-zero true", memPriv, ok)
+	}
+	parsedMemPriv, err := ecdh.X25519().NewPrivateKey(memPriv[:])
+	if err != nil {
+		t.Fatalf("parse MemoryBackend private key: %v", err)
+	}
+	if gotPub := parsedMemPriv.PublicKey().Bytes(); !slices.Equal(gotPub, memPub[:]) {
+		t.Fatalf("MemoryBackend derived pubkey = %x, want %x", gotPub, memPub)
+	}
+
+	// WGCommandBackend.PrivateKey before and after EnsureKeyPair.
+	database := openTestDB(t)
+	wgBackend, err := NewWGCommandBackend("wg0", database)
+	if err != nil {
+		t.Fatalf("NewWGCommandBackend() error: %v", err)
+	}
+	if priv, ok := wgBackend.PrivateKey(); ok || priv != ([32]byte{}) {
+		t.Fatalf("WGCommandBackend.PrivateKey(before EnsureKeyPair) = (%x, %v), want (zero, false)", priv, ok)
+	}
+	wgPub, err := wgBackend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("wgBackend.EnsureKeyPair() error: %v", err)
+	}
+	wgPriv, ok := wgBackend.PrivateKey()
+	if !ok || wgPriv == ([32]byte{}) {
+		t.Fatalf("WGCommandBackend.PrivateKey(after EnsureKeyPair) = (%x, %v), want non-zero true", wgPriv, ok)
+	}
+	parsedWGPriv, err := ecdh.X25519().NewPrivateKey(wgPriv[:])
+	if err != nil {
+		t.Fatalf("parse WGCommandBackend private key: %v", err)
+	}
+	if gotPub := parsedWGPriv.PublicKey().Bytes(); !slices.Equal(gotPub, wgPub[:]) {
+		t.Fatalf("WGCommandBackend derived pubkey = %x, want %x", gotPub, wgPub)
+	}
+
+	// Closed DB must fail closed instead of silently regenerating keys.
+	closedPath := filepath.Join(t.TempDir(), "closed.db")
+	closedDB, err := db.New(closedPath)
+	if err != nil {
+		t.Fatalf("db.New(closed) error: %v", err)
+	}
+	if err := closedDB.Close(); err != nil {
+		t.Fatalf("closedDB.Close() error: %v", err)
+	}
+
+	closedMem := NewPersistentMemoryBackend(closedDB)
+	if _, err := closedMem.EnsureKeyPair(); err == nil {
+		t.Error("NewPersistentMemoryBackend(closedDB).EnsureKeyPair() = nil error, want read failure")
+	}
+	closedWG, err := NewWGCommandBackend("wg0", closedDB)
+	if err != nil {
+		t.Fatalf("NewWGCommandBackend(closedDB) error: %v", err)
+	}
+	if _, err := closedWG.EnsureKeyPair(); err == nil {
+		t.Error("WGCommandBackend(closedDB).EnsureKeyPair() = nil error, want read failure")
+	}
+	if _, err := EnsureMLKEMKeyPair(closedDB); err == nil {
+		t.Error("EnsureMLKEMKeyPair(closedDB) = nil error, want read failure")
 	}
 }

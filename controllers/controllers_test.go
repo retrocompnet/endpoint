@@ -1425,3 +1425,29 @@ func TestSettingsChangedHooks(t *testing.T) {
 		t.Errorf("UI OnSettingsChanged = (calls=%d, mgmt=%q, lan=%q, dns=%q), want (1, 10.253.0.13, static, carol.user.i.retrocomp.network.)", dashCalls, dashMgmt, dashLAN, dashDNS)
 	}
 }
+
+func TestLoadNATMappingsAndDNSRecords_ClosedDBReturnsError(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "closed.db")
+	database, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New(%q) unexpected error: %v", dbPath, err)
+	}
+	if err := database.PutKey(NATMappingsSettingKey, `[{"overlay_client_ip":"10.128.0.1","local_lan_ip":"192.168.1.10"}]`); err != nil {
+		t.Fatalf("PutKey(%s) error: %v", NATMappingsSettingKey, err)
+	}
+	if err := database.PutKey(DNSRecordsSettingKey, `[{"host":"bbs","address":"10.128.0.1"}]`); err != nil {
+		t.Fatalf("PutKey(%s) error: %v", DNSRecordsSettingKey, err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("database.Close() error: %v", err)
+	}
+
+	if mappings, err := LoadNATMappings(database); err == nil || mappings != nil {
+		t.Fatalf("LoadNATMappings(closed DB) = (%+v, %v), want (nil, non-nil error)", mappings, err)
+	}
+	if records, err := LoadDNSRecords(database); err == nil || records != nil {
+		t.Fatalf("LoadDNSRecords(closed DB) = (%+v, %v), want (nil, non-nil error)", records, err)
+	}
+}

@@ -996,10 +996,33 @@ func TestSTUNRefresherJitter(t *testing.T) {
 		t.Error("NewSTUNRefresher(JitterFraction=1.0) = nil error, want error")
 	}
 
+	const (
+		baseInterval = 40 * time.Millisecond
+		jitterFrac   = 0.45
+		wantProbes   = 21 // 20 inter-probe intervals
+	)
+
+	var (
+		tsMu       sync.Mutex
+		timestamps []time.Time
+	)
+	enoughCh := make(chan struct{})
+	var closeOnce sync.Once
+
 	refresher, err := traversal.NewSTUNRefresher(traversal.STUNConfig{
-		DiscoverFn:     dummyDiscover,
-		Interval:       25 * time.Millisecond,
-		JitterFraction: 0.20,
+		DiscoverFn: func(context.Context, string) (netip.AddrPort, error) {
+			now := time.Now()
+			tsMu.Lock()
+			timestamps = append(timestamps, now)
+			count := len(timestamps)
+			tsMu.Unlock()
+			if count >= wantProbes {
+				closeOnce.Do(func() { close(enoughCh) })
+			}
+			return netip.MustParseAddrPort("198.51.100.1:51820"), nil
+		},
+		Interval:       baseInterval,
+		JitterFraction: jitterFrac,
 	})
 	if err != nil {
 		t.Fatalf("NewSTUNRefresher() error: %v", err)
@@ -1011,15 +1034,587 @@ func TestSTUNRefresherJitter(t *testing.T) {
 		done <- refresher.Run(runCtx)
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for refresher.Status().STUNDiscoveries < 4 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-enoughCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for %d STUN probes (got %d)", wantProbes, refresher.Status().STUNDiscoveries)
 	}
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Errorf("STUNRefresher.Run() error = %v, want %v", err, context.Canceled)
 	}
-	if got := refresher.Status().STUNDiscoveries; got < 4 {
-		t.Errorf("STUNDiscoveries = %d, want >= 4", got)
+
+	tsMu.Lock()
+	recorded := append([]time.Time(nil), timestamps...)
+	tsMu.Unlock()
+	if len(recorded) < wantProbes {
+		t.Fatalf("recorded %d probe timestamps, want >= %d", len(recorded), wantProbes)
+	}
+
+	minExpected := time.Duration(float64(baseInterval) * (1.0 - jitterFrac))
+	maxExpected := time.Duration(float64(baseInterval) * (1.0 + jitterFrac))
+	const (
+		lowerSlack = 2 * time.Millisecond
+		upperSlack = 120 * time.Millisecond
+	)
+
+	var (
+		minDelta  time.Duration
+		maxDelta  time.Duration
+		belowBase int
+	)
+	for i := 1; i < len(recorded); i++ {
+		delta := recorded[i].Sub(recorded[i-1])
+		if i == 1 || delta < minDelta {
+			minDelta = delta
+		}
+		if i == 1 || delta > maxDelta {
+			maxDelta = delta
+		}
+		if delta < minExpected-lowerSlack {
+			t.Errorf("probe interval[%d] = %v, below jitter lower bound %v (-%v slack)", i, delta, minExpected, lowerSlack)
+		}
+		if delta > maxExpected+upperSlack {
+			t.Errorf("probe interval[%d] = %v, above jitter upper bound %v (+%v slack)", i, delta, maxExpected, upperSlack)
+		}
+		if delta < baseInterval-2*time.Millisecond {
+			belowBase++
+		}
+	}
+
+	// Unjittered timers never fire early (< baseInterval - 2ms) and exhibit
+	// near-zero spread. Require both sub-base intervals and measurable spread
+	// so disabling jitter causes this test to fail deterministically.
+	if belowBase == 0 {
+		t.Errorf("no probe intervals fell below baseInterval-2ms (%v); min=%v max=%v (jitter missing?)",
+			baseInterval-2*time.Millisecond, minDelta, maxDelta)
+	}
+	if spread := maxDelta - minDelta; spread < 5*time.Millisecond {
+		t.Errorf("probe interval spread = %v (min=%v max=%v), want >= 5ms", spread, minDelta, maxDelta)
+	}
+}
+
+func TestWGBridgeAuthorizationCapAndPruning(t *testing.T) {
+	t.Parallel()
+
+	wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("wgLocal.Close() error: %v", closeErr)
+		}
+	})
+
+	var (
+		authMu     sync.RWMutex
+		authorized = make(map[[32]byte]bool)
+	)
+	setAuth := func(k [32]byte, ok bool) {
+		authMu.Lock()
+		if ok {
+			authorized[k] = true
+		} else {
+			delete(authorized, k)
+		}
+		authMu.Unlock()
+	}
+	isAuth := func(k [32]byte) bool {
+		authMu.RLock()
+		defer authMu.RUnlock()
+		return authorized[k]
+	}
+
+	if _, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+		WGLocalAddr:  wgLocal.LocalAddr().String(),
+		SendViaRelay: func([32]byte, []byte) error { return nil },
+		MaxPeers:     -1,
+	}); err == nil {
+		t.Fatal("NewWGBridgeWithConfig(MaxPeers=-1) = nil, want error")
+	}
+
+	bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+		WGLocalAddr:   wgLocal.LocalAddr().String(),
+		SendViaRelay:  func([32]byte, []byte) error { return nil },
+		AuthorizePeer: isAuth,
+		MaxPeers:      2,
+	})
+	if err != nil {
+		t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := bridge.Close(); closeErr != nil {
+			t.Errorf("bridge.Close() error: %v", closeErr)
+		}
+	})
+
+	peer1 := testWGKey(11)
+	peer2 := testWGKey(12)
+	peer3 := testWGKey(13)
+	rogue := testWGKey(99)
+
+	// 1. Unauthorized sender must be rejected before allocating any bridge socket.
+	if err := bridge.DeliverFromRelay(rogue, []byte("spoofed")); !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+		t.Fatalf("DeliverFromRelay(unauthorized) error = %v, want %v", err, traversal.ErrUnauthorizedPeer)
+	}
+	if _, err := bridge.EnsurePeer(rogue); !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+		t.Fatalf("EnsurePeer(unauthorized) error = %v, want %v", err, traversal.ErrUnauthorizedPeer)
+	}
+	if got := bridge.ActiveBridges(); got != 0 {
+		t.Fatalf("ActiveBridges() after unauthorized attempts = %d, want 0", got)
+	}
+
+	// 2. Authorized peers up to MaxPeers (2) succeed; 3rd hits ErrWGBridgePeerLimit.
+	setAuth(peer1, true)
+	setAuth(peer2, true)
+	setAuth(peer3, true)
+
+	if err := bridge.DeliverFromRelay(peer1, []byte("pkt-1")); err != nil {
+		t.Fatalf("DeliverFromRelay(peer1) error: %v", err)
+	}
+	if _, err := bridge.EnsurePeer(peer2); err != nil {
+		t.Fatalf("EnsurePeer(peer2) error: %v", err)
+	}
+	if got := bridge.ActiveBridges(); got != 2 {
+		t.Fatalf("ActiveBridges() = %d, want 2", got)
+	}
+	if err := bridge.DeliverFromRelay(peer3, []byte("pkt-3")); !errors.Is(err, traversal.ErrWGBridgePeerLimit) {
+		t.Fatalf("DeliverFromRelay(peer3 over cap) error = %v, want %v", err, traversal.ErrWGBridgePeerLimit)
+	}
+	if _, err := bridge.EnsurePeer(peer3); !errors.Is(err, traversal.ErrWGBridgePeerLimit) {
+		t.Fatalf("EnsurePeer(peer3 over cap) error = %v, want %v", err, traversal.ErrWGBridgePeerLimit)
+	}
+	if got := bridge.ActiveBridges(); got != 2 {
+		t.Fatalf("ActiveBridges() after cap rejection = %d, want 2", got)
+	}
+
+	// 3. Revoking peer1 rejects subsequent deliveries and PruneUnauthorized frees its slot.
+	setAuth(peer1, false)
+	if err := bridge.DeliverFromRelay(peer1, []byte("revoked")); !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+		t.Fatalf("DeliverFromRelay(revoked peer1) error = %v, want %v", err, traversal.ErrUnauthorizedPeer)
+	}
+	if pruned := bridge.PruneUnauthorized(); pruned != 1 {
+		t.Fatalf("PruneUnauthorized() = %d, want 1", pruned)
+	}
+	if _, ok := bridge.PeerEndpoint(peer1); ok {
+		t.Error("PeerEndpoint(peer1) = true after PruneUnauthorized, want false")
+	}
+	if got := bridge.ActiveBridges(); got != 1 {
+		t.Fatalf("ActiveBridges() after prune = %d, want 1", got)
+	}
+
+	// Now peer3 fits within MaxPeers.
+	if err := bridge.DeliverFromRelay(peer3, []byte("pkt-3-ok")); err != nil {
+		t.Fatalf("DeliverFromRelay(peer3 after prune) error: %v", err)
+	}
+	if got := bridge.ActiveBridges(); got != 2 {
+		t.Fatalf("ActiveBridges() after adding peer3 = %d, want 2", got)
+	}
+
+	// 4. PurgeAll tears down all active sockets while leaving the bridge usable.
+	bridge.PurgeAll()
+	if got := bridge.ActiveBridges(); got != 0 {
+		t.Fatalf("ActiveBridges() after PurgeAll = %d, want 0", got)
+	}
+	if _, err := bridge.EnsurePeer(peer2); err != nil {
+		t.Fatalf("EnsurePeer(peer2 after PurgeAll) error: %v", err)
+	}
+	if got := bridge.ActiveBridges(); got != 1 {
+		t.Fatalf("ActiveBridges() after re-adding peer2 = %d, want 1", got)
+	}
+}
+
+func TestWGBridgeNoTOCTOULeakOnConcurrentRevocation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("deterministic_revoke_during_authorize_never_leaks", func(t *testing.T) {
+		t.Parallel()
+
+		modes := []struct {
+			name   string
+			entry  string
+			revoke string
+		}{
+			{name: "deliver_vs_prune", entry: "deliver", revoke: "prune"},
+			{name: "deliver_vs_purge", entry: "deliver", revoke: "purge"},
+			{name: "ensure_vs_prune", entry: "ensure", revoke: "prune"},
+			{name: "ensure_vs_purge", entry: "ensure", revoke: "purge"},
+		}
+
+		for _, tc := range modes {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+				if err != nil {
+					t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+				}
+				t.Cleanup(func() {
+					if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+						t.Errorf("wgLocal.Close() error: %v", closeErr)
+					}
+				})
+
+				peer := testWGKey(55)
+				var (
+					authMu      sync.RWMutex
+					authorized  = map[[32]byte]bool{peer: true}
+					triggerOnce sync.Once
+					revokeDone  = make(chan struct{})
+					bridge      *traversal.WGBridge
+				)
+				isAuth := func(k [32]byte) bool {
+					authMu.RLock()
+					ok := authorized[k]
+					authMu.RUnlock()
+
+					if ok && k == peer {
+						triggerOnce.Do(func() {
+							go func() {
+								defer close(revokeDone)
+								authMu.Lock()
+								delete(authorized, peer)
+								authMu.Unlock()
+								if tc.revoke == "prune" {
+									bridge.PruneUnauthorized()
+								} else {
+									bridge.PurgeAll()
+								}
+							}()
+							// Give the concurrent revocation+prune goroutine ample time to
+							// race into WGBridge.mu if AuthorizePeer were evaluated unlocked.
+							time.Sleep(15 * time.Millisecond)
+						})
+					}
+					return ok
+				}
+
+				bridge, err = traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+					WGLocalAddr:   wgLocal.LocalAddr().String(),
+					SendViaRelay:  func([32]byte, []byte) error { return nil },
+					AuthorizePeer: isAuth,
+				})
+				if err != nil {
+					t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+				}
+				t.Cleanup(func() {
+					if closeErr := bridge.Close(); closeErr != nil {
+						t.Errorf("bridge.Close() error: %v", closeErr)
+					}
+				})
+
+				if tc.entry == "deliver" {
+					if err := bridge.DeliverFromRelay(peer, []byte("in-flight-pkt")); err != nil && !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+						t.Fatalf("DeliverFromRelay() unexpected error: %v", err)
+					}
+				} else {
+					if _, err := bridge.EnsurePeer(peer); err != nil && !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+						t.Fatalf("EnsurePeer() unexpected error: %v", err)
+					}
+				}
+
+				<-revokeDone
+
+				if got := bridge.ActiveBridges(); got != 0 {
+					t.Fatalf("ActiveBridges() = %d after concurrent revocation (%s), want 0 (TOCTOU socket leak)", got, tc.name)
+				}
+				if _, ok := bridge.PeerEndpoint(peer); ok {
+					t.Fatalf("PeerEndpoint(revoked peer) = true after concurrent revocation (%s), want false", tc.name)
+				}
+				if err := bridge.DeliverFromRelay(peer, []byte("post-revoke")); !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+					t.Fatalf("DeliverFromRelay(after revoke) error = %v, want %v", err, traversal.ErrUnauthorizedPeer)
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent_deliver_and_revocation_race", func(t *testing.T) {
+		t.Parallel()
+
+		wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("wgLocal.Close() error: %v", closeErr)
+			}
+		})
+
+		var (
+			authMu     sync.RWMutex
+			authorized = make(map[[32]byte]bool)
+		)
+		setAuth := func(k [32]byte, ok bool) {
+			authMu.Lock()
+			if ok {
+				authorized[k] = true
+			} else {
+				delete(authorized, k)
+			}
+			authMu.Unlock()
+		}
+		isAuth := func(k [32]byte) bool {
+			authMu.RLock()
+			defer authMu.RUnlock()
+			return authorized[k]
+		}
+
+		bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+			WGLocalAddr:   wgLocal.LocalAddr().String(),
+			SendViaRelay:  func([32]byte, []byte) error { return nil },
+			AuthorizePeer: isAuth,
+		})
+		if err != nil {
+			t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+		}
+		t.Cleanup(func() {
+			if closeErr := bridge.Close(); closeErr != nil {
+				t.Errorf("bridge.Close() error: %v", closeErr)
+			}
+		})
+
+		for round := range 40 {
+			peer := testWGKey(byte(60 + round))
+			setAuth(peer, true)
+
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			for worker := range 4 {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					<-startCh
+					for range 10 {
+						if id%2 == 0 {
+							_ = bridge.DeliverFromRelay(peer, []byte("race-payload"))
+						} else {
+							_, _ = bridge.EnsurePeer(peer)
+						}
+					}
+				}(worker)
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				setAuth(peer, false)
+				if round%2 == 0 {
+					bridge.PruneUnauthorized()
+				} else {
+					bridge.PurgeAll()
+				}
+			}()
+
+			close(startCh)
+			wg.Wait()
+
+			if got := bridge.ActiveBridges(); got != 0 {
+				t.Fatalf("round %d: ActiveBridges() = %d after revocation + teardown, want 0", round, got)
+			}
+			if _, ok := bridge.PeerEndpoint(peer); ok {
+				t.Fatalf("round %d: PeerEndpoint(revoked peer) = true, want false", round)
+			}
+		}
+	})
+}
+
+func TestWGBridgeVerifiedTableEnsurePruneAndReadLoopAuth(t *testing.T) {
+	t.Parallel()
+
+	wgLocal, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(wgLocal) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := wgLocal.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("wgLocal.Close() error: %v", closeErr)
+		}
+	})
+
+	type sentPkt struct {
+		peer    [32]byte
+		payload []byte
+	}
+	sentCh := make(chan sentPkt, 8)
+	authDeniedCh := make(chan [32]byte, 8)
+
+	var (
+		authMu     sync.RWMutex
+		authorized = make(map[[32]byte]bool)
+	)
+	setAuth := func(k [32]byte, ok bool) {
+		authMu.Lock()
+		if ok {
+			authorized[k] = true
+		} else {
+			delete(authorized, k)
+		}
+		authMu.Unlock()
+	}
+	isAuth := func(k [32]byte) bool {
+		authMu.RLock()
+		ok := authorized[k]
+		authMu.RUnlock()
+		if !ok {
+			select {
+			case authDeniedCh <- k:
+			default:
+			}
+		}
+		return ok
+	}
+
+	bridge, err := traversal.NewWGBridgeWithConfig(traversal.WGBridgeConfig{
+		WGLocalAddr: wgLocal.LocalAddr().String(),
+		SendViaRelay: func(peer [32]byte, payload []byte) error {
+			sentCh <- sentPkt{peer: peer, payload: append([]byte(nil), payload...)}
+			return nil
+		},
+		AuthorizePeer: isAuth,
+		MaxPeers:      1,
+	})
+	if err != nil {
+		t.Fatalf("NewWGBridgeWithConfig() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := bridge.Close(); closeErr != nil {
+			t.Errorf("bridge.Close() error: %v", closeErr)
+		}
+	})
+
+	peer1 := testWGKey(141)
+	peer2 := testWGKey(142)
+
+	// Zero key is rejected.
+	if _, err := bridge.EnsurePeerForVerifiedTable([32]byte{}); !errors.Is(err, relay.ErrZeroPublicKey) {
+		t.Fatalf("EnsurePeerForVerifiedTable(zero) error = %v, want %v", err, relay.ErrZeroPublicKey)
+	}
+
+	// EnsurePeer and DeliverFromRelay remain strictly guarded by AuthorizePeer.
+	if _, err := bridge.EnsurePeer(peer1); !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+		t.Fatalf("EnsurePeer(unauthorized) error = %v, want %v", err, traversal.ErrUnauthorizedPeer)
+	}
+	if err := bridge.DeliverFromRelay(peer1, []byte("denied")); !errors.Is(err, traversal.ErrUnauthorizedPeer) {
+		t.Fatalf("DeliverFromRelay(unauthorized) error = %v, want %v", err, traversal.ErrUnauthorizedPeer)
+	}
+
+	// Drain any authDenied notifications from the rejected calls above.
+	for len(authDeniedCh) > 0 {
+		<-authDeniedCh
+	}
+
+	// EnsurePeerForVerifiedTable binds a loopback socket before peer1 is committed
+	// in Syncer's peerSet, and still enforces MaxPeers.
+	ep1, err := bridge.EnsurePeerForVerifiedTable(peer1)
+	if err != nil {
+		t.Fatalf("EnsurePeerForVerifiedTable(peer1) error: %v", err)
+	}
+	if ep1Again, err := bridge.EnsurePeerForVerifiedTable(peer1); err != nil || ep1Again != ep1 {
+		t.Fatalf("EnsurePeerForVerifiedTable(peer1 reuse) = (%q, %v), want (%q, nil)", ep1Again, err, ep1)
+	}
+	if _, err := bridge.EnsurePeerForVerifiedTable(peer2); !errors.Is(err, traversal.ErrWGBridgePeerLimit) {
+		t.Fatalf("EnsurePeerForVerifiedTable(peer2 over cap) error = %v, want %v", err, traversal.ErrWGBridgePeerLimit)
+	}
+	if got := bridge.ActiveBridges(); got != 1 {
+		t.Fatalf("ActiveBridges() = %d, want 1", got)
+	}
+
+	ep1Addr, err := net.ResolveUDPAddr("udp4", ep1)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr(%q) error: %v", ep1, err)
+	}
+
+	// Outbound packet sent from local WireGuard while AuthorizePeer(peer1) == false
+	// must be dropped by readLoop (never passed to sendViaRelay).
+	if _, err := wgLocal.WriteToUDP([]byte("drop-before-commit"), ep1Addr); err != nil {
+		t.Fatalf("WriteToUDP(drop-before-commit) error: %v", err)
+	}
+	select {
+	case deniedPeer := <-authDeniedCh:
+		if deniedPeer != peer1 {
+			t.Fatalf("authDenied peer = %x, want %x", deniedPeer[:4], peer1[:4])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for readLoop to check AuthorizePeer and drop unauthorized packet")
+	}
+
+	// Simulate ApplyPeers failure: OnApplyFailed -> PruneUnauthorized immediately
+	// tears down the newly allocated socket (zero leaked sockets).
+	if pruned := bridge.PruneUnauthorized(); pruned != 1 {
+		t.Fatalf("PruneUnauthorized() after simulated ApplyPeers failure = %d, want 1", pruned)
+	}
+	if got := bridge.ActiveBridges(); got != 0 {
+		t.Fatalf("ActiveBridges() after PruneUnauthorized = %d, want 0", got)
+	}
+	if _, ok := bridge.PeerEndpoint(peer1); ok {
+		t.Fatal("PeerEndpoint(peer1) = true after PruneUnauthorized, want false")
+	}
+
+	// Simulate successful verified table commit: EnsurePeerForVerifiedTable followed
+	// by peer1 becoming authorized allows readLoop to forward outbound packets.
+	ep1, err = bridge.EnsurePeerForVerifiedTable(peer1)
+	if err != nil {
+		t.Fatalf("EnsurePeerForVerifiedTable(peer1 retry) error: %v", err)
+	}
+	ep1Addr, err = net.ResolveUDPAddr("udp4", ep1)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr(%q) error: %v", ep1, err)
+	}
+	setAuth(peer1, true)
+	if _, err := wgLocal.WriteToUDP([]byte("allowed-outbound"), ep1Addr); err != nil {
+		t.Fatalf("WriteToUDP(allowed-outbound) error: %v", err)
+	}
+	select {
+	case got := <-sentCh:
+		if got.peer != peer1 || !bytes.Equal(got.payload, []byte("allowed-outbound")) {
+			t.Fatalf("sendViaRelay received (%x, %q), want (%x, %q)", got.peer[:4], got.payload, peer1[:4], "allowed-outbound")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for authorized outbound packet in sendViaRelay")
+	}
+
+	// Revoke peer1 (before PruneUnauthorized runs): readLoop must immediately drop
+	// subsequent outbound packets.
+	for len(authDeniedCh) > 0 {
+		<-authDeniedCh
+	}
+	setAuth(peer1, false)
+	if _, err := wgLocal.WriteToUDP([]byte("drop-after-revoke"), ep1Addr); err != nil {
+		t.Fatalf("WriteToUDP(drop-after-revoke) error: %v", err)
+	}
+	select {
+	case deniedPeer := <-authDeniedCh:
+		if deniedPeer != peer1 {
+			t.Fatalf("authDenied peer after revoke = %x, want %x", deniedPeer[:4], peer1[:4])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for readLoop to drop post-revoke outbound packet")
+	}
+
+	// Re-authorize and send a sentinel packet: the next packet delivered to sendViaRelay
+	// must be the sentinel, proving neither dropped packet was forwarded.
+	setAuth(peer1, true)
+	if _, err := wgLocal.WriteToUDP([]byte("sentinel-after-reauth"), ep1Addr); err != nil {
+		t.Fatalf("WriteToUDP(sentinel-after-reauth) error: %v", err)
+	}
+	select {
+	case got := <-sentCh:
+		if got.peer != peer1 || !bytes.Equal(got.payload, []byte("sentinel-after-reauth")) {
+			t.Fatalf("sendViaRelay received (%x, %q), want sentinel %q", got.peer[:4], got.payload, "sentinel-after-reauth")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sentinel packet in sendViaRelay")
+	}
+
+	// Closed bridge rejects EnsurePeerForVerifiedTable with net.ErrClosed.
+	if err := bridge.Close(); err != nil {
+		t.Fatalf("bridge.Close() error: %v", err)
+	}
+	if _, err := bridge.EnsurePeerForVerifiedTable(peer1); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("EnsurePeerForVerifiedTable(closed) error = %v, want %v", err, net.ErrClosed)
 	}
 }
