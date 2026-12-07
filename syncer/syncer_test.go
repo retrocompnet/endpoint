@@ -23,9 +23,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1708,5 +1710,235 @@ func TestSyncer_MonotonicLeaseDefeatsPi1970ClockSkew(t *testing.T) {
 				t.Errorf("OnLeaseExpired call count = %d, want 1", got)
 			}
 		})
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestSyncer_SelfRevocationPurgeAndReenrollment(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const leaseTTL = time.Hour
+	env := startTestCoord(t, leaseTTL)
+	dbPath := filepath.Join(t.TempDir(), "endpoint.db")
+	database := openEndpointDB(t, dbPath)
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("database.Close() error: %v", err)
+		}
+	})
+
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+	}
+
+	var (
+		logBuf          lockedBuffer
+		selfRevokeCalls atomic.Int32
+		appliedMu       sync.Mutex
+		lastAppliedKT   *rcnpb.KeyTable
+	)
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	s, err := syncer.New(syncer.Config{
+		Client:           env.client,
+		Verifier:         env.verifier,
+		Backend:          backend,
+		DB:               database,
+		SelfPubKey:       selfPub,
+		Now:              env.clock.Now,
+		Logger:           logger,
+		PSKApplyDebounce: 5 * time.Second,
+		OnSelfRevoked: func() {
+			selfRevokeCalls.Add(1)
+		},
+		OnKeyTableApplied: func(kt *rcnpb.KeyTable) {
+			appliedMu.Lock()
+			lastAppliedKT = proto.Clone(kt).(*rcnpb.KeyTable)
+			appliedMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("s.Close() error: %v", closeErr)
+		}
+	})
+
+	// 1. Normal sync where SelfPubKey IS present in KeyTable.Peers keeps remote peers.
+	selfMgmtIP := keytable.IPv4(10, 253, 0, 1)
+	peerMgmtIP := keytable.IPv4(10, 253, 0, 2)
+	if _, err := env.store.EnrollNode(1, selfPub, selfMgmtIP, nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(self=1) error: %v", err)
+	}
+	if _, err := env.store.EnrollNode(2, peerPub, peerMgmtIP, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}}, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(peer=2) error: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce(initial) error: %v", err)
+	}
+
+	if st := s.Status(); st.Epoch != 2 || st.PeerCount != 1 {
+		t.Fatalf("Status() after initial sync = %+v, want Epoch=2 PeerCount=1", st)
+	}
+	if _, ok := backend.PeerByKey(peerPub); !ok {
+		t.Fatal("backend missing remote peer after normal sync")
+	}
+
+	// Queue a debounced PSK update under the 5s debounce window before self-revocation.
+	var psk [32]byte
+	for i := range psk {
+		psk[i] = byte(0x70 + i)
+	}
+	if err := s.SetPeerPSK(peerPub, psk); err != nil {
+		t.Fatalf("SetPeerPSK(peer) error: %v", err)
+	}
+
+	// 2. Revoke self (node 1) -> SelfPubKey disappears from verified KeyTable.Peers.
+	// Must purge all remote peers immediately with 0ms debounce delay and PeerCount == 0.
+	revokedSKT, err := env.store.RevokeNode(1)
+	if err != nil {
+		t.Fatalf("RevokeNode(self=1) error: %v", err)
+	}
+	purgeBefore := backend.PurgeCount()
+	start := time.Now()
+	if err := s.ApplySignedTable(revokedSKT); err != nil {
+		t.Fatalf("ApplySignedTable(self revoked) error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Errorf("ApplySignedTable(self revoked) took %v, want immediate (<200ms) with 0ms debounce", elapsed)
+	}
+
+	if got := backend.Peers(); len(got) != 0 {
+		t.Fatalf("backend.Peers() after self revocation = %+v, want empty", got)
+	}
+	if got := backend.PurgeCount(); got != purgeBefore+1 {
+		t.Errorf("backend.PurgeCount() = %d, want %d", got, purgeBefore+1)
+	}
+	if st := s.Status(); st.Epoch != 3 || st.PeerCount != 0 || st.PSKPeerCount != 0 || st.LeaseExpired {
+		t.Errorf("Status() after self revocation = %+v, want Epoch=3 PeerCount=0 PSKPeerCount=0 LeaseExpired=false", st)
+	}
+	if got := database.GetKeyString(syncer.LastSeenEpochSettingKey); got != "3" {
+		t.Errorf("SQLite %s = %q, want %q", syncer.LastSeenEpochSettingKey, got, "3")
+	}
+	if got := selfRevokeCalls.Load(); got != 1 {
+		t.Errorf("OnSelfRevoked call count = %d, want 1", got)
+	}
+	if err := s.SetPeerPSK(peerPub, psk); !errors.Is(err, syncer.ErrPeerNotActive) {
+		t.Errorf("SetPeerPSK(after self revocation) error = %v, want %v", err, syncer.ErrPeerNotActive)
+	}
+	const wantWarn = "local endpoint revoked or absent from verified KeyTable; purging all WireGuard peers"
+	if gotLog := logBuf.String(); !strings.Contains(gotLog, wantWarn) {
+		t.Errorf("warning log = %q, want substring %q", gotLog, wantWarn)
+	}
+
+	// 3. Re-enrollment: a subsequent higher-epoch KeyTable restores SelfPubKey -> cleanly re-adds peers.
+	reenrolledKT := &rcnpb.KeyTable{
+		Epoch:         4,
+		IssuedAtUnix:  env.clock.Now().Unix(),
+		ExpiresAtUnix: env.clock.Now().Add(leaseTTL).Unix(),
+		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+		Peers: []*rcnpb.PeerRecord{
+			{
+				NodeId:      10,
+				WgPublicKey: selfPub[:],
+				MgmtIp:      &rcnpb.Ipv4Address{Address: selfMgmtIP},
+			},
+			{
+				NodeId:            2,
+				WgPublicKey:       peerPub[:],
+				MgmtIp:            &rcnpb.Ipv4Address{Address: peerMgmtIP},
+				UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}},
+				RelayRegion:       "us-west",
+			},
+		},
+	}
+	reenrolledSKT, err := env.signer.SignKeyTable(reenrolledKT)
+	if err != nil {
+		t.Fatalf("SignKeyTable(reenroll) error: %v", err)
+	}
+	if err := s.ApplySignedTable(reenrolledSKT); err != nil {
+		t.Fatalf("ApplySignedTable(reenroll) error: %v", err)
+	}
+	if st := s.Status(); st.Epoch != 4 || st.PeerCount != 1 {
+		t.Fatalf("Status() after re-enrollment = %+v, want Epoch=4 PeerCount=1", st)
+	}
+	if _, ok := backend.PeerByKey(peerPub); !ok {
+		t.Fatal("backend missing remote peer after re-enrollment")
+	}
+
+	// 4. Out-of-band CRDT self-revocation cert also purges all peers immediately (0ms delay),
+	// and subsequent KeyTables still containing SelfPubKey remain fail-closed with 0 peers.
+	if err := s.SetPeerPSK(peerPub, psk); err != nil {
+		t.Fatalf("SetPeerPSK(before CRDT self revoke) error: %v", err)
+	}
+	selfCert, err := crdt.SignRevocationCert(env.signer, selfPub, 5, env.clock.Now())
+	if err != nil {
+		t.Fatalf("SignRevocationCert(self) error: %v", err)
+	}
+	startCRDT := time.Now()
+	added, err := s.MergeRevocationCert(selfCert)
+	if err != nil || !added {
+		t.Fatalf("MergeRevocationCert(self) = (%v, %v), want (true, nil)", added, err)
+	}
+	if elapsed := time.Since(startCRDT); elapsed > 200*time.Millisecond {
+		t.Errorf("MergeRevocationCert(self) took %v, want immediate (<200ms)", elapsed)
+	}
+	if got := len(backend.Peers()); got != 0 {
+		t.Fatalf("backend.Peers() after CRDT self revocation = %d, want 0", got)
+	}
+	if st := s.Status(); st.PeerCount != 0 || st.PSKPeerCount != 0 {
+		t.Errorf("Status() after CRDT self revocation = %+v, want PeerCount=0 PSKPeerCount=0", st)
+	}
+	if got := selfRevokeCalls.Load(); got != 2 {
+		t.Errorf("OnSelfRevoked call count after CRDT self revocation = %d, want 2", got)
+	}
+
+	staleSelfKT := proto.Clone(reenrolledKT).(*rcnpb.KeyTable)
+	staleSelfKT.Epoch = 6
+	staleSelfSKT, err := env.signer.SignKeyTable(staleSelfKT)
+	if err != nil {
+		t.Fatalf("SignKeyTable(stale self epoch 6) error: %v", err)
+	}
+	if err := s.ApplySignedTable(staleSelfSKT); err != nil {
+		t.Fatalf("ApplySignedTable(stale self epoch 6) error: %v", err)
+	}
+	if got := len(backend.Peers()); got != 0 {
+		t.Fatalf("backend.Peers() after stale self table = %d, want 0", got)
+	}
+	if st := s.Status(); st.Epoch != 6 || st.PeerCount != 0 {
+		t.Errorf("Status() after stale self table = %+v, want Epoch=6 PeerCount=0", st)
+	}
+	appliedMu.Lock()
+	gotAppliedPeers := len(lastAppliedKT.GetPeers())
+	appliedMu.Unlock()
+	if gotAppliedPeers != 0 {
+		t.Errorf("OnKeyTableApplied received %d peers after CRDT self revocation, want 0", gotAppliedPeers)
 	}
 }

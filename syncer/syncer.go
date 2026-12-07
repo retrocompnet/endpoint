@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -134,7 +135,9 @@ type Config struct {
 	WatchdogInterval  time.Duration
 	OnKeyTableApplied func(kt *rcnpb.KeyTable)
 	OnLeaseExpired    func()
+	OnSelfRevoked     func()
 	EndpointOverride  func(peer wireguard.PeerConfig) []string
+	Logger            *slog.Logger
 	UseDeltaSync      bool
 	PSKApplyDebounce  time.Duration
 	LazyKeepalive     bool
@@ -157,7 +160,9 @@ type Syncer struct {
 	watchdogInterval  time.Duration
 	onKeyTableApplied func(kt *rcnpb.KeyTable)
 	onLeaseExpired    func()
+	onSelfRevoked     func()
 	endpointOverride  func(peer wireguard.PeerConfig) []string
+	logger            *slog.Logger
 	useDeltaSync      bool
 	pskApplyDebounce  time.Duration
 	lazyKeepalive     bool
@@ -245,6 +250,11 @@ func New(cfg Config) (*Syncer, error) {
 		backoffMax = backoffBase
 	}
 
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	var initialEpoch uint64
 	if cfg.DB != nil {
 		raw := strings.TrimSpace(cfg.DB.GetKeyString(LastSeenEpochSettingKey))
@@ -269,7 +279,9 @@ func New(cfg Config) (*Syncer, error) {
 		watchdogInterval:  watchdog,
 		onKeyTableApplied: cfg.OnKeyTableApplied,
 		onLeaseExpired:    cfg.OnLeaseExpired,
+		onSelfRevoked:     cfg.OnSelfRevoked,
 		endpointOverride:  cfg.EndpointOverride,
+		logger:            logger,
 		useDeltaSync:      cfg.UseDeltaSync,
 		pskApplyDebounce:  cfg.PSKApplyDebounce,
 		lazyKeepalive:     cfg.LazyKeepalive,
@@ -359,6 +371,10 @@ func (s *Syncer) applySignedDelta(ctx context.Context, sdelta *rcnpb.SignedKeyTa
 // applyVerifiedTableLocked finishes applying a verified KeyTable while s.applyMu
 // is held, and always unlocks s.applyMu before returning.
 func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTable, isDelta bool) error {
+	if !s.isSelfAuthorized(kt) {
+		return s.purgeSelfRevokedLocked(kt, isDelta)
+	}
+
 	reconcileOpts := wireguard.ReconcileOptions{
 		LazyKeepalive: s.lazyKeepalive,
 	}
@@ -473,6 +489,104 @@ func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTabl
 	}
 
 	s.maybeAutoRegisterMLKEM(ctx, kt)
+
+	s.mu.Lock()
+	if kt.Epoch > s.notifiedEpoch {
+		s.notifiedEpoch = kt.Epoch
+		close(s.epochNotify)
+		s.epochNotify = make(chan struct{})
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Syncer) isSelfAuthorized(kt *rcnpb.KeyTable) bool {
+	if s.selfPubKey == ([32]byte{}) {
+		return true
+	}
+	if s.revocations != nil && s.revocations.IsRevoked(s.selfPubKey) {
+		return false
+	}
+	return findSelfPeer(kt, s.selfPubKey) != nil
+}
+
+// purgeSelfRevokedLocked handles a verified KeyTable from which the local
+// endpoint is absent or explicitly revoked. It fails closed with zero debounce
+// delay by purging all WireGuard peers, persisting the anti-rollback epoch,
+// zeroing peer PSKs, and notifying downstream consumers (e.g. pqdaemon).
+// Caller must hold s.applyMu; this method always unlocks s.applyMu before returning.
+func (s *Syncer) purgeSelfRevokedLocked(kt *rcnpb.KeyTable, isDelta bool) error {
+	s.logger.Warn("local endpoint revoked or absent from verified KeyTable; purging all WireGuard peers",
+		"epoch", kt.Epoch,
+	)
+
+	cancelDone := s.cancelDebounceLocked()
+
+	if err := s.backend.PurgeAllPeers(); err != nil {
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		if cancelDone != nil {
+			<-cancelDone
+		}
+		return fmt.Errorf("purge wireguard peers after self revocation: %w", err)
+	}
+
+	if s.db != nil {
+		if err := s.db.PutKey(LastSeenEpochSettingKey, strconv.FormatUint(kt.Epoch, 10)); err != nil {
+			s.setLastError(err)
+			s.applyMu.Unlock()
+			if cancelDone != nil {
+				<-cancelDone
+			}
+			return fmt.Errorf("persist %s: %w", LastSeenEpochSettingKey, err)
+		}
+	}
+
+	s.currentTable = proto.Clone(kt).(*rcnpb.KeyTable)
+	s.ensuredMgmtIP = 0
+
+	acceptedMono := s.monoNow()
+	leaseDuration := clampLeaseDuration(kt.IssuedAtUnix, kt.ExpiresAtUnix)
+
+	s.mu.Lock()
+	for pub := range s.peerPSKs {
+		s.peerPSKs[pub] = [32]byte{}
+		delete(s.peerPSKs, pub)
+	}
+	clear(s.activePeers)
+	s.lastSeenEpoch = kt.Epoch
+	s.expiresAt = time.Unix(kt.ExpiresAtUnix, 0).UTC()
+	s.acceptedMono = acceptedMono
+	s.leaseDuration = leaseDuration
+	s.leaseExpired = false
+	s.lastErr = ""
+	s.basePeers = nil
+	s.peers = nil
+	if isDelta {
+		s.deltasApplied++
+	} else {
+		s.fullTablesApplied++
+	}
+	s.mu.Unlock()
+
+	s.applyMu.Unlock()
+
+	if cancelDone != nil {
+		<-cancelDone
+	}
+
+	if s.onSelfRevoked != nil {
+		s.onSelfRevoked()
+	}
+	if s.onKeyTableApplied != nil {
+		notifyKT := kt
+		if s.revocations != nil && s.revocations.IsRevoked(s.selfPubKey) {
+			purgedKT := proto.Clone(kt).(*rcnpb.KeyTable)
+			purgedKT.Peers = nil
+			notifyKT = purgedKT
+		}
+		s.onKeyTableApplied(notifyKT)
+	}
 
 	s.mu.Lock()
 	if kt.Epoch > s.notifiedEpoch {
@@ -871,7 +985,7 @@ func (s *Syncer) MergeRevocationCert(cert *crdt.RevocationCertificate) (bool, er
 		return false, err
 	}
 
-	cancelDone, applyErr := s.purgeRevokedPeersLocked()
+	cancelDone, selfRevoked, applyErr := s.purgeRevokedPeersLocked()
 	s.applyMu.Unlock()
 
 	if cancelDone != nil {
@@ -879,6 +993,9 @@ func (s *Syncer) MergeRevocationCert(cert *crdt.RevocationCertificate) (bool, er
 	}
 	if applyErr != nil {
 		return added, applyErr
+	}
+	if selfRevoked && s.onSelfRevoked != nil {
+		s.onSelfRevoked()
 	}
 	return added, nil
 }
@@ -897,7 +1014,7 @@ func (s *Syncer) MergeRevocationGSet(other *crdt.RevocationGSet) (int, error) {
 		return 0, err
 	}
 
-	cancelDone, applyErr := s.purgeRevokedPeersLocked()
+	cancelDone, selfRevoked, applyErr := s.purgeRevokedPeersLocked()
 	s.applyMu.Unlock()
 
 	if cancelDone != nil {
@@ -905,6 +1022,9 @@ func (s *Syncer) MergeRevocationGSet(other *crdt.RevocationGSet) (int, error) {
 	}
 	if applyErr != nil {
 		return added, applyErr
+	}
+	if selfRevoked && s.onSelfRevoked != nil {
+		s.onSelfRevoked()
 	}
 	return added, nil
 }
@@ -923,9 +1043,41 @@ func (s *Syncer) filterRevokedPeers(peers []wireguard.PeerConfig) []wireguard.Pe
 	return filtered
 }
 
-func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, error) {
+func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, bool, error) {
 	if s.revocations == nil || s.revocations.Len() == 0 {
-		return nil, nil
+		return nil, false, nil
+	}
+
+	if s.selfPubKey != ([32]byte{}) && s.revocations.IsRevoked(s.selfPubKey) {
+		s.mu.RLock()
+		hasState := len(s.basePeers) > 0 || len(s.peers) > 0 || len(s.peerPSKs) > 0
+		epoch := s.lastSeenEpoch
+		s.mu.RUnlock()
+
+		if !hasState {
+			return nil, true, nil
+		}
+
+		s.logger.Warn("local endpoint revoked or absent from verified KeyTable; purging all WireGuard peers",
+			"epoch", epoch,
+		)
+		cancelDone := s.cancelDebounceLocked()
+		if err := s.backend.PurgeAllPeers(); err != nil {
+			s.setLastError(err)
+			return cancelDone, false, fmt.Errorf("purge wireguard peers after self revocation: %w", err)
+		}
+
+		s.ensuredMgmtIP = 0
+		s.mu.Lock()
+		for pub := range s.peerPSKs {
+			s.peerPSKs[pub] = [32]byte{}
+			delete(s.peerPSKs, pub)
+		}
+		clear(s.activePeers)
+		s.basePeers = nil
+		s.peers = nil
+		s.mu.Unlock()
+		return cancelDone, true, nil
 	}
 
 	s.mu.RLock()
@@ -954,7 +1106,7 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, error) {
 	}
 	if !hasRevoked {
 		s.mu.RUnlock()
-		return nil, nil
+		return nil, false, nil
 	}
 	remainingBase := s.filterRevokedPeers(wireguard.ClonePeerConfigs(s.basePeers))
 	s.mu.RUnlock()
@@ -967,7 +1119,7 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, error) {
 
 	if err := s.backend.ApplyPeers(effectivePeers); err != nil {
 		s.setLastError(err)
-		return cancelDone, fmt.Errorf("apply wireguard peers after revocation: %w", err)
+		return cancelDone, false, fmt.Errorf("apply wireguard peers after revocation: %w", err)
 	}
 
 	s.mu.Lock()
@@ -985,7 +1137,7 @@ func (s *Syncer) purgeRevokedPeersLocked() (chan struct{}, error) {
 	s.basePeers = wireguard.ClonePeerConfigs(remainingBase)
 	s.peers = wireguard.ClonePeerConfigs(effectivePeers)
 	s.mu.Unlock()
-	return cancelDone, nil
+	return cancelDone, false, nil
 }
 
 // clampLeaseDuration computes the nominal lease duration [issuedAtUnix, expiresAtUnix]

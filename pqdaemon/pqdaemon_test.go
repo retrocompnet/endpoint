@@ -1305,3 +1305,196 @@ func TestDaemon_StaggeredRotationDistribution(t *testing.T) {
 		t.Errorf("RotateOnce() = %d, want %d", n, numRemotePeers)
 	}
 }
+
+func TestDaemon_SelfAbsentFromKeyTablePurgesPeers(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock()
+	peerA := makePeerFixture(t, 1, 10, 1, "198.51.100.1", 51820)
+	peerB := makePeerFixture(t, 2, 20, 2, "198.51.100.2", 51820)
+
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub: peerA.wgPub,
+		SelfMLKEM: peerA.kp,
+		Now:       clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub: peerB.wgPub,
+		SelfMLKEM: peerB.kp,
+		Now:       clk.Now,
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	kt := buildKeyTable(1, peerA.record(), peerB.record())
+	if err := dA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(1) error: %v", err)
+	}
+	if err := dB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dB.UpdateKeyTable(1) error: %v", err)
+	}
+
+	initPkt, _, err := dA.InitiatePeer(peerB.wgPub)
+	if err != nil {
+		t.Fatalf("dA.InitiatePeer(B) error: %v", err)
+	}
+	respPkt, err := dB.HandlePacket(initPkt, nil)
+	if err != nil {
+		t.Fatalf("dB.HandlePacket(init) error: %v", err)
+	}
+	if _, err := dA.HandlePacket(respPkt, nil); err != nil {
+		t.Fatalf("dA.HandlePacket(resp) error: %v", err)
+	}
+	if got := dA.PSKCount(); got != 1 {
+		t.Fatalf("dA.PSKCount() before self-revocation = %d, want 1", got)
+	}
+
+	// Self (peer A) disappears from epoch 2 KeyTable -> dA must purge all peers & PSKs.
+	ktSelfRevoked := buildKeyTable(2, peerB.record())
+	if err := dA.UpdateKeyTable(ktSelfRevoked); err != nil {
+		t.Fatalf("dA.UpdateKeyTable(self revoked) error: %v", err)
+	}
+	if got := dA.PSKCount(); got != 0 {
+		t.Errorf("dA.PSKCount() after self-revocation = %d, want 0", got)
+	}
+	if _, _, err := dA.InitiatePeer(peerB.wgPub); !errors.Is(err, pqdaemon.ErrUnknownPeer) {
+		t.Errorf("dA.InitiatePeer(after self-revocation) error = %v, want %v", err, pqdaemon.ErrUnknownPeer)
+	}
+}
+
+func TestDaemon_StaggeredImmediateInitialHandshake(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	connA, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(A) error: %v", err)
+	}
+	defer func() {
+		if closeErr := connA.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("connA.Close() error: %v", closeErr)
+		}
+	}()
+
+	connB, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket(B) error: %v", err)
+	}
+	defer func() {
+		if closeErr := connB.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("connB.Close() error: %v", closeErr)
+		}
+	}()
+
+	addrA := connA.LocalAddr().(*net.UDPAddr)
+	addrB := connB.LocalAddr().(*net.UDPAddr)
+
+	// peerA.wgPub < peerB.wgPub so A is the deterministic initiator.
+	peerA := makePeerFixture(t, 1, 1, 1, "127.0.0.1", uint32(addrA.Port))
+	peerB := makePeerFixture(t, 2, 2, 2, "127.0.0.1", uint32(addrB.Port))
+
+	underlayResolver := func(peer *rcnpb.PeerRecord) string {
+		if peer == nil || len(peer.UnderlayEndpoints) == 0 {
+			return ""
+		}
+		ep := peer.UnderlayEndpoints[0]
+		return net.JoinHostPort(ep.Host, strconv.FormatUint(uint64(ep.Port), 10))
+	}
+
+	const (
+		rotateInterval = 2 * time.Minute
+		jitterFrac     = 0.15
+	)
+	dA, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:              peerA.wgPub,
+		SelfMLKEM:              peerA.kp,
+		RotateInterval:         rotateInterval,
+		StaggeredRotation:      true,
+		RotationJitterFraction: jitterFrac,
+		AddrResolver:           underlayResolver,
+	})
+	if err != nil {
+		t.Fatalf("New(A) error: %v", err)
+	}
+	dB, err := pqdaemon.New(pqdaemon.Config{
+		SelfWGPub:              peerB.wgPub,
+		SelfMLKEM:              peerB.kp,
+		RotateInterval:         rotateInterval,
+		StaggeredRotation:      true,
+		RotationJitterFraction: jitterFrac,
+		AddrResolver:           underlayResolver,
+	})
+	if err != nil {
+		t.Fatalf("New(B) error: %v", err)
+	}
+
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = dA.Serve(serveCtx, connA) // Exits with context.Canceled on serveCancel.
+	}()
+	go func() {
+		defer wg.Done()
+		_ = dB.Serve(serveCtx, connB) // Exits with context.Canceled on serveCancel.
+	}()
+	defer func() {
+		serveCancel()
+		wg.Wait()
+	}()
+
+	// Discover peers while staggered mode is active with a 2-minute rotateInterval.
+	kt := buildKeyTable(1, peerA.record(), peerB.record())
+	if err := dB.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dB.UpdateKeyTable() error: %v", err)
+	}
+	start := time.Now()
+	if err := dA.UpdateKeyTable(kt); err != nil {
+		t.Fatalf("dA.UpdateKeyTable() error: %v", err)
+	}
+
+	deadline := start.Add(2 * time.Second)
+	var elapsed time.Duration
+	for time.Now().Before(deadline) {
+		pskA, okA := dA.PSK(peerB.wgPub)
+		pskB, okB := dB.PSK(peerA.wgPub)
+		if okA && okB && pskA != ([pqpsk.PSKSize]byte{}) && pskA == pskB {
+			elapsed = time.Since(start)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if elapsed == 0 {
+		t.Fatalf("timed out waiting for immediate initial ML-KEM-1024 PSK handshake under 2m staggered mode (statsA=%+v statsB=%+v)",
+			dA.Stats(), dB.Stats())
+	}
+	if elapsed > time.Second {
+		t.Errorf("initial ML-KEM-1024 PSK handshake took %v, want immediate (<1s)", elapsed)
+	}
+
+	// Subsequent periodic rotation must still respect rotateInterval (+/- jitterFrac).
+	nextRot, ok := dA.NextRotateAt(peerB.wgPub)
+	if !ok {
+		t.Fatal("dA.NextRotateAt(B) = false, want true")
+	}
+	minNext := time.Duration(float64(rotateInterval)*(1.0-jitterFrac)) - 5*time.Second
+	maxNext := time.Duration(float64(rotateInterval)*(1.0+jitterFrac)) + 5*time.Second
+	untilNext := time.Until(nextRot)
+	if untilNext < minNext || untilNext > maxNext {
+		t.Errorf("subsequent NextRotateAt delta = %v, want in [%v, %v]", untilNext, minNext, maxNext)
+	}
+
+	// Verify no spurious immediate re-rotation fires after the initial PSK is established.
+	rotAfterInit := dA.Stats().RotationsCompleted
+	time.Sleep(250 * time.Millisecond)
+	if got := dA.Stats().RotationsCompleted; got != rotAfterInit {
+		t.Errorf("RotationsCompleted increased from %d to %d within 250ms under 2m rotateInterval", rotAfterInit, got)
+	}
+}

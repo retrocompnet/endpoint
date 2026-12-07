@@ -247,7 +247,10 @@ var _ Backend = (*MemoryBackend)(nil)
 
 // MemoryBackend is a concurrency-safe in-memory Backend implementation backed
 // by real crypto/ecdh X25519 key generation. The zero value is ready for use.
+// When constructed via NewPersistentMemoryBackend with a non-nil database,
+// EnsureKeyPair persists and reloads the local X25519 keypair across restarts.
 type MemoryBackend struct {
+	db                   *db.Database
 	mu                   sync.RWMutex
 	hasKey               bool
 	privKey              *ecdh.PrivateKey
@@ -259,19 +262,38 @@ type MemoryBackend struct {
 	ensureInterfaceCount int
 }
 
-// NewMemoryBackend returns an initialized MemoryBackend.
+// NewMemoryBackend returns an initialized pure in-memory MemoryBackend.
 func NewMemoryBackend() *MemoryBackend {
 	return &MemoryBackend{}
 }
 
-// EnsureKeyPair generates a real X25519 keypair on first call and returns the
-// cached 32-byte public key on subsequent calls.
+// NewPersistentMemoryBackend returns a MemoryBackend that persists its local
+// X25519 keypair in database under PrivateKeySettingKey and PublicKeySettingKey
+// so restarts retain their WireGuard identity. If database is nil, it behaves
+// identically to NewMemoryBackend.
+func NewPersistentMemoryBackend(database *db.Database) *MemoryBackend {
+	return &MemoryBackend{db: database}
+}
+
+// EnsureKeyPair loads or generates a real X25519 keypair on first call and
+// returns the cached 32-byte public key on subsequent calls. When backed by a
+// database, the keypair is persisted under wg0.private_key and wg0.public_key.
 func (b *MemoryBackend) EnsureKeyPair() ([32]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if b.hasKey {
 		return b.pubKey, nil
+	}
+	if b.db != nil {
+		priv, _, pub, err := ensureKeyPairInDB(b.db)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		b.privKey = priv
+		b.pubKey = pub
+		b.hasKey = true
+		return pub, nil
 	}
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -472,43 +494,48 @@ func (b *WGCommandBackend) EnsureKeyPair() ([32]byte, error) {
 }
 
 func (b *WGCommandBackend) ensureKeyPairLocked() (string, [32]byte, error) {
-	privB64 := strings.TrimSpace(b.db.GetKeyString(PrivateKeySettingKey))
+	_, privB64, pub, err := ensureKeyPairInDB(b.db)
+	return privB64, pub, err
+}
+
+func ensureKeyPairInDB(database *db.Database) (*ecdh.PrivateKey, string, [32]byte, error) {
+	privB64 := strings.TrimSpace(database.GetKeyString(PrivateKeySettingKey))
 	if privB64 != "" {
 		privBytes, err := base64.StdEncoding.DecodeString(privB64)
 		if err != nil {
-			return "", [32]byte{}, fmt.Errorf("decode stored private key: %w", err)
+			return nil, "", [32]byte{}, fmt.Errorf("decode stored private key: %w", err)
 		}
 		priv, err := ecdh.X25519().NewPrivateKey(privBytes)
 		if err != nil {
-			return "", [32]byte{}, fmt.Errorf("parse stored X25519 private key: %w", err)
+			return nil, "", [32]byte{}, fmt.Errorf("parse stored X25519 private key: %w", err)
 		}
 		var pub [32]byte
 		copy(pub[:], priv.PublicKey().Bytes())
 		wantPubB64 := base64.StdEncoding.EncodeToString(pub[:])
-		if strings.TrimSpace(b.db.GetKeyString(PublicKeySettingKey)) != wantPubB64 {
-			if err := b.db.PutKey(PublicKeySettingKey, wantPubB64); err != nil {
-				return "", [32]byte{}, fmt.Errorf("persist public key: %w", err)
+		if strings.TrimSpace(database.GetKeyString(PublicKeySettingKey)) != wantPubB64 {
+			if err := database.PutKey(PublicKeySettingKey, wantPubB64); err != nil {
+				return nil, "", [32]byte{}, fmt.Errorf("persist public key: %w", err)
 			}
 		}
-		return privB64, pub, nil
+		return priv, privB64, pub, nil
 	}
 
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
-		return "", [32]byte{}, fmt.Errorf("generate X25519 keypair: %w", err)
+		return nil, "", [32]byte{}, fmt.Errorf("generate X25519 keypair: %w", err)
 	}
 	var pub [32]byte
 	copy(pub[:], priv.PublicKey().Bytes())
 
 	privB64 = base64.StdEncoding.EncodeToString(priv.Bytes())
 	pubB64 := base64.StdEncoding.EncodeToString(pub[:])
-	if err := b.db.PutKey(PrivateKeySettingKey, privB64); err != nil {
-		return "", [32]byte{}, fmt.Errorf("persist private key: %w", err)
+	if err := database.PutKey(PrivateKeySettingKey, privB64); err != nil {
+		return nil, "", [32]byte{}, fmt.Errorf("persist private key: %w", err)
 	}
-	if err := b.db.PutKey(PublicKeySettingKey, pubB64); err != nil {
-		return "", [32]byte{}, fmt.Errorf("persist public key: %w", err)
+	if err := database.PutKey(PublicKeySettingKey, pubB64); err != nil {
+		return nil, "", [32]byte{}, fmt.Errorf("persist public key: %w", err)
 	}
-	return privB64, pub, nil
+	return priv, privB64, pub, nil
 }
 
 // ApplyPeers renders a `wg syncconf` INI configuration for peers and applies it

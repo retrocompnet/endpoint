@@ -1912,3 +1912,69 @@ func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
 		}
 	})
 }
+
+func TestRunMockBackendsPersistsWireGuardIdentityAcrossRestart(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	runOnceAndReadPubKey := func() string {
+		t.Helper()
+
+		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(probe) error: %v", err)
+		}
+		httpAddr := probeLis.Addr().String()
+		if err := probeLis.Close(); err != nil {
+			t.Fatalf("probeLis.Close() error: %v", err)
+		}
+
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- run(runCtx, logger, endpointConfig{
+				listen:          httpAddr,
+				dataPath:        dataDir,
+				useMockBackends: true,
+			})
+		}()
+
+		client := &http.Client{Timeout: time.Second}
+		deadline := time.Now().Add(5 * time.Second)
+		var pubKey string
+		for time.Now().Before(deadline) {
+			resp, reqErr := client.Get("http://" + httpAddr + "/api/v1/status")
+			if reqErr == nil {
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close() // Best-effort close during readiness poll.
+				if readErr == nil && resp.StatusCode == http.StatusOK {
+					var st struct {
+						PublicKey string `json:"PublicKey"`
+					}
+					if jsonErr := json.Unmarshal(body, &st); jsonErr == nil && st.PublicKey != "" {
+						pubKey = st.PublicKey
+						break
+					}
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		cancelRun()
+		if err := <-runErrCh; err != nil {
+			t.Fatalf("run() exited with error: %v", err)
+		}
+		if len(pubKey) != 44 {
+			t.Fatalf("PublicKey len = %d (%q), want 44", len(pubKey), pubKey)
+		}
+		return pubKey
+	}
+
+	firstPub := runOnceAndReadPubKey()
+	secondPub := runOnceAndReadPubKey()
+	if secondPub != firstPub {
+		t.Fatalf("--use-mock-backends restart changed WireGuard public key: got %q, want %q", secondPub, firstPub)
+	}
+}

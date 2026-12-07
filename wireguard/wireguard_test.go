@@ -972,3 +972,77 @@ func TestReconcileWithOptions_LazyAndEagerKeepalive(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryBackend_PersistentKeyPair(t *testing.T) {
+	t.Parallel()
+
+	// Pure in-memory backends stay isolated and generate distinct keypairs.
+	mem1 := NewMemoryBackend()
+	mem2 := NewMemoryBackend()
+	ephemeralPub1, err := mem1.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("mem1.EnsureKeyPair() error: %v", err)
+	}
+	ephemeralPub2, err := mem2.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("mem2.EnsureKeyPair() error: %v", err)
+	}
+	if ephemeralPub1 == ephemeralPub2 {
+		t.Fatal("two pure in-memory MemoryBackends unexpectedly generated identical keys")
+	}
+
+	// Nil database falls back cleanly to pure in-memory behavior.
+	nilDBBackend := NewPersistentMemoryBackend(nil)
+	if nilPub, err := nilDBBackend.EnsureKeyPair(); err != nil || nilPub == ([32]byte{}) {
+		t.Fatalf("NewPersistentMemoryBackend(nil).EnsureKeyPair() = (%x, %v), want non-zero key and nil error", nilPub, err)
+	}
+
+	// Persistent MemoryBackend stores X25519 keys in endpoint.db and reloads
+	// the exact same identity after closing and reopening the database.
+	dbPath := filepath.Join(t.TempDir(), "endpoint.db")
+	db1, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New(1) error: %v", err)
+	}
+
+	b1 := NewPersistentMemoryBackend(db1)
+	pub1, err := b1.EnsureKeyPair()
+	if err != nil {
+		_ = db1.Close() // Best-effort cleanup on setup failure.
+		t.Fatalf("b1.EnsureKeyPair() error: %v", err)
+	}
+	if _, err := ecdh.X25519().NewPublicKey(pub1[:]); err != nil {
+		_ = db1.Close() // Best-effort cleanup on setup failure.
+		t.Fatalf("b1.EnsureKeyPair() returned invalid X25519 key: %v", err)
+	}
+	if got := db1.GetKeyString(PublicKeySettingKey); got != base64.StdEncoding.EncodeToString(pub1[:]) {
+		_ = db1.Close() // Best-effort cleanup on setup failure.
+		t.Fatalf("SQLite %s = %q, want %q", PublicKeySettingKey, got, base64.StdEncoding.EncodeToString(pub1[:]))
+	}
+	if got := db1.GetKeyString(PrivateKeySettingKey); len(got) != 44 {
+		_ = db1.Close() // Best-effort cleanup on setup failure.
+		t.Fatalf("SQLite %s len = %d, want 44", PrivateKeySettingKey, len(got))
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("db1.Close() error: %v", err)
+	}
+
+	db2, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New(2) error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := db2.Close(); closeErr != nil {
+			t.Errorf("db2.Close() error: %v", closeErr)
+		}
+	})
+
+	b2 := NewPersistentMemoryBackend(db2)
+	pub2, err := b2.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("b2.EnsureKeyPair(restart) error: %v", err)
+	}
+	if pub2 != pub1 {
+		t.Fatalf("EnsureKeyPair(restart) = %x, want persisted %x", pub2, pub1)
+	}
+}

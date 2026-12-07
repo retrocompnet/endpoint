@@ -63,6 +63,10 @@ const (
 
 	readDeadlineInterval   = 50 * time.Millisecond
 	maxInitialRetryPeriod  = 100 * time.Millisecond
+	initialRetryBase       = 200 * time.Millisecond
+	maxInitialBackoff      = 10 * time.Second
+	maxInitialBatch        = 8
+	initialBurstStep       = 25 * time.Millisecond
 	staggeredAutoThreshold = time.Second
 	mlkemFetchTimeout      = 5 * time.Second
 	udpReadBufferSize      = MessageSize + 64
@@ -149,14 +153,16 @@ type Daemon struct {
 
 	rotateWake chan struct{}
 
-	mu           sync.RWMutex
-	currentEpoch uint64
-	peers        map[[keytable.WGKeySize]byte]*PeerTarget
-	psks         map[[keytable.WGKeySize]byte][pqpsk.PSKSize]byte
-	pending      map[[keytable.WGKeySize]byte]*pendingSession
-	mlkemCache   map[[keytable.WGKeySize]byte]cachedMLKEMKey
-	activeUntil  map[[keytable.WGKeySize]byte]time.Time
-	nextRotateAt map[[keytable.WGKeySize]byte]time.Time
+	mu             sync.RWMutex
+	currentEpoch   uint64
+	peers          map[[keytable.WGKeySize]byte]*PeerTarget
+	psks           map[[keytable.WGKeySize]byte][pqpsk.PSKSize]byte
+	pending        map[[keytable.WGKeySize]byte]*pendingSession
+	mlkemCache     map[[keytable.WGKeySize]byte]cachedMLKEMKey
+	activeUntil    map[[keytable.WGKeySize]byte]time.Time
+	nextRotateAt   map[[keytable.WGKeySize]byte]time.Time
+	initialNextAt  map[[keytable.WGKeySize]byte]time.Time
+	initialBackoff map[[keytable.WGKeySize]byte]time.Duration
 
 	initsSent          atomic.Uint64
 	initsHandled       atomic.Uint64
@@ -234,6 +240,8 @@ func New(cfg Config) (*Daemon, error) {
 		mlkemCache:             make(map[[keytable.WGKeySize]byte]cachedMLKEMKey),
 		activeUntil:            make(map[[keytable.WGKeySize]byte]time.Time),
 		nextRotateAt:           make(map[[keytable.WGKeySize]byte]time.Time),
+		initialNextAt:          make(map[[keytable.WGKeySize]byte]time.Time),
+		initialBackoff:         make(map[[keytable.WGKeySize]byte]time.Duration),
 	}, nil
 }
 
@@ -265,10 +273,12 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 	}
 
 	nextPeers := make(map[[keytable.WGKeySize]byte]*PeerTarget, len(kt.Peers))
+	selfPresent := false
 	for _, p := range kt.Peers {
 		var wgPub [keytable.WGKeySize]byte
 		copy(wgPub[:], p.WgPublicKey)
 		if wgPub == d.selfWGPub {
+			selfPresent = true
 			continue
 		}
 		if len(p.MlkemPubkeySha256) != pqpsk.CommitmentSize {
@@ -299,8 +309,12 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 			UDPAddr:         d.addrResolver(p),
 		}
 	}
+	if !selfPresent {
+		clear(nextPeers)
+	}
 
 	now := d.now()
+	wallNow := time.Now()
 	shouldWake := false
 	d.mu.Lock()
 	for wgPub, cached := range d.mlkemCache {
@@ -322,6 +336,13 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 		if d.staggeredRotation {
 			if !existed || prev.MLKEMCommitment != next.MLKEMCommitment {
 				d.nextRotateAt[wgPub] = now.Add(randomDurationIn(d.rotateInterval))
+				d.initialNextAt[wgPub] = wallNow
+				delete(d.initialBackoff, wgPub)
+			} else if prev.UDPAddr != next.UDPAddr {
+				if _, hasPSK := d.psks[wgPub]; !hasPSK {
+					d.initialNextAt[wgPub] = wallNow
+					delete(d.initialBackoff, wgPub)
+				}
 			}
 		}
 		if d.isPeerActiveLocked(wgPub, now) {
@@ -360,6 +381,16 @@ func (d *Daemon) UpdateKeyTable(kt *rcnpb.KeyTable) error {
 			delete(d.nextRotateAt, wgPub)
 		}
 	}
+	for wgPub := range d.initialNextAt {
+		if _, stillAuthorized := nextPeers[wgPub]; !stillAuthorized {
+			delete(d.initialNextAt, wgPub)
+		}
+	}
+	for wgPub := range d.initialBackoff {
+		if _, stillAuthorized := nextPeers[wgPub]; !stillAuthorized {
+			delete(d.initialBackoff, wgPub)
+		}
+	}
 
 	d.currentEpoch = kt.Epoch
 	d.peers = nextPeers
@@ -392,6 +423,8 @@ func (d *Daemon) PurgeAll() {
 	d.mlkemCache = make(map[[keytable.WGKeySize]byte]cachedMLKEMKey)
 	d.activeUntil = make(map[[keytable.WGKeySize]byte]time.Time)
 	d.nextRotateAt = make(map[[keytable.WGKeySize]byte]time.Time)
+	d.initialNextAt = make(map[[keytable.WGKeySize]byte]time.Time)
+	d.initialBackoff = make(map[[keytable.WGKeySize]byte]time.Duration)
 	d.peers = make(map[[keytable.WGKeySize]byte]*PeerTarget)
 	d.currentEpoch = 0
 }
@@ -401,6 +434,7 @@ func (d *Daemon) PurgeAll() {
 // MarkPeerActive wakes the rotation loop so a handshake can start promptly.
 func (d *Daemon) MarkPeerActive(peerWGPub [keytable.WGKeySize]byte) {
 	now := d.now()
+	wallNow := time.Now()
 	shouldWake := false
 
 	d.mu.Lock()
@@ -409,6 +443,8 @@ func (d *Daemon) MarkPeerActive(peerWGPub [keytable.WGKeySize]byte) {
 		if _, hasPSK := d.psks[peerWGPub]; !hasPSK {
 			if d.staggeredRotation {
 				d.nextRotateAt[peerWGPub] = now
+				d.initialNextAt[peerWGPub] = wallNow
+				delete(d.initialBackoff, peerWGPub)
 			}
 			shouldWake = true
 		}
@@ -588,6 +624,8 @@ func (d *Daemon) handleInit(
 		return nil, ErrUnknownPeer
 	}
 	d.psks[msg.SenderWGPub] = psk
+	delete(d.initialNextAt, msg.SenderWGPub)
+	delete(d.initialBackoff, msg.SenderWGPub)
 	d.mu.Unlock()
 
 	d.initsHandled.Add(1)
@@ -649,7 +687,15 @@ func (d *Daemon) handleResp(msg *Message, selfID, peerID pqpsk.PeerIdentity) err
 		d.packetsDropped.Add(1)
 		return ErrUnknownPeer
 	}
+	_, hadPSK := d.psks[msg.SenderWGPub]
 	d.psks[msg.SenderWGPub] = psk
+	delete(d.initialNextAt, msg.SenderWGPub)
+	delete(d.initialBackoff, msg.SenderWGPub)
+	if !hadPSK && d.staggeredRotation {
+		// Schedule the first periodic rotation a full jittered rotateInterval
+		// after initial PSK establishment so we never double-rotate immediately.
+		d.nextRotateAt[msg.SenderWGPub] = now.Add(jitteredDuration(d.rotateInterval, d.rotationJitterFraction))
+	}
 	d.mu.Unlock()
 
 	d.respsHandled.Add(1)
@@ -799,6 +845,10 @@ func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK, onlyDue bool) 
 	}
 	d.mu.Unlock()
 
+	return d.sendInitTargets(conn, targets)
+}
+
+func (d *Daemon) sendInitTargets(conn net.PacketConn, targets [][keytable.WGKeySize]byte) int {
 	slices.SortFunc(targets, func(a, b [keytable.WGKeySize]byte) int {
 		return bytes.Compare(a[:], b[:])
 	})
@@ -831,6 +881,120 @@ func (d *Daemon) rotatePeers(conn net.PacketConn, onlyMissingPSK, onlyDue bool) 
 		sent++
 	}
 	return sent
+}
+
+// initiateInitialPeers immediately drives initial ML-KEM-1024 handshakes for
+// active initiator-eligible peers that do not yet have an established PSK,
+// bypassing the periodic staggered rotation slot while pacing large bursts and
+// backing off retries for unreachable peers.
+func (d *Daemon) initiateInitialPeers(conn net.PacketConn) int {
+	if conn == nil && d.sendPacket == nil {
+		return 0
+	}
+
+	now := d.now()
+	wallNow := time.Now()
+
+	d.mu.Lock()
+	due := make([][keytable.WGKeySize]byte, 0, len(d.peers))
+	for wgPub := range d.peers {
+		if bytes.Compare(d.selfWGPub[:], wgPub[:]) >= 0 {
+			continue
+		}
+		if !d.isPeerActiveLocked(wgPub, now) {
+			continue
+		}
+		if _, hasPSK := d.psks[wgPub]; hasPSK {
+			delete(d.initialNextAt, wgPub)
+			delete(d.initialBackoff, wgPub)
+			continue
+		}
+		dueAt, ok := d.initialNextAt[wgPub]
+		if ok && wallNow.Before(dueAt) {
+			continue
+		}
+		due = append(due, wgPub)
+	}
+
+	slices.SortFunc(due, func(a, b [keytable.WGKeySize]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+
+	if len(due) > maxInitialBatch {
+		for idx, wgPub := range due[maxInitialBatch:] {
+			chunk := 1 + idx/maxInitialBatch
+			d.initialNextAt[wgPub] = wallNow.Add(time.Duration(chunk) * initialBurstStep)
+		}
+		due = due[:maxInitialBatch]
+	}
+
+	maxBackoff := min(d.rotateInterval, maxInitialBackoff)
+	baseBackoff := min(d.rotateInterval, initialRetryBase)
+	for _, wgPub := range due {
+		backoff := d.initialBackoff[wgPub]
+		if backoff <= 0 {
+			backoff = baseBackoff
+		} else {
+			backoff = min(backoff*2, maxBackoff)
+		}
+		if backoff < time.Millisecond {
+			backoff = time.Millisecond
+		}
+		d.initialBackoff[wgPub] = backoff
+		d.initialNextAt[wgPub] = wallNow.Add(backoff)
+		// If this peer's random periodic stagger slot already arrived (e.g., 0ms
+		// offset), push it out so RotateDue on the same loop iteration does not
+		// send a duplicate Init datagram back-to-back.
+		if nextRot, ok := d.nextRotateAt[wgPub]; !ok || !nextRot.After(now) {
+			d.nextRotateAt[wgPub] = now.Add(jitteredDuration(d.rotateInterval, d.rotationJitterFraction))
+		}
+	}
+	d.mu.Unlock()
+
+	if len(due) == 0 {
+		return 0
+	}
+	return d.sendInitTargets(conn, due)
+}
+
+func (d *Daemon) nextInitialDelay() (time.Duration, bool) {
+	now := d.now()
+	wallNow := time.Now()
+
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var (
+		hasEarliest bool
+		earliest    time.Time
+	)
+	for wgPub := range d.peers {
+		if bytes.Compare(d.selfWGPub[:], wgPub[:]) >= 0 {
+			continue
+		}
+		if !d.isPeerActiveLocked(wgPub, now) {
+			continue
+		}
+		if _, hasPSK := d.psks[wgPub]; hasPSK {
+			continue
+		}
+		dueAt, ok := d.initialNextAt[wgPub]
+		if !ok {
+			return 0, true
+		}
+		if !hasEarliest || dueAt.Before(earliest) {
+			earliest = dueAt
+			hasEarliest = true
+		}
+	}
+	if !hasEarliest {
+		return 0, false
+	}
+	delay := earliest.Sub(wallNow)
+	if delay < time.Millisecond {
+		return time.Millisecond, true
+	}
+	return delay, true
 }
 
 // Serve runs the UDP receive loop and periodic PSK rotation loop on conn until
@@ -910,9 +1074,13 @@ func (d *Daemon) runRotator(ctx context.Context, conn net.PacketConn) {
 
 func (d *Daemon) runStaggeredRotator(ctx context.Context, conn net.PacketConn) {
 	for ctx.Err() == nil {
+		d.initiateInitialPeers(conn)
 		d.RotateDue(conn)
 
 		wait := d.nextStaggerDelay()
+		if initWait, hasInit := d.nextInitialDelay(); hasInit && initWait < wait {
+			wait = initWait
+		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

@@ -336,7 +336,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	case cfg.wgBackend != nil:
 		wgBackend = cfg.wgBackend
 	case cfg.useMockBackends:
-		wgBackend = wireguard.NewMemoryBackend()
+		wgBackend = wireguard.NewPersistentMemoryBackend(database)
 	default:
 		cmdBackend, initErr := wireguard.NewWGCommandBackend(wgIface, database)
 		if initErr != nil {
@@ -350,7 +350,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	if err != nil {
 		return fmt.Errorf("ensure wireguard keypair: %w", err)
 	}
-	if cfg.useMockBackends || cfg.wgBackend != nil {
+	if cfg.wgBackend != nil {
 		pubB64 := base64.StdEncoding.EncodeToString(selfPub[:])
 		if err := database.PutKey(wireguard.PublicKeySettingKey, pubB64); err != nil {
 			return fmt.Errorf("persist mock public key: %w", err)
@@ -494,6 +494,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			DB:               database,
 			SelfPubKey:       selfPub,
 			SelfMLKEM:        mlkemKP,
+			Logger:           logger,
 			UseDeltaSync:     cfg.deltaSync,
 			PSKApplyDebounce: cfg.wgSyncDebounce,
 			LazyKeepalive:    cfg.lazyKeepalive,
@@ -599,6 +600,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 				}
 			}
 			syncerCfg.OnLeaseExpired = func() {
+				pqd.PurgeAll()
+			}
+			syncerCfg.OnSelfRevoked = func() {
 				pqd.PurgeAll()
 			}
 		}
