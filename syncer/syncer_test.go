@@ -1867,16 +1867,16 @@ func TestSyncer_SelfRevocationPurgeAndReenrollment(t *testing.T) {
 		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
 		Peers: []*rcnpb.PeerRecord{
 			{
-				NodeId:      10,
-				WgPublicKey: selfPub[:],
-				MgmtIp:      &rcnpb.Ipv4Address{Address: selfMgmtIP},
-			},
-			{
 				NodeId:            2,
 				WgPublicKey:       peerPub[:],
 				MgmtIp:            &rcnpb.Ipv4Address{Address: peerMgmtIP},
 				UnderlayEndpoints: []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51820}},
 				RelayRegion:       "us-west",
+			},
+			{
+				NodeId:      10,
+				WgPublicKey: selfPub[:],
+				MgmtIp:      &rcnpb.Ipv4Address{Address: selfMgmtIP},
 			},
 		},
 	}
@@ -3751,12 +3751,36 @@ func (f *fakeUpdatesStream) Recv() (*rcnpb.KeyTableUpdate, error) {
 	return nil, context.Canceled
 }
 
+type chanUpdatesStream struct {
+	grpc.ClientStream
+	ctx context.Context
+	ch  <-chan *rcnpb.KeyTableUpdate
+}
+
+func (s *chanUpdatesStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *chanUpdatesStream) Recv() (*rcnpb.KeyTableUpdate, error) {
+	select {
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	case upd, ok := <-s.ch:
+		if !ok {
+			<-s.ctx.Done()
+			return nil, s.ctx.Err()
+		}
+		return upd, nil
+	}
+}
+
 type streamCtxCaptureClient struct {
 	rcnpb.CoordinationClient
-	mu         sync.Mutex
-	attempts   int
-	streamCtxs chan context.Context
-	reqEpochs  chan uint64
+	mu             sync.Mutex
+	attempts       int
+	firstUpdatesCh chan *rcnpb.KeyTableUpdate
+	streamCtxs     chan context.Context
+	reqEpochs      chan uint64
 }
 
 func (c *streamCtxCaptureClient) WatchKeyTableUpdates(ctx context.Context, in *rcnpb.SyncRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[rcnpb.KeyTableUpdate], error) {
@@ -3775,14 +3799,9 @@ func (c *streamCtxCaptureClient) WatchKeyTableUpdates(ctx context.Context, in *r
 	}
 
 	if attempt == 1 {
-		// Emit a delta when Syncer has no base table (currentTable == nil),
-		// causing watchOnceUpdates to return early on keytable.ErrNilKeyTable.
-		return &fakeUpdatesStream{
+		return &chanUpdatesStream{
 			ctx: ctx,
-			updates: []*rcnpb.KeyTableUpdate{
-				{Update: &rcnpb.KeyTableUpdate_Delta{Delta: &rcnpb.SignedKeyTableDelta{}}},
-			},
-			blockEnd: true,
+			ch:  c.firstUpdatesCh,
 		}, nil
 	}
 	return &fakeUpdatesStream{
@@ -3803,9 +3822,39 @@ func TestSyncer_WatchOnceUpdatesCancelsStreamContextOnEarlyReturn(t *testing.T) 
 	if err != nil {
 		t.Fatalf("EnsureKeyPair(self) error: %v", err)
 	}
+	peer2Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer2) error: %v", err)
+	}
+
+	snap1, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east")
+	if err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	snap2, err := env.store.EnrollNode(2, peer2Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west")
+	if err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	kt1, err := env.verifier.VerifySignedKeyTable(snap1, env.clock.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(snap1) error: %v", err)
+	}
+	kt2, err := env.verifier.VerifySignedKeyTable(snap2, env.clock.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(snap2) error: %v", err)
+	}
+	rawDelta, err := keytable.ComputeDelta(kt1, kt2)
+	if err != nil {
+		t.Fatalf("ComputeDelta() error: %v", err)
+	}
+	validSignedDelta, err := env.signer.SignKeyTableDelta(rawDelta)
+	if err != nil {
+		t.Fatalf("SignKeyTableDelta() error: %v", err)
+	}
 
 	captureClient := &streamCtxCaptureClient{
 		CoordinationClient: env.client,
+		firstUpdatesCh:     make(chan *rcnpb.KeyTableUpdate, 4),
 		streamCtxs:         make(chan context.Context, 8),
 		reqEpochs:          make(chan uint64, 8),
 	}
@@ -3825,6 +3874,19 @@ func TestSyncer_WatchOnceUpdatesCancelsStreamContextOnEarlyReturn(t *testing.T) 
 		t.Fatalf("syncer.New() error: %v", err)
 	}
 
+	// Direct check: an unsigned delta when currentTable == nil must fail with
+	// a signature/suite error and NEVER ErrNilKeyTable.
+	if err := s.ApplySignedDelta(&rcnpb.SignedKeyTableDelta{
+		CanonicalPayload: validSignedDelta.CanonicalPayload,
+		SuiteVersion:     rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+	}); !errors.Is(err, keytable.ErrInvalidSignatureSet) || errors.Is(err, keytable.ErrNilKeyTable) {
+		t.Fatalf("ApplySignedDelta(unsigned, base==nil) error = %v, want %v (not ErrNilKeyTable)", err, keytable.ErrInvalidSignatureSet)
+	}
+	// Direct check: a validly signed delta when currentTable == nil returns ErrNilKeyTable.
+	if err := s.ApplySignedDelta(validSignedDelta); !errors.Is(err, keytable.ErrNilKeyTable) {
+		t.Fatalf("ApplySignedDelta(validSigned, base==nil) error = %v, want %v", err, keytable.ErrNilKeyTable)
+	}
+
 	runCtx, runCancel := context.WithCancel(ctx)
 	runDone := make(chan struct{})
 	go func() {
@@ -3842,9 +3904,54 @@ func TestSyncer_WatchOnceUpdatesCancelsStreamContextOnEarlyReturn(t *testing.T) 
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for first WatchKeyTableUpdates call")
 	}
+	select {
+	case gotEpoch := <-captureClient.reqEpochs:
+		if gotEpoch != 0 {
+			t.Fatalf("first WatchKeyTableUpdates LastSeenEpoch = %d, want 0", gotEpoch)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first WatchKeyTableUpdates reqEpoch")
+	}
 
+	// (a) Emit an unsigned delta when Syncer has no base table (currentTable == nil).
+	// It must be rejected with a signature error and MUST NOT return ErrNilKeyTable,
+	// cancel the stream, or trigger a full-resync reconnect.
+	captureClient.firstUpdatesCh <- &rcnpb.KeyTableUpdate{
+		Update: &rcnpb.KeyTableUpdate_Delta{
+			Delta: &rcnpb.SignedKeyTableDelta{
+				CanonicalPayload: validSignedDelta.CanonicalPayload,
+				SuiteVersion:     rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			},
+		},
+	}
+
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if strings.Contains(s.Status().LastError, keytable.ErrInvalidSignatureSet.Error()) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if lastErr := s.Status().LastError; !strings.Contains(lastErr, keytable.ErrInvalidSignatureSet.Error()) || strings.Contains(lastErr, keytable.ErrNilKeyTable.Error()) {
+		t.Fatalf("Status().LastError after unsigned delta = %q, want %q (not ErrNilKeyTable)", lastErr, keytable.ErrInvalidSignatureSet.Error())
+	}
+	if firstStreamCtx.Err() != nil {
+		t.Fatalf("firstStreamCtx unexpectedly canceled after unsigned delta: %v", firstStreamCtx.Err())
+	}
+	select {
+	case <-captureClient.streamCtxs:
+		t.Fatal("unsigned delta unexpectedly triggered full-resync reconnect")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// (b) Emit a validly signed delta while currentTable == nil.
 	// watchOnceUpdates returns early on ErrNilKeyTable while runCtx is still
-	// alive; the per-attempt stream context must be canceled immediately.
+	// alive; the per-attempt stream context must be canceled immediately and
+	// Run must reconnect with LastSeenEpoch == 0 for a full resync.
+	captureClient.firstUpdatesCh <- &rcnpb.KeyTableUpdate{
+		Update: &rcnpb.KeyTableUpdate_Delta{Delta: validSignedDelta},
+	}
+
 	select {
 	case <-firstStreamCtx.Done():
 	case <-time.After(3 * time.Second):
@@ -3865,6 +3972,17 @@ func TestSyncer_WatchOnceUpdatesCancelsStreamContextOnEarlyReturn(t *testing.T) 
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for reconnect WatchKeyTableUpdates call")
+	}
+	select {
+	case gotEpoch := <-captureClient.reqEpochs:
+		if gotEpoch != 0 {
+			t.Fatalf("reconnect WatchKeyTableUpdates LastSeenEpoch = %d, want 0", gotEpoch)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect WatchKeyTableUpdates reqEpoch")
+	}
+	if lastErr := s.Status().LastError; !strings.Contains(lastErr, keytable.ErrNilKeyTable.Error()) {
+		t.Fatalf("Status().LastError after validly signed delta on nil base = %q, want %q", lastErr, keytable.ErrNilKeyTable.Error())
 	}
 }
 
@@ -6041,4 +6159,168 @@ func TestSyncer_OnApplyFailedCannotInterleaveBetweenEndpointOverrideAndCommit(t 
 			t.Fatalf("OnApplyFailed interleaved between applyEndpointOverrides and s.mu commit, pruning %d newly allocated peers", got)
 		}
 	})
+}
+
+type digestMismatchWatchClient struct {
+	rcnpb.CoordinationClient
+	mu           sync.Mutex
+	attempts     int
+	reqEpochs    chan uint64
+	streamCtxs   chan context.Context
+	firstUpdates []*rcnpb.KeyTableUpdate
+	resyncSnap   *rcnpb.SignedKeyTable
+}
+
+func (c *digestMismatchWatchClient) WatchKeyTableUpdates(ctx context.Context, in *rcnpb.SyncRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[rcnpb.KeyTableUpdate], error) {
+	c.mu.Lock()
+	c.attempts++
+	attempt := c.attempts
+	c.mu.Unlock()
+
+	c.streamCtxs <- ctx
+	c.reqEpochs <- in.GetLastSeenEpoch()
+
+	if attempt == 1 {
+		return &fakeUpdatesStream{
+			ctx:      ctx,
+			updates:  c.firstUpdates,
+			blockEnd: true,
+		}, nil
+	}
+	return &fakeUpdatesStream{
+		ctx: ctx,
+		updates: []*rcnpb.KeyTableUpdate{
+			{Update: &rcnpb.KeyTableUpdate_FullTable{FullTable: c.resyncSnap}},
+		},
+		blockEnd: true,
+	}, nil
+}
+
+func TestSyncer_DeltaDigestMismatchTriggersFullResync(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	env := startTestCoord(t, time.Hour)
+	backend := wireguard.NewMemoryBackend()
+	selfPub, err := backend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peer2Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer2) error: %v", err)
+	}
+	peer3Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer3) error: %v", err)
+	}
+
+	if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	snapEpoch2, err := env.store.EnrollNode(2, peer2Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west")
+	if err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	snapEpoch3, err := env.store.EnrollNode(3, peer3Pub, keytable.IPv4(10, 253, 0, 3), nil, "eu-central")
+	if err != nil {
+		t.Fatalf("EnrollNode(3) error: %v", err)
+	}
+
+	kt2, err := env.verifier.VerifySignedKeyTable(snapEpoch2, env.clock.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 2) error: %v", err)
+	}
+	kt3, err := env.verifier.VerifySignedKeyTable(snapEpoch3, env.clock.Now(), 2)
+	if err != nil {
+		t.Fatalf("VerifySignedKeyTable(epoch 3) error: %v", err)
+	}
+	badDelta, err := keytable.ComputeDelta(kt2, kt3)
+	if err != nil {
+		t.Fatalf("ComputeDelta(2->3) error: %v", err)
+	}
+	badDelta.FullTableSha384[0] ^= 0xff
+	badSignedDelta, err := env.signer.SignKeyTableDelta(badDelta)
+	if err != nil {
+		t.Fatalf("SignKeyTableDelta(bad digest) error: %v", err)
+	}
+
+	// Sanity check: the forged signed delta passes signature verification and
+	// fails specifically with ErrDeltaDigestMismatch.
+	if _, err := env.verifier.VerifyAndApplyDelta(kt2, badSignedDelta, env.clock.Now()); !errors.Is(err, keytable.ErrDeltaDigestMismatch) {
+		t.Fatalf("VerifyAndApplyDelta(bad digest) error = %v, want %v", err, keytable.ErrDeltaDigestMismatch)
+	}
+
+	client := &digestMismatchWatchClient{
+		CoordinationClient: env.client,
+		reqEpochs:          make(chan uint64, 8),
+		streamCtxs:         make(chan context.Context, 8),
+		firstUpdates: []*rcnpb.KeyTableUpdate{
+			{Update: &rcnpb.KeyTableUpdate_FullTable{FullTable: snapEpoch2}},
+			{Update: &rcnpb.KeyTableUpdate_Delta{Delta: badSignedDelta}},
+		},
+		resyncSnap: snapEpoch3,
+	}
+
+	s, err := syncer.New(syncer.Config{
+		Client:           client,
+		Verifier:         env.verifier,
+		Backend:          backend,
+		SelfPubKey:       selfPub,
+		Now:              env.clock.Now,
+		UseDeltaSync:     true,
+		WatchdogInterval: time.Hour,
+		BackoffBase:      5 * time.Millisecond,
+		BackoffMax:       15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("syncer.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("s.Close() error: %v", closeErr)
+		}
+	})
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = s.Run(runCtx) // Exits with context.Canceled on runCancel.
+	}()
+	defer func() {
+		runCancel()
+		<-runDone
+	}()
+
+	if err := s.WaitForEpoch(ctx, 3); err != nil {
+		t.Fatalf("WaitForEpoch(3) after ErrDeltaDigestMismatch error: %v", err)
+	}
+
+	firstEpoch := <-client.reqEpochs
+	secondEpoch := <-client.reqEpochs
+	if firstEpoch != 0 {
+		t.Errorf("first WatchKeyTableUpdates LastSeenEpoch = %d, want 0", firstEpoch)
+	}
+	if secondEpoch != 0 {
+		t.Errorf("reconnect WatchKeyTableUpdates LastSeenEpoch after ErrDeltaDigestMismatch = %d, want 0", secondEpoch)
+	}
+
+	firstStreamCtx := <-client.streamCtxs
+	select {
+	case <-firstStreamCtx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("first WatchKeyTableUpdates stream context was not canceled after ErrDeltaDigestMismatch")
+	}
+
+	st := s.Status()
+	if st.Epoch != 3 || st.FullTablesApplied != 2 || st.DeltasApplied != 0 {
+		t.Errorf("Status() after resync = (epoch=%d full=%d delta=%d), want (3, 2, 0)",
+			st.Epoch, st.FullTablesApplied, st.DeltasApplied)
+	}
+	if _, ok := backend.PeerByKey(peer3Pub); !ok {
+		t.Error("peer 3 not present in WireGuard backend after full snapshot resync")
+	}
 }

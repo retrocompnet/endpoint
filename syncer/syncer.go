@@ -1917,7 +1917,10 @@ func (s *Syncer) watchOnceUpdates(ctx context.Context, forceFullSync bool) (bool
 			return progressed, false, err
 		}
 		if err := s.applyUpdate(ctx, upd, true); err != nil {
-			if errors.Is(err, keytable.ErrNilKeyTable) || errors.Is(err, keytable.ErrDeltaBaseEpochMismatch) {
+			needFullSync := errors.Is(err, keytable.ErrNilKeyTable) ||
+				errors.Is(err, keytable.ErrDeltaBaseEpochMismatch) ||
+				errors.Is(err, keytable.ErrDeltaDigestMismatch)
+			if needFullSync {
 				// Reconnect with LastSeenEpoch=0 to request a full snapshot resync.
 				return progressed, true, err
 			}

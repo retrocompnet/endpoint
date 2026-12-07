@@ -111,11 +111,11 @@ func TestReconcile(t *testing.T) {
 		ExpiresAtUnix: 2000,
 		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
 		Peers: []*rcnpb.PeerRecord{
+			makePeer(10, keyA, mgmtA, nil, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"),
+			makePeer(20, keyB, mgmtB, []uint32{clientB1, clientB2}, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51821}}, "us-west"),
 			makePeer(30, keyC, mgmtC, nil, []*rcnpb.UnderlayEndpoint{
 				{Host: "2001:db8::3", Port: 51820},
 			}, "eu-central"),
-			makePeer(10, keyA, mgmtA, nil, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.1", Port: 51820}}, "us-east"),
-			makePeer(20, keyB, mgmtB, []uint32{clientB1, clientB2}, []*rcnpb.UnderlayEndpoint{{Host: "198.51.100.2", Port: 51821}}, "us-west"),
 		},
 	}
 
@@ -157,8 +157,8 @@ func TestReconcile(t *testing.T) {
 		ExpiresAtUnix: 2000,
 		SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
 		Peers: []*rcnpb.PeerRecord{
-			kt.Peers[0], // node 30
-			kt.Peers[1], // node 10 (self)
+			kt.Peers[0], // node 10 (self)
+			kt.Peers[2], // node 30
 		},
 	}
 	gotAfterRevoke, err := Reconcile(ktAfterRevoke, keyA)
@@ -219,6 +219,18 @@ func TestReconcile_InvalidKeyTables(t *testing.T) {
 				},
 			},
 			wantErr: keytable.ErrDuplicateWGKey,
+		},
+		{
+			name: "unsorted_peers",
+			kt: &rcnpb.KeyTable{
+				IssuedAtUnix:  1000,
+				ExpiresAtUnix: 2000,
+				Peers: []*rcnpb.PeerRecord{
+					makePeer(2, keyB, mgmtB, nil, nil, ""),
+					makePeer(1, keyA, mgmtA, nil, nil, ""),
+				},
+			},
+			wantErr: keytable.ErrUnsortedPeers,
 		},
 		{
 			name: "invalid_mgmt_ip_subnet",
@@ -287,9 +299,6 @@ func TestReconcile_GenerativeInvariants(t *testing.T) {
 			}
 			peers = append(peers, makePeer(nodeID, pk, mgmtIP, clientIPs, nil, "us-east"))
 		}
-
-		// Shuffle peer order to confirm deterministic sorting.
-		rng.Shuffle(len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
 
 		kt := &rcnpb.KeyTable{
 			Epoch:         uint64(iter + 1),
