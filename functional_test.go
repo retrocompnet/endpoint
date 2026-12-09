@@ -2024,8 +2024,8 @@ func TestRunSignedOTAWiring(t *testing.T) {
 		if got := readOSVersion(verFile); got != "v2.1.0" {
 			t.Errorf("readOSVersion(%q) = %q, want v2.1.0", verFile, got)
 		}
-		if got := readOSVersion(filepath.Join(t.TempDir(), "missing")); got != RcnEndpointVersion {
-			t.Errorf("readOSVersion(missing) = %q, want %q", got, RcnEndpointVersion)
+		if got := readOSVersion(filepath.Join(t.TempDir(), "missing")); got != endpointVersion() {
+			t.Errorf("readOSVersion(missing) = %q, want %q", got, endpointVersion())
 		}
 	})
 
@@ -3009,5 +3009,36 @@ func TestRunDoesNotConfirmBootWhenOTAPubFileMissingOrCorrupt(t *testing.T) {
 				t.Fatalf("uboot.dat state = %+v, want unchanged %+v (BootCounter must not be reset on startup error)", gotState, initState)
 			}
 		})
+	}
+}
+
+func TestResolveEndpointVersion(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "empty", raw: "", want: defaultEndpointVersion},
+		{name: "whitespace", raw: "   \t\n ", want: defaultEndpointVersion},
+		{name: "unstamped_placeholder", raw: "{STABLE_RCN_VERSION}", want: defaultEndpointVersion},
+		{name: "unstamped_placeholder_padded", raw: " {STABLE_RCN_VERSION} ", want: defaultEndpointVersion},
+		{name: "default_dev", raw: defaultEndpointVersion, want: defaultEndpointVersion},
+		{name: "release_tag", raw: "v0.1.0", want: "v0.1.0"},
+		{name: "release_tag_trimmed", raw: " v1.2.3-rc1\n", want: "v1.2.3-rc1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := resolveEndpointVersion(tc.raw); got != tc.want {
+				t.Errorf("resolveEndpointVersion(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	if got := endpointVersion(); got != defaultEndpointVersion && strings.HasPrefix(got, "{") {
+		t.Errorf("endpointVersion() = %q, must not expose raw stamping placeholder", got)
 	}
 }

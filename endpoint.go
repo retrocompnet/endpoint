@@ -110,12 +110,27 @@ var (
 )
 
 const (
-	// RcnEndpointVersion is the reported endpoint daemon version.
-	RcnEndpointVersion = "0.0.1"
+	defaultEndpointVersion = "0.0.1-dev"
 
 	httpShutdownTimeout   = 5 * time.Second
 	wgBridgePruneInterval = time.Minute
 )
+
+// RcnEndpointVersion is the reported endpoint daemon version.
+// Release builds stamp this via Bazel x_defs (-X).
+var RcnEndpointVersion = defaultEndpointVersion
+
+func resolveEndpointVersion(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.HasPrefix(v, "{") {
+		return defaultEndpointVersion
+	}
+	return v
+}
+
+func endpointVersion() string {
+	return resolveEndpointVersion(RcnEndpointVersion)
+}
 
 type endpointConfig struct {
 	listen           string
@@ -1240,7 +1255,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 	}()
 
 	logger.Info("RCN Endpoint HTTP server listening",
-		"version", RcnEndpointVersion,
+		"version", endpointVersion(),
 		"addr", lis.Addr().String(),
 		"use_mock_backends", cfg.useMockBackends,
 	)
@@ -1294,7 +1309,7 @@ func readOSVersion(path string) string {
 			}
 		}
 	}
-	return RcnEndpointVersion
+	return endpointVersion()
 }
 
 func triggerSystemReboot() error {
@@ -1492,7 +1507,7 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	logger.Info("RCN Endpoint starting", "version", RcnEndpointVersion)
+	logger.Info("RCN Endpoint starting", "version", endpointVersion())
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

@@ -66,6 +66,9 @@ go_binary(
         ":endpoint_lib",
     ],
     visibility = ["//visibility:public"],
+    x_defs = {
+        "retrocomp.network/endpoint.RcnEndpointVersion": "{STABLE_RCN_VERSION}",
+    },
 )
 
 filegroup(
