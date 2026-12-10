@@ -601,6 +601,7 @@ func TestMetricsHandler(t *testing.T) {
 			RelayedPacketsRecv: 9,
 		},
 	})
+	h.SetPQRegisteredPeersProvider(PQRegisteredPeersFunc(func() int { return 3 }))
 
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	rec := httptest.NewRecorder()
@@ -618,6 +619,7 @@ func TestMetricsHandler(t *testing.T) {
 		"rcn_sync_epoch 12",
 		"rcn_peer_count 3",
 		"rcn_pq_psk_peers 2",
+		"rcn_pq_registered_peers 3",
 		"rcn_lease_expired 0",
 		"rcn_coord_connected 1",
 		"rcn_nat_mapping_count 2",
@@ -631,7 +633,7 @@ func TestMetricsHandler(t *testing.T) {
 		}
 	}
 
-	// Lease expired state is reflected as 1.
+	// Lease expired state is reflected as 1 and zeroes rcn_pq_registered_peers fail-closed.
 	h.SetSyncStatusProvider(stubSyncStatusProvider{
 		status: syncer.SyncStatus{
 			Epoch:        12,
@@ -644,7 +646,7 @@ func TestMetricsHandler(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	body = rec.Body.String()
-	for _, want := range []string{"rcn_lease_expired 1", "rcn_coord_connected 0", "rcn_peer_count 0"} {
+	for _, want := range []string{"rcn_lease_expired 1", "rcn_coord_connected 0", "rcn_peer_count 0", "rcn_pq_registered_peers 0"} {
 		if !strings.Contains(body, want+"\n") {
 			t.Errorf("GET /metrics (expired) missing line %q in:\n%s", want, body)
 		}
@@ -656,6 +658,107 @@ func TestMetricsHandler(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("POST /metrics status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func TestMetricsHandler_PQRegisteredPeersGatingAndClamping(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		syncProvider   SyncStatusProvider
+		pqRegistered   int
+		wantPeerCount  string
+		wantRegistered string
+	}{
+		{
+			name: "self_revocation_race_zero_peers_forces_zero",
+			syncProvider: stubSyncStatusProvider{
+				status: syncer.SyncStatus{
+					Epoch:        15,
+					PeerCount:    0,
+					LeaseExpired: false,
+					Connected:    true,
+				},
+			},
+			pqRegistered:   3,
+			wantPeerCount:  "rcn_peer_count 0",
+			wantRegistered: "rcn_pq_registered_peers 0",
+		},
+		{
+			name: "clamps_registered_to_peer_count",
+			syncProvider: stubSyncStatusProvider{
+				status: syncer.SyncStatus{
+					Epoch:        16,
+					PeerCount:    2,
+					LeaseExpired: false,
+					Connected:    true,
+				},
+			},
+			pqRegistered:   5,
+			wantPeerCount:  "rcn_peer_count 2",
+			wantRegistered: "rcn_pq_registered_peers 2",
+		},
+		{
+			name: "clamps_negative_to_zero",
+			syncProvider: stubSyncStatusProvider{
+				status: syncer.SyncStatus{
+					Epoch:        17,
+					PeerCount:    2,
+					LeaseExpired: false,
+					Connected:    true,
+				},
+			},
+			pqRegistered:   -4,
+			wantPeerCount:  "rcn_peer_count 2",
+			wantRegistered: "rcn_pq_registered_peers 0",
+		},
+		{
+			name: "within_bounds_unchanged",
+			syncProvider: stubSyncStatusProvider{
+				status: syncer.SyncStatus{
+					Epoch:        18,
+					PeerCount:    4,
+					LeaseExpired: false,
+					Connected:    true,
+				},
+			},
+			pqRegistered:   2,
+			wantPeerCount:  "rcn_peer_count 4",
+			wantRegistered: "rcn_pq_registered_peers 2",
+		},
+		{
+			name:           "nil_sync_provider_negative_clamped_to_zero",
+			syncProvider:   nil,
+			pqRegistered:   -1,
+			wantPeerCount:  "rcn_peer_count 0",
+			wantRegistered: "rcn_pq_registered_peers 0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			database := openControllerTestDB(t)
+			h := NewMetricsHandler(database, tc.syncProvider)
+			h.SetPQRegisteredPeersProvider(PQRegisteredPeersFunc(func() int {
+				return tc.pqRegistered
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /metrics status = %d, want %d", rec.Code, http.StatusOK)
+			}
+			body := rec.Body.String()
+			for _, want := range []string{tc.wantPeerCount, tc.wantRegistered} {
+				if !strings.Contains(body, want+"\n") {
+					t.Errorf("GET /metrics missing %q in:\n%s", want, body)
+				}
+			}
+		})
 	}
 }
 
@@ -1357,6 +1460,7 @@ func TestMetricsHandler_AllocationStats(t *testing.T) {
 	}
 	body := rec.Body.String()
 	wantLines := []string{
+		"rcn_pq_registered_peers 0",
 		`rcn_allocation_pings_ok{ip="10.128.0.5"} 7`,
 		`rcn_allocation_pings_ok{ip="10.128.0.9"} 0`,
 		`rcn_allocation_pings_total{ip="10.128.0.5"} 10`,

@@ -42,6 +42,21 @@ type AllocationStatsProvider interface {
 	Snapshot() []probe.AllocationStats
 }
 
+// PQRegisteredPeersProvider returns the number of active remote peers in the
+// verified KeyTable that have a registered ML-KEM-1024 public key eligible for
+// PQ PSK negotiation.
+type PQRegisteredPeersProvider interface {
+	PQRegisteredPeers() int
+}
+
+// PQRegisteredPeersFunc adapts a plain function to PQRegisteredPeersProvider.
+type PQRegisteredPeersFunc func() int
+
+// PQRegisteredPeers invokes f.
+func (f PQRegisteredPeersFunc) PQRegisteredPeers() int {
+	return f()
+}
+
 // MetricsHandler exposes endpoint health, coordination sync, lease, and NAT
 // metrics in Prometheus/OpenMetrics text format at `/metrics`.
 type MetricsHandler struct {
@@ -51,6 +66,7 @@ type MetricsHandler struct {
 	syncProvider       SyncStatusProvider
 	traversalProvider  TraversalStatusProvider
 	allocStatsProvider AllocationStatsProvider
+	pqPeersProvider    PQRegisteredPeersProvider
 }
 
 // NewMetricsHandler constructs a MetricsHandler reading persisted state from
@@ -103,6 +119,20 @@ func (h *MetricsHandler) allocationStatsProvider() AllocationStatsProvider {
 	return h.allocStatsProvider
 }
 
+// SetPQRegisteredPeersProvider updates the optional PQRegisteredPeersProvider
+// queried by ServeHTTP for rcn_pq_registered_peers.
+func (h *MetricsHandler) SetPQRegisteredPeersProvider(p PQRegisteredPeersProvider) {
+	h.mu.Lock()
+	h.pqPeersProvider = p
+	h.mu.Unlock()
+}
+
+func (h *MetricsHandler) pqRegisteredPeersProvider() PQRegisteredPeersProvider {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.pqPeersProvider
+}
+
 func boolMetric(v bool) int {
 	if v {
 		return 1
@@ -122,6 +152,7 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		syncEpoch           uint64
 		peerCount           int
 		pqPSKPeers          int
+		pqRegisteredPeers   int
 		leaseExpired        int
 		coordConnected      int
 		natCount            int
@@ -130,8 +161,9 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relayedPacketsTotal uint64
 	)
 
-	if p := h.syncStatusProvider(); p != nil {
-		st := p.Status()
+	syncProvider := h.syncStatusProvider()
+	if syncProvider != nil {
+		st := syncProvider.Status()
 		syncEpoch = st.Epoch
 		peerCount = st.PeerCount
 		pqPSKPeers = st.PSKPeerCount
@@ -141,6 +173,18 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if raw := strings.TrimSpace(h.db.GetKeyString(syncer.LastSeenEpochSettingKey)); raw != "" {
 			if parsed, err := strconv.ParseUint(raw, 10, 64); err == nil {
 				syncEpoch = parsed
+			}
+		}
+	}
+
+	if pqp := h.pqRegisteredPeersProvider(); pqp != nil && leaseExpired == 0 {
+		if syncProvider == nil || peerCount > 0 {
+			pqRegisteredPeers = pqp.PQRegisteredPeers()
+			if pqRegisteredPeers < 0 {
+				pqRegisteredPeers = 0
+			}
+			if syncProvider != nil && pqRegisteredPeers > peerCount {
+				pqRegisteredPeers = peerCount
 			}
 		}
 	}
@@ -172,6 +216,9 @@ func (h *MetricsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(&buf, "# HELP rcn_pq_psk_peers Number of active remote WireGuard peers with negotiated post-quantum PresharedKeys.\n")
 	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_pq_psk_peers gauge\n")
 	_, _ = fmt.Fprintf(&buf, "rcn_pq_psk_peers %d\n", pqPSKPeers)
+	_, _ = fmt.Fprintf(&buf, "# HELP rcn_pq_registered_peers Number of active remote peers in the verified KeyTable with a registered ML-KEM-1024 public key eligible for PQ PSK negotiation.\n")
+	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_pq_registered_peers gauge\n")
+	_, _ = fmt.Fprintf(&buf, "rcn_pq_registered_peers %d\n", pqRegisteredPeers)
 	_, _ = fmt.Fprintf(&buf, "# HELP rcn_lease_expired Whether the active KeyTable lease has expired (1 = expired, 0 = valid).\n")
 	_, _ = fmt.Fprintf(&buf, "# TYPE rcn_lease_expired gauge\n")
 	_, _ = fmt.Fprintf(&buf, "rcn_lease_expired %d\n", leaseExpired)

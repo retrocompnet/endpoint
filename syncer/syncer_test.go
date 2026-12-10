@@ -6324,3 +6324,374 @@ func TestSyncer_DeltaDigestMismatchTriggersFullResync(t *testing.T) {
 		t.Error("peer 3 not present in WireGuard backend after full snapshot resync")
 	}
 }
+
+func TestSyncer_ExactExpiryBoundary(t *testing.T) {
+	t.Parallel()
+
+	const leaseTTL = 10 * time.Minute
+
+	signRawKT := func(t *testing.T, signer *keytable.SignerV1, kt *rcnpb.KeyTable) *rcnpb.SignedKeyTable {
+		t.Helper()
+		payload, err := proto.MarshalOptions{Deterministic: true}.Marshal(kt)
+		if err != nil {
+			t.Fatalf("Marshal(KeyTable) error: %v", err)
+		}
+		ecdsaSig, mldsaSig, err := signer.SignPayloadV1(keytable.V1DomainContext, payload)
+		if err != nil {
+			t.Fatalf("SignPayloadV1(KeyTable) error: %v", err)
+		}
+		return &rcnpb.SignedKeyTable{
+			CanonicalPayload: payload,
+			SuiteVersion:     rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+			Signatures: []*rcnpb.Signature{
+				{
+					Algorithm: rcnpb.SignatureAlgorithm_SIGNATURE_ALGORITHM_ECDSA_P384_SHA384,
+					KeyId:     signer.KeyID(),
+					Signature: ecdsaSig,
+				},
+				{
+					Algorithm: rcnpb.SignatureAlgorithm_SIGNATURE_ALGORITHM_ML_DSA_65,
+					KeyId:     signer.KeyID(),
+					Signature: mldsaSig,
+				},
+			},
+		}
+	}
+
+	t.Run("exact_expiry_accepted_and_expires_on_monotonic_1ns", func(t *testing.T) {
+		t.Parallel()
+
+		env := startTestCoord(t, leaseTTL)
+		backend := wireguard.NewMemoryBackend()
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), nil, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+
+		// Set wall clock to exact ExpiresAtUnix (nowUnix == kt.ExpiresAtUnix).
+		exactExpiry := env.clock.Now().Add(leaseTTL)
+		wallClk := &testClock{now: exactExpiry}
+		monoClk := &testMonoClock{elapsed: 5 * time.Second}
+		var expiredCallbacks atomic.Int32
+
+		s, err := syncer.New(syncer.Config{
+			Verifier:       env.verifier,
+			Backend:        backend,
+			SelfPubKey:     selfPub,
+			Now:            wallClk.Now,
+			MonoNow:        monoClk.Now,
+			OnLeaseExpired: func() { expiredCallbacks.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		if err := s.ApplySignedTable(skt); err != nil {
+			t.Fatalf("ApplySignedTable(nowUnix == ExpiresAtUnix) error: %v", err)
+		}
+		if !s.IsAuthorizedPeer(peerPub) {
+			t.Fatal("IsAuthorizedPeer(peerPub) = false at exact expiry with elapsed=0, want true")
+		}
+		if got := len(backend.Peers()); got != 1 {
+			t.Fatalf("backend.Peers() = %d, want 1", got)
+		}
+
+		// At elapsed == 0 and unchanged wall clock, CheckLease must remain valid.
+		if expired, err := s.CheckLease(); err != nil || expired {
+			t.Fatalf("CheckLease(elapsed=0 at exact expiry) = (%v, %v), want (false, nil)", expired, err)
+		}
+		if got := expiredCallbacks.Load(); got != 0 {
+			t.Fatalf("OnLeaseExpired calls at elapsed=0 = %d, want 0", got)
+		}
+
+		// Even if wall clock jumps backwards, advancing monotonic clock by 1ns must expire immediately.
+		wallClk.mu.Lock()
+		wallClk.now = time.Unix(0, 0).UTC()
+		wallClk.mu.Unlock()
+		monoClk.Advance(time.Nanosecond)
+
+		if expired, err := s.CheckLease(); err != nil || !expired {
+			t.Fatalf("CheckLease(monotonic +1ns) = (%v, %v), want (true, nil)", expired, err)
+		}
+		if s.IsAuthorizedPeer(peerPub) {
+			t.Fatal("IsAuthorizedPeer(peerPub) = true after monotonic +1ns, want false")
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after monotonic +1ns = %d, want 0", got)
+		}
+		if got := expiredCallbacks.Load(); got != 1 {
+			t.Fatalf("OnLeaseExpired calls after monotonic +1ns = %d, want 1", got)
+		}
+	})
+
+	t.Run("exact_expiry_accepted_and_expires_on_wall_clock_1s", func(t *testing.T) {
+		t.Parallel()
+
+		env := startTestCoord(t, leaseTTL)
+		backend := wireguard.NewMemoryBackend()
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt, err := env.store.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), nil, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+
+		exactExpiry := env.clock.Now().Add(leaseTTL)
+		wallClk := &testClock{now: exactExpiry}
+		monoClk := &testMonoClock{elapsed: 5 * time.Second}
+		var expiredCallbacks atomic.Int32
+
+		s, err := syncer.New(syncer.Config{
+			Verifier:       env.verifier,
+			Backend:        backend,
+			SelfPubKey:     selfPub,
+			Now:            wallClk.Now,
+			MonoNow:        monoClk.Now,
+			OnLeaseExpired: func() { expiredCallbacks.Add(1) },
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		if err := s.ApplySignedTable(skt); err != nil {
+			t.Fatalf("ApplySignedTable(nowUnix == ExpiresAtUnix) error: %v", err)
+		}
+		if expired, err := s.CheckLease(); err != nil || expired {
+			t.Fatalf("CheckLease(elapsed=0 at exact expiry) = (%v, %v), want (false, nil)", expired, err)
+		}
+
+		// Advance wall clock by 1s while monotonic clock remains frozen (elapsed == 0).
+		wallClk.Advance(time.Second)
+
+		if expired, err := s.CheckLease(); err != nil || !expired {
+			t.Fatalf("CheckLease(wall +1s) = (%v, %v), want (true, nil)", expired, err)
+		}
+		if s.IsAuthorizedPeer(peerPub) {
+			t.Fatal("IsAuthorizedPeer(peerPub) = true after wall +1s, want false")
+		}
+		if got := len(backend.Peers()); got != 0 {
+			t.Fatalf("backend.Peers() after wall +1s = %d, want 0", got)
+		}
+		if got := expiredCallbacks.Load(); got != 1 {
+			t.Fatalf("OnLeaseExpired calls after wall +1s = %d, want 1", got)
+		}
+	})
+
+	t.Run("exact_expiry_delta_and_single_clock_sample", func(t *testing.T) {
+		t.Parallel()
+
+		env := startTestCoord(t, leaseTTL)
+		backend := wireguard.NewMemoryBackend()
+		selfPub, err := backend.EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(self) error: %v", err)
+		}
+		peer2Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer2) error: %v", err)
+		}
+		peer3Pub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+		if err != nil {
+			t.Fatalf("EnsureKeyPair(peer3) error: %v", err)
+		}
+
+		if _, err := env.store.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+			t.Fatalf("EnrollNode(1) error: %v", err)
+		}
+		skt2, err := env.store.EnrollNode(2, peer2Pub, keytable.IPv4(10, 253, 0, 2), nil, "us-west")
+		if err != nil {
+			t.Fatalf("EnrollNode(2) error: %v", err)
+		}
+		skt3, err := env.store.EnrollNode(3, peer3Pub, keytable.IPv4(10, 253, 0, 3), nil, "eu-central")
+		if err != nil {
+			t.Fatalf("EnrollNode(3) error: %v", err)
+		}
+		kt2, err := env.verifier.VerifySignedKeyTable(skt2, env.clock.Now(), 0)
+		if err != nil {
+			t.Fatalf("VerifySignedKeyTable(epoch 2) error: %v", err)
+		}
+		kt3, err := env.verifier.VerifySignedKeyTable(skt3, env.clock.Now(), 2)
+		if err != nil {
+			t.Fatalf("VerifySignedKeyTable(epoch 3) error: %v", err)
+		}
+		delta, err := keytable.ComputeDelta(kt2, kt3)
+		if err != nil {
+			t.Fatalf("ComputeDelta(2->3) error: %v", err)
+		}
+		sdelta, err := env.signer.SignKeyTableDelta(delta)
+		if err != nil {
+			t.Fatalf("SignKeyTableDelta(2->3) error: %v", err)
+		}
+
+		// Step wall clock by +1s on every call once switched to stepOnRead so a
+		// second s.now() call inside applySignedDelta/applyVerifiedTableLocked
+		// would observe ExpiresAtUnix+1 and fail.
+		exactExpiry := time.Unix(kt3.ExpiresAtUnix, 0).UTC()
+		var (
+			stepOnRead atomic.Bool
+			wallCalls  atomic.Int64
+		)
+		monoClk := &testMonoClock{elapsed: time.Minute}
+		nowFn := func() time.Time {
+			if !stepOnRead.Load() {
+				return env.clock.Now()
+			}
+			call := wallCalls.Add(1)
+			return exactExpiry.Add(time.Duration(call-1) * time.Second)
+		}
+
+		s, err := syncer.New(syncer.Config{
+			Verifier:   env.verifier,
+			Backend:    backend,
+			SelfPubKey: selfPub,
+			Now:        nowFn,
+			MonoNow:    monoClk.Now,
+		})
+		if err != nil {
+			t.Fatalf("syncer.New() error: %v", err)
+		}
+
+		if err := s.ApplySignedTable(skt2); err != nil {
+			t.Fatalf("ApplySignedTable(epoch 2) error: %v", err)
+		}
+
+		// Verify ApplySignedDelta captures s.now() once at exact expiry.
+		stepOnRead.Store(true)
+		if err := s.ApplySignedDelta(sdelta); err != nil {
+			t.Fatalf("ApplySignedDelta(exact expiry with single clock sample) error: %v", err)
+		}
+		if got := wallCalls.Load(); got != 1 {
+			t.Fatalf("s.now() call count during ApplySignedDelta = %d, want 1", got)
+		}
+
+		// Hold wall clock at exactExpiry with elapsed == 0 -> delta lease stays valid.
+		env.clock.Advance(leaseTTL)
+		stepOnRead.Store(false)
+		if !s.IsAuthorizedPeer(peer3Pub) {
+			t.Fatal("IsAuthorizedPeer(peer3Pub) = false after exact-expiry delta at elapsed=0, want true")
+		}
+		if expired, err := s.CheckLease(); err != nil || expired {
+			t.Fatalf("CheckLease(delta elapsed=0 at exact expiry) = (%v, %v), want (false, nil)", expired, err)
+		}
+
+		// Advancing monotonic clock by 1ns immediately expires the delta lease.
+		monoClk.Advance(time.Nanosecond)
+		if expired, err := s.CheckLease(); err != nil || !expired {
+			t.Fatalf("CheckLease(delta monotonic +1ns) = (%v, %v), want (true, nil)", expired, err)
+		}
+		if s.IsAuthorizedPeer(peer3Pub) {
+			t.Fatal("IsAuthorizedPeer(peer3Pub) = true after delta monotonic +1ns, want false")
+		}
+
+		// Verify ApplySignedTable also captures s.now() exactly once at exact expiry.
+		skt4, err := env.store.RefreshLease()
+		if err != nil {
+			t.Fatalf("RefreshLease() error: %v", err)
+		}
+		exactExpiry = env.clock.Now().Add(leaseTTL)
+		wallCalls.Store(0)
+		stepOnRead.Store(true)
+		if err := s.ApplySignedTable(skt4); err != nil {
+			t.Fatalf("ApplySignedTable(epoch 4 exact expiry with single clock sample) error: %v", err)
+		}
+		if got := wallCalls.Load(); got != 1 {
+			t.Fatalf("s.now() call count during ApplySignedTable = %d, want 1", got)
+		}
+		env.clock.Advance(leaseTTL)
+		stepOnRead.Store(false)
+		if expired, err := s.CheckLease(); err != nil || expired {
+			t.Fatalf("CheckLease(epoch 4 elapsed=0) = (%v, %v), want (false, nil)", expired, err)
+		}
+		monoClk.Advance(time.Nanosecond)
+		if expired, err := s.CheckLease(); err != nil || !expired {
+			t.Fatalf("CheckLease(epoch 4 monotonic +1ns) = (%v, %v), want (true, nil)", expired, err)
+		}
+	})
+
+	t.Run("nominal_expires_le_issued_fails_closed", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name    string
+			issued  int64
+			expires int64
+		}{
+			{name: "expires_eq_issued", issued: 1_700_000_000, expires: 1_700_000_000},
+			{name: "expires_lt_issued", issued: 1_700_000_600, expires: 1_700_000_000},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				env := startTestCoord(t, leaseTTL)
+				backend := wireguard.NewMemoryBackend()
+				selfPub, err := backend.EnsureKeyPair()
+				if err != nil {
+					t.Fatalf("EnsureKeyPair(self) error: %v", err)
+				}
+				peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+				if err != nil {
+					t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+				}
+
+				// Wall clock at 1970 (<= expires) so wall-clock expiry does not mask
+				// the nominal expires <= issued check.
+				wallClk := &testClock{now: time.Unix(0, 0).UTC()}
+				monoClk := &testMonoClock{elapsed: time.Second}
+
+				s, err := syncer.New(syncer.Config{
+					Verifier:   env.verifier,
+					Backend:    backend,
+					SelfPubKey: selfPub,
+					Now:        wallClk.Now,
+					MonoNow:    monoClk.Now,
+				})
+				if err != nil {
+					t.Fatalf("syncer.New() error: %v", err)
+				}
+
+				kt := &rcnpb.KeyTable{
+					Epoch:         1,
+					IssuedAtUnix:  tc.issued,
+					ExpiresAtUnix: tc.expires,
+					SuiteVersion:  rcnpb.CryptoSuiteVersion_CRYPTO_SUITE_VERSION_V1,
+					Peers: []*rcnpb.PeerRecord{
+						{NodeId: 1, WgPublicKey: selfPub[:], MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 1)}},
+						{NodeId: 2, WgPublicKey: peerPub[:], MgmtIp: &rcnpb.Ipv4Address{Address: keytable.IPv4(10, 253, 0, 2)}},
+					},
+				}
+				skt := signRawKT(t, env.signer, kt)
+				if err := s.ApplySignedTable(skt); !errors.Is(err, keytable.ErrInvalidLease) && !errors.Is(err, keytable.ErrLeaseExpired) {
+					t.Fatalf("ApplySignedTable(%s) error = %v, want %v or %v", tc.name, err, keytable.ErrInvalidLease, keytable.ErrLeaseExpired)
+				}
+				if got := len(backend.Peers()); got != 0 {
+					t.Fatalf("backend.Peers() after %s = %d, want 0", tc.name, got)
+				}
+				if s.IsAuthorizedPeer(peerPub) {
+					t.Fatalf("IsAuthorizedPeer(peerPub) = true after %s, want false", tc.name)
+				}
+			})
+		}
+	})
+}

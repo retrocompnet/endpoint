@@ -24,6 +24,9 @@ package main
 
 import (
 	"context"
+	"crypto/mlkem"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"embed"
@@ -477,18 +480,19 @@ func loggingMiddleware(next http.Handler) http.Handler {
 }
 
 type routerDeps struct {
-	database           *db.Database
-	syncProvider       controllers.SyncStatusProvider
-	traversalProvider  controllers.TraversalStatusProvider
-	allocStatsProvider controllers.AllocationStatsProvider
-	natBackend         wireguard.NATBackend
-	wgBackend          wireguard.Backend
-	dnsZone            *rcndns.ZoneStore
-	dnsDomain          string
-	ipAllocClient      rcnpb.IPAllocationClient
-	natMu              *sync.Mutex
-	dnsMu              *sync.Mutex
-	onSettingsChanged  func(mgmtIP, lanMode, dnsZone string)
+	database                  *db.Database
+	syncProvider              controllers.SyncStatusProvider
+	traversalProvider         controllers.TraversalStatusProvider
+	allocStatsProvider        controllers.AllocationStatsProvider
+	pqRegisteredPeersProvider controllers.PQRegisteredPeersProvider
+	natBackend                wireguard.NATBackend
+	wgBackend                 wireguard.Backend
+	dnsZone                   *rcndns.ZoneStore
+	dnsDomain                 string
+	ipAllocClient             rcnpb.IPAllocationClient
+	natMu                     *sync.Mutex
+	dnsMu                     *sync.Mutex
+	onSettingsChanged         func(mgmtIP, lanMode, dnsZone string)
 }
 
 func newRouter(deps routerDeps) http.Handler {
@@ -593,6 +597,9 @@ func newRouter(deps routerDeps) http.Handler {
 	if deps.allocStatsProvider != nil {
 		metricsHandler.SetAllocationStatsProvider(deps.allocStatsProvider)
 	}
+	if deps.pqRegisteredPeersProvider != nil {
+		metricsHandler.SetPQRegisteredPeersProvider(deps.pqRegisteredPeersProvider)
+	}
 
 	router.PathPrefix("/api/v1/").Handler(apiHandler)
 	router.Handle("/metrics", metricsHandler)
@@ -640,6 +647,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		syncProvider      controllers.SyncStatusProvider
 		keySyncer         *syncer.Syncer
 		keySyncerRef      atomic.Pointer[syncer.Syncer]
+		pqRegisteredPeers atomic.Int64
 		traversalProvider controllers.TraversalStatusProvider
 		syncWG            sync.WaitGroup
 		dnsConn           net.PacketConn
@@ -1017,17 +1025,27 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			if pqd != nil {
 				if updErr := pqd.UpdateKeyTable(kt); updErr != nil {
 					logger.Warn("update PQ PSK daemon key table", "err", updErr)
+				} else {
+					var isAuthorized func([keytable.WGKeySize]byte) bool
+					if ks := keySyncerRef.Load(); ks != nil {
+						isAuthorized = ks.IsAuthorizedPeer
+					}
+					pqRegisteredPeers.Store(int64(countPQRegisteredPeers(kt, selfPub, isAuthorized)))
 				}
+			} else {
+				pqRegisteredPeers.Store(0)
 			}
 			pruneRelayState(kt)
 		}
 		syncerCfg.OnLeaseExpired = func() {
+			pqRegisteredPeers.Store(0)
 			if pqd != nil {
 				pqd.PurgeAll()
 			}
 			pruneRelayState(nil)
 		}
 		syncerCfg.OnSelfRevoked = func() {
+			pqRegisteredPeers.Store(0)
 			if pqd != nil {
 				pqd.PurgeAll()
 			}
@@ -1212,11 +1230,14 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 			syncProvider:       syncProvider,
 			traversalProvider:  traversalProvider,
 			allocStatsProvider: allocProber,
-			natBackend:         natBackend,
-			wgBackend:          wgBackend,
-			dnsZone:            dnsZone,
-			dnsDomain:          dnsDomain,
-			ipAllocClient:      ipAllocClient,
+			pqRegisteredPeersProvider: controllers.PQRegisteredPeersFunc(func() int {
+				return int(pqRegisteredPeers.Load())
+			}),
+			natBackend:    natBackend,
+			wgBackend:     wgBackend,
+			dnsZone:       dnsZone,
+			dnsDomain:     dnsDomain,
+			ipAllocClient: ipAllocClient,
 		}),
 		Addr:         cfg.listen,
 		WriteTimeout: 15 * time.Second,
@@ -1280,6 +1301,63 @@ func run(ctx context.Context, logger *slog.Logger, cfg endpointConfig) error {
 		return fmt.Errorf("serve HTTP: %w", serveErr)
 	}
 	return nil
+}
+
+// isPQEligiblePeer reports whether p satisfies the same ML-KEM-1024 key
+// registration eligibility checks enforced by pqdaemon.Daemon.UpdateKeyTable.
+func isPQEligiblePeer(p *rcnpb.PeerRecord) bool {
+	if p == nil || len(p.MlkemPubkeySha256) != sha256.Size {
+		return false
+	}
+	switch {
+	case len(p.MlkemPublicKey) == mlkem.EncapsulationKeySize1024:
+		if _, err := mlkem.NewEncapsulationKey1024(p.MlkemPublicKey); err != nil {
+			return false
+		}
+		sum := sha256.Sum256(p.MlkemPublicKey)
+		return subtle.ConstantTimeCompare(sum[:], p.MlkemPubkeySha256) == 1
+	case p.MlkemKeyRegistered && len(p.MlkemPublicKey) == 0:
+		return true
+	default:
+		return false
+	}
+}
+
+// countPQRegisteredPeers counts distinct authorized remote peers in kt that are
+// eligible for ML-KEM-1024 PSK negotiation, returning 0 if selfPub is non-zero
+// and absent from kt.
+func countPQRegisteredPeers(kt *rcnpb.KeyTable, selfPub [keytable.WGKeySize]byte, isAuthorized func([keytable.WGKeySize]byte) bool) int {
+	if kt == nil {
+		return 0
+	}
+	selfPresent := selfPub == ([keytable.WGKeySize]byte{})
+	seen := make(map[[keytable.WGKeySize]byte]struct{}, len(kt.Peers))
+	count := 0
+	for _, p := range kt.Peers {
+		if p == nil || len(p.WgPublicKey) != keytable.WGKeySize {
+			continue
+		}
+		var pub [keytable.WGKeySize]byte
+		copy(pub[:], p.WgPublicKey)
+		if pub == selfPub {
+			selfPresent = true
+			continue
+		}
+		if _, dup := seen[pub]; dup {
+			continue
+		}
+		seen[pub] = struct{}{}
+		if isAuthorized != nil && !isAuthorized(pub) {
+			continue
+		}
+		if isPQEligiblePeer(p) {
+			count++
+		}
+	}
+	if !selfPresent {
+		return 0
+	}
+	return count
 }
 
 func remountUboot(mode string) error {

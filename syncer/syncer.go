@@ -400,7 +400,8 @@ func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable
 		// epoch (< lastSeen).
 		minEpoch = lastSeen - 1
 	}
-	kt, err := s.verifier.VerifySignedKeyTable(skt, s.now(), minEpoch)
+	now := s.now()
+	kt, err := s.verifier.VerifySignedKeyTable(skt, now, minEpoch)
 	if err != nil {
 		s.setLastError(err)
 		s.applyMu.Unlock()
@@ -412,7 +413,7 @@ func (s *Syncer) applySignedTable(ctx context.Context, skt *rcnpb.SignedKeyTable
 		s.applyMu.Unlock()
 		return err
 	}
-	return s.applyVerifiedTableLocked(ctx, kt, false)
+	return s.applyVerifiedTableLocked(ctx, kt, now, false)
 }
 
 func (s *Syncer) applySignedDelta(ctx context.Context, sdelta *rcnpb.SignedKeyTableDelta) error {
@@ -421,7 +422,8 @@ func (s *Syncer) applySignedDelta(ctx context.Context, sdelta *rcnpb.SignedKeyTa
 
 	s.applyMu.Lock()
 
-	kt, err := s.verifier.VerifyAndApplyDelta(s.currentTable, sdelta, s.now())
+	now := s.now()
+	kt, err := s.verifier.VerifyAndApplyDelta(s.currentTable, sdelta, now)
 	if err != nil {
 		s.setLastError(err)
 		s.applyMu.Unlock()
@@ -433,24 +435,30 @@ func (s *Syncer) applySignedDelta(ctx context.Context, sdelta *rcnpb.SignedKeyTa
 		s.applyMu.Unlock()
 		return err
 	}
-	return s.applyVerifiedTableLocked(ctx, kt, true)
+	return s.applyVerifiedTableLocked(ctx, kt, now, true)
 }
 
 // applyVerifiedTableLocked finishes applying a verified KeyTable while
 // s.callbackMu and s.applyMu are held, and always unlocks s.applyMu before
 // returning.
-func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTable, isDelta bool) error {
+func (s *Syncer) applyVerifiedTableLocked(ctx context.Context, kt *rcnpb.KeyTable, now time.Time, isDelta bool) error {
 	if !s.isSelfAuthorized(kt) {
-		return s.purgeSelfRevokedLocked(kt, isDelta)
+		return s.purgeSelfRevokedLocked(kt, now, isDelta)
 	}
 
-	leaseDuration := clampRemainingLeaseDuration(s.now().Unix(), kt.IssuedAtUnix, kt.ExpiresAtUnix)
-	if leaseDuration <= 0 {
-		err := fmt.Errorf("%w: non-positive lease duration (issued=%d expires=%d)", keytable.ErrLeaseExpired, kt.IssuedAtUnix, kt.ExpiresAtUnix)
+	if kt.ExpiresAtUnix <= kt.IssuedAtUnix {
+		err := fmt.Errorf("%w: non-positive nominal lease duration (issued=%d expires=%d)", keytable.ErrLeaseExpired, kt.IssuedAtUnix, kt.ExpiresAtUnix)
 		s.setLastError(err)
 		s.applyMu.Unlock()
 		return err
 	}
+	if now.Unix() > kt.ExpiresAtUnix {
+		err := fmt.Errorf("%w: lease expired at %d (now=%d)", keytable.ErrLeaseExpired, kt.ExpiresAtUnix, now.Unix())
+		s.setLastError(err)
+		s.applyMu.Unlock()
+		return err
+	}
+	leaseDuration := clampRemainingLeaseDuration(now.Unix(), kt.IssuedAtUnix, kt.ExpiresAtUnix)
 
 	reconcileOpts := wireguard.ReconcileOptions{
 		LazyKeepalive: s.lazyKeepalive,
@@ -605,7 +613,7 @@ func (s *Syncer) isSelfAuthorized(kt *rcnpb.KeyTable) bool {
 // delay by purging all WireGuard peers, persisting the anti-rollback epoch,
 // zeroing peer PSKs, and notifying downstream consumers (e.g. pqdaemon).
 // Caller must hold s.applyMu; this method always unlocks s.applyMu before returning.
-func (s *Syncer) purgeSelfRevokedLocked(kt *rcnpb.KeyTable, isDelta bool) error {
+func (s *Syncer) purgeSelfRevokedLocked(kt *rcnpb.KeyTable, now time.Time, isDelta bool) error {
 	s.logger.Warn("local endpoint revoked or absent from verified KeyTable; purging all WireGuard peers",
 		"epoch", kt.Epoch,
 	)
@@ -642,7 +650,7 @@ func (s *Syncer) purgeSelfRevokedLocked(kt *rcnpb.KeyTable, isDelta bool) error 
 	s.ensuredMgmtIP = 0
 
 	acceptedMono := s.monoNow()
-	leaseDuration := clampRemainingLeaseDuration(s.now().Unix(), kt.IssuedAtUnix, kt.ExpiresAtUnix)
+	leaseDuration := clampRemainingLeaseDuration(now.Unix(), kt.IssuedAtUnix, kt.ExpiresAtUnix)
 
 	s.mu.Lock()
 	for pub := range s.peerPSKs {
@@ -1586,7 +1594,7 @@ func clampRemainingLeaseDuration(nowUnix, issuedAtUnix, expiresAtUnix int64) tim
 
 // isLeaseExpiredLocked reports whether the installed KeyTable lease has expired
 // under either the wall clock (expires_at_unix) or the local monotonic uptime
-// clock (leaseDuration). A non-positive leaseDuration on an installed lease is
+// clock (leaseDuration). A negative leaseDuration on an installed lease is
 // treated as expired immediately (fail-closed). Caller must hold s.mu (read or
 // write lock).
 func (s *Syncer) isLeaseExpiredLocked() bool {
@@ -1596,7 +1604,7 @@ func (s *Syncer) isLeaseExpiredLocked() bool {
 	if s.now().Unix() > s.expiresAt.Unix() {
 		return true
 	}
-	if s.leaseDuration <= 0 {
+	if s.leaseDuration < 0 {
 		return true
 	}
 	return s.monoNow()-s.acceptedMono > s.leaseDuration

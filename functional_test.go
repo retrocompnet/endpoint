@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/mlkem"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -3040,5 +3042,380 @@ func TestResolveEndpointVersion(t *testing.T) {
 
 	if got := endpointVersion(); got != defaultEndpointVersion && strings.HasPrefix(got, "{") {
 		t.Errorf("endpointVersion() = %q, must not expose raw stamping placeholder", got)
+	}
+}
+
+func TestCountPQRegisteredPeers(t *testing.T) {
+	t.Parallel()
+
+	genMLKEM := func(t *testing.T) (ekBytes []byte, commit [sha256.Size]byte) {
+		t.Helper()
+		dk, err := mlkem.GenerateKey1024()
+		if err != nil {
+			t.Fatalf("mlkem.GenerateKey1024() error: %v", err)
+		}
+		ekBytes = dk.EncapsulationKey().Bytes()
+		commit = sha256.Sum256(ekBytes)
+		return ekBytes, commit
+	}
+
+	makeWGPub := func(seed byte) [keytable.WGKeySize]byte {
+		var pub [keytable.WGKeySize]byte
+		pub[0] = seed
+		pub[31] = seed ^ 0xA5
+		return pub
+	}
+
+	selfPub := makeWGPub(0x01)
+	selfEK, selfCommit := genMLKEM(t)
+	selfRecord := &rcnpb.PeerRecord{
+		NodeId:             1,
+		WgPublicKey:        selfPub[:],
+		MlkemPubkeySha256:  selfCommit[:],
+		MlkemPublicKey:     selfEK,
+		MlkemKeyRegistered: true,
+	}
+
+	inlineValidPub := makeWGPub(0x02)
+	inlineValidEK, inlineValidCommit := genMLKEM(t)
+
+	mismatchPub := makeWGPub(0x03)
+	mismatchEK, mismatchCommit := genMLKEM(t)
+	mismatchCommit[0] ^= 0xFF
+
+	invalidKeyPub := makeWGPub(0x04)
+	invalidKeyBytes := bytes.Repeat([]byte{0xFF}, mlkem.EncapsulationKeySize1024)
+	invalidKeyCommit := sha256.Sum256(invalidKeyBytes)
+
+	unbootedPub := makeWGPub(0x05)
+	_, unbootedCommit := genMLKEM(t)
+
+	compactPub := makeWGPub(0x06)
+	_, compactCommit := genMLKEM(t)
+
+	compactNonEmptyPub := makeWGPub(0x07)
+	_, compactNonEmptyCommit := genMLKEM(t)
+
+	unauthPub := makeWGPub(0x08)
+	unauthEK, unauthCommit := genMLKEM(t)
+
+	cases := []struct {
+		name         string
+		kt           *rcnpb.KeyTable
+		selfPub      [keytable.WGKeySize]byte
+		isAuthorized func([keytable.WGKeySize]byte) bool
+		want         int
+	}{
+		{
+			name:    "nil_key_table",
+			kt:      nil,
+			selfPub: selfPub,
+			want:    0,
+		},
+		{
+			name: "self_only_excluded",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{selfRecord},
+			},
+			selfPub: selfPub,
+			want:    0,
+		},
+		{
+			name: "self_absent_returns_zero",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					{
+						NodeId:            2,
+						WgPublicKey:       inlineValidPub[:],
+						MlkemPubkeySha256: inlineValidCommit[:],
+						MlkemPublicKey:    inlineValidEK,
+					},
+				},
+			},
+			selfPub: selfPub,
+			want:    0,
+		},
+		{
+			name: "commitment_only_unbooted_peer_excluded",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					selfRecord,
+					{
+						NodeId:             5,
+						WgPublicKey:        unbootedPub[:],
+						MlkemPubkeySha256:  unbootedCommit[:],
+						MlkemPublicKey:     nil,
+						MlkemKeyRegistered: false,
+					},
+				},
+			},
+			selfPub: selfPub,
+			want:    0,
+		},
+		{
+			name: "inline_valid_key_matching_commitment_counted",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					selfRecord,
+					{
+						NodeId:            2,
+						WgPublicKey:       inlineValidPub[:],
+						MlkemPubkeySha256: inlineValidCommit[:],
+						MlkemPublicKey:    inlineValidEK,
+					},
+				},
+			},
+			selfPub: selfPub,
+			want:    1,
+		},
+		{
+			name: "inline_mismatched_commitment_excluded",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					selfRecord,
+					{
+						NodeId:             3,
+						WgPublicKey:        mismatchPub[:],
+						MlkemPubkeySha256:  mismatchCommit[:],
+						MlkemPublicKey:     mismatchEK,
+						MlkemKeyRegistered: true,
+					},
+				},
+			},
+			selfPub: selfPub,
+			want:    0,
+		},
+		{
+			name: "inline_invalid_mlkem_key_bytes_excluded",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					selfRecord,
+					{
+						NodeId:             4,
+						WgPublicKey:        invalidKeyPub[:],
+						MlkemPubkeySha256:  invalidKeyCommit[:],
+						MlkemPublicKey:     invalidKeyBytes,
+						MlkemKeyRegistered: true,
+					},
+				},
+			},
+			selfPub: selfPub,
+			want:    0,
+		},
+		{
+			name: "compact_registered_with_empty_inline_key_counted",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					selfRecord,
+					{
+						NodeId:             6,
+						WgPublicKey:        compactPub[:],
+						MlkemPubkeySha256:  compactCommit[:],
+						MlkemPublicKey:     nil,
+						MlkemKeyRegistered: true,
+					},
+				},
+			},
+			selfPub: selfPub,
+			want:    1,
+		},
+		{
+			name: "compact_registered_with_malformed_inline_key_excluded",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					selfRecord,
+					{
+						NodeId:             7,
+						WgPublicKey:        compactNonEmptyPub[:],
+						MlkemPubkeySha256:  compactNonEmptyCommit[:],
+						MlkemPublicKey:     []byte("short-key"),
+						MlkemKeyRegistered: true,
+					},
+				},
+			},
+			selfPub: selfPub,
+			want:    0,
+		},
+		{
+			name: "mixed_table_counts_only_eligible_authorized_remote_peers",
+			kt: &rcnpb.KeyTable{
+				Peers: []*rcnpb.PeerRecord{
+					selfRecord,
+					{
+						NodeId:            2,
+						WgPublicKey:       inlineValidPub[:],
+						MlkemPubkeySha256: inlineValidCommit[:],
+						MlkemPublicKey:    inlineValidEK,
+					},
+					{
+						NodeId:             3,
+						WgPublicKey:        mismatchPub[:],
+						MlkemPubkeySha256:  mismatchCommit[:],
+						MlkemPublicKey:     mismatchEK,
+						MlkemKeyRegistered: true,
+					},
+					{
+						NodeId:             5,
+						WgPublicKey:        unbootedPub[:],
+						MlkemPubkeySha256:  unbootedCommit[:],
+						MlkemKeyRegistered: false,
+					},
+					{
+						NodeId:             6,
+						WgPublicKey:        compactPub[:],
+						MlkemPubkeySha256:  compactCommit[:],
+						MlkemKeyRegistered: true,
+					},
+					{
+						NodeId:             8,
+						WgPublicKey:        unauthPub[:],
+						MlkemPubkeySha256:  unauthCommit[:],
+						MlkemPublicKey:     unauthEK,
+						MlkemKeyRegistered: true,
+					},
+				},
+			},
+			selfPub: selfPub,
+			isAuthorized: func(pub [keytable.WGKeySize]byte) bool {
+				return pub != unauthPub
+			},
+			want: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := countPQRegisteredPeers(tc.kt, tc.selfPub, tc.isAuthorized); got != tc.want {
+				t.Errorf("countPQRegisteredPeers() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEndpointPQDisabledReportsZeroPQRegisteredPeers(t *testing.T) {
+	t.Parallel()
+
+	signer, err := keytable.GenerateSignerV1("coord-pq-disabled-v1")
+	if err != nil {
+		t.Fatalf("GenerateSignerV1() error: %v", err)
+	}
+	pubPath := filepath.Join(t.TempDir(), "coord-pub.json")
+	if err := keytable.SavePublicKeyV1(pubPath, signer.PublicKeyV1()); err != nil {
+		t.Fatalf("SavePublicKeyV1() error: %v", err)
+	}
+
+	coordStore, err := store.NewMemoryStore(signer, time.Hour, time.Now)
+	if err != nil {
+		t.Fatalf("NewMemoryStore() error: %v", err)
+	}
+
+	wgBackend := wireguard.NewMemoryBackend()
+	selfPub, err := wgBackend.EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(self) error: %v", err)
+	}
+	peerPub, err := wireguard.NewMemoryBackend().EnsureKeyPair()
+	if err != nil {
+		t.Fatalf("EnsureKeyPair(peer) error: %v", err)
+	}
+	peerDK, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatalf("mlkem.GenerateKey1024() error: %v", err)
+	}
+	peerEK := peerDK.EncapsulationKey().Bytes()
+	peerCommit := sha256.Sum256(peerEK)
+
+	if _, err := coordStore.EnrollNode(1, selfPub, keytable.IPv4(10, 253, 0, 1), nil, "us-east"); err != nil {
+		t.Fatalf("EnrollNode(1) error: %v", err)
+	}
+	if _, err := coordStore.EnrollNode(2, peerPub, keytable.IPv4(10, 253, 0, 2), nil, "us-west"); err != nil {
+		t.Fatalf("EnrollNode(2) error: %v", err)
+	}
+	if _, err := coordStore.SetMLKEMCommitment(2, peerCommit); err != nil {
+		t.Fatalf("SetMLKEMCommitment(2) error: %v", err)
+	}
+	if _, err := coordStore.RegisterMLKEMKey(2, peerEK); err != nil {
+		t.Fatalf("RegisterMLKEMKey(2) error: %v", err)
+	}
+
+	coordSrv, err := server.New(coordStore, functionalNoopAuth{})
+	if err != nil {
+		t.Fatalf("server.New() error: %v", err)
+	}
+
+	grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error: %v", err)
+	}
+	grpcServer := grpc.NewServer()
+	coordSrv.Register(grpcServer)
+	grpcDone := make(chan struct{})
+	go func() {
+		defer close(grpcDone)
+		_ = grpcServer.Serve(grpcLis)
+	}()
+	t.Cleanup(func() {
+		grpcServer.GracefulStop()
+		<-grpcDone
+	})
+
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(probe) error: %v", err)
+	}
+	httpAddr := probeLis.Addr().String()
+	if err := probeLis.Close(); err != nil {
+		t.Fatalf("probeLis.Close() error: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- run(runCtx, logger, endpointConfig{
+			listen:          httpAddr,
+			dataPath:        t.TempDir(),
+			coordAddr:       grpcLis.Addr().String(),
+			coordPubFile:    pubPath,
+			wgIface:         "wg0",
+			lanIface:        "eth0",
+			natTable:        "rcn_nat",
+			pqListen:        "", // Explicitly disable PQ daemon.
+			wgBackend:       wgBackend,
+			useMockBackends: true,
+		})
+	}()
+
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(5 * time.Second)
+	var lastMetrics string
+	synced := false
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("http://" + httpAddr + "/metrics")
+		if err == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK {
+				lastMetrics = string(body)
+				if strings.Contains(lastMetrics, "rcn_peer_count 1\n") {
+					synced = true
+					break
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancel()
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("run() exited with error: %v", err)
+	}
+	if !synced {
+		t.Fatalf("endpoint failed to sync remote peer within timeout; last /metrics:\n%s", lastMetrics)
+	}
+	if !strings.Contains(lastMetrics, "rcn_pq_registered_peers 0\n") {
+		t.Errorf("GET /metrics with --pq-listen='' expected rcn_pq_registered_peers 0, got:\n%s", lastMetrics)
 	}
 }
