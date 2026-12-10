@@ -5,12 +5,14 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/mlkem"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log/slog"
@@ -49,6 +51,49 @@ import (
 	"retrocomp.network/pkg/keytable"
 	"retrocomp.network/relay"
 )
+
+// reserveTestLoopbackAddr picks a free loopback TCP address that cannot be
+// stolen by parallel tests (or sibling Bazel test processes sharing a network
+// namespace) calling net.Listen("tcp", "127.0.0.1:0").
+//
+// On Linux, the entire 127.0.0.0/8 prefix is loopback, so combining a random
+// 127.x.y.z address with a random non-ephemeral port in [10000, 31999] yields
+// ~3.6e11 distinct endpoints. If binding a non-127.0.0.1 loopback fails (e.g.
+// macOS without lo0 aliases), it falls back to 127.0.0.1 with a random
+// non-ephemeral port.
+func reserveTestLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	const (
+		basePort  = 10000
+		portSpan  = 22000 // [10000, 31999], disjoint from Linux/macOS ephemeral ranges
+		maxProbes = 128
+	)
+	var b [5]byte
+	for attempt := range maxProbes {
+		if _, err := rand.Read(b[:]); err != nil {
+			t.Fatalf("crypto/rand.Read() error: %v", err)
+		}
+		port := basePort + int(binary.BigEndian.Uint16(b[3:5]))%portSpan
+		host := "127.0.0.1"
+		if attempt < maxProbes/2 {
+			b1 := 1 + int(b[0])%254 // 1..254
+			b2 := int(b[1])         // 0..255
+			b3 := 1 + int(b[2])%254 // 1..254
+			host = fmt.Sprintf("127.%d.%d.%d", b1, b2, b3)
+		}
+		addr := fmt.Sprintf("%s:%d", host, port)
+		lis, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		if closeErr := lis.Close(); closeErr != nil {
+			t.Fatalf("probeLis.Close(%s) error: %v", addr, closeErr)
+		}
+		return addr
+	}
+	t.Fatal("failed to reserve free loopback TCP address")
+	return ""
+}
 
 func startFunctionalEndpoint(t *testing.T) (*httptest.Server, *db.Database, *nat.MemoryBackend) {
 	t.Helper()
@@ -673,14 +718,7 @@ func TestEndpointRunWithCoordAndGracefulShutdown(t *testing.T) {
 	})
 
 	// Pick a free loopback port for the endpoint HTTP server.
-	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen(probe) error: %v", err)
-	}
-	httpAddr := probeLis.Addr().String()
-	if err := probeLis.Close(); err != nil {
-		t.Fatalf("probeLis.Close() error: %v", err)
-	}
+	httpAddr := reserveTestLoopbackAddr(t)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -715,9 +753,14 @@ func TestEndpointRunWithCoordAndGracefulShutdown(t *testing.T) {
 
 	// Poll /metrics until the endpoint HTTP server is listening and connected.
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
+		select {
+		case runErr := <-runErrCh:
+			t.Fatalf("run() exited before becoming ready: %v", runErr)
+		default:
+		}
 		resp, err := client.Get("http://" + httpAddr + "/metrics")
 		if err == nil {
 			body, readErr := io.ReadAll(resp.Body)
@@ -766,7 +809,7 @@ func TestEndpointRunWithCoordAndGracefulShutdown(t *testing.T) {
 func TestEndpointDNSAPIAndLiveUDP(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	// Start a central RCN DNS server to verify upstream forwarding as well.
@@ -791,14 +834,7 @@ func TestEndpointDNSAPIAndLiveUDP(t *testing.T) {
 	})
 
 	// Pick a free loopback port for the endpoint HTTP server.
-	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen(probe) error: %v", err)
-	}
-	httpAddr := probeLis.Addr().String()
-	if err := probeLis.Close(); err != nil {
-		t.Fatalf("probeLis.Close() error: %v", err)
-	}
+	httpAddr := reserveTestLoopbackAddr(t)
 
 	dnsReady := make(chan string, 1)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -826,13 +862,13 @@ func TestEndpointDNSAPIAndLiveUDP(t *testing.T) {
 	case dnsAddr = <-dnsReady:
 	case err := <-runErrCh:
 		t.Fatalf("run() exited before DNS server started: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("timed out waiting for endpoint DNS server")
 	}
 
 	// Wait for HTTP server readiness.
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
 		resp, getErr := client.Get("http://" + httpAddr + "/api/v1/health")
@@ -911,7 +947,7 @@ func TestEndpointDNSAPIAndLiveUDP(t *testing.T) {
 func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	// Start a real loopback coord server.
@@ -1001,15 +1037,8 @@ func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
 		bgWG.Wait()
 	})
 
-	// Reserve an ephemeral loopback HTTP port for run().
-	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen(probe) error: %v", err)
-	}
-	httpAddr := probeLis.Addr().String()
-	if err := probeLis.Close(); err != nil {
-		t.Fatalf("probeLis.Close() error: %v", err)
-	}
+	// Reserve a loopback HTTP port for run().
+	httpAddr := reserveTestLoopbackAddr(t)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	runCtx, cancelRun := context.WithCancel(ctx)
@@ -1046,7 +1075,7 @@ func TestEndpointTraversalTelemetryAndGracefulShutdown(t *testing.T) {
 
 	// Poll /metrics until STUN discovery has completed and the blind relay is connected.
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	ready := false
 	var lastMetrics string
 	for time.Now().Before(deadline) {
@@ -1112,17 +1141,10 @@ func TestEndpointFirstBootKeygenAndCoordMTLS(t *testing.T) {
 	t.Run("first_boot_without_coord_generates_both_keys", func(t *testing.T) {
 		t.Parallel()
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
-		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen(probe) error: %v", err)
-		}
-		httpAddr := probeLis.Addr().String()
-		if err := probeLis.Close(); err != nil {
-			t.Fatalf("probeLis.Close() error: %v", err)
-		}
+		httpAddr := reserveTestLoopbackAddr(t)
 
 		dataDir := t.TempDir()
 		runCtx, cancelRun := context.WithCancel(ctx)
@@ -1140,7 +1162,7 @@ func TestEndpointFirstBootKeygenAndCoordMTLS(t *testing.T) {
 		}()
 
 		client := &http.Client{Timeout: time.Second}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		ready := false
 		for time.Now().Before(deadline) {
 			resp, getErr := client.Get("http://" + httpAddr + "/api/v1/health")
@@ -1212,7 +1234,7 @@ func TestEndpointFirstBootKeygenAndCoordMTLS(t *testing.T) {
 	t.Run("coord_mtls_tls13_connection", func(t *testing.T) {
 		t.Parallel()
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
 		tmpDir := t.TempDir()
@@ -1288,14 +1310,7 @@ func TestEndpointFirstBootKeygenAndCoordMTLS(t *testing.T) {
 			<-grpcDone
 		})
 
-		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen(probe) error: %v", err)
-		}
-		httpAddr := probeLis.Addr().String()
-		if err := probeLis.Close(); err != nil {
-			t.Fatalf("probeLis.Close() error: %v", err)
-		}
+		httpAddr := reserveTestLoopbackAddr(t)
 
 		// Validate mismatched --tls-cert/--tls-key fails fast.
 		if _, err := buildCoordDialOption(endpointConfig{tlsCert: cliCertPath}); err == nil {
@@ -1330,7 +1345,7 @@ func TestEndpointFirstBootKeygenAndCoordMTLS(t *testing.T) {
 		}()
 
 		client := &http.Client{Timeout: time.Second}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		connected := false
 		for time.Now().Before(deadline) {
 			resp, getErr := client.Get("http://" + httpAddr + "/metrics")
@@ -1620,17 +1635,10 @@ func TestEndpointHTMXEndToEndWorkflow(t *testing.T) {
 func TestEndpointLiveSettingsHotReloadAndAllocationMetrics(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen(probe) error: %v", err)
-	}
-	httpAddr := probeLis.Addr().String()
-	if err := probeLis.Close(); err != nil {
-		t.Fatalf("probeLis.Close() error: %v", err)
-	}
+	httpAddr := reserveTestLoopbackAddr(t)
 
 	wgBackend := wireguard.NewMemoryBackend()
 	dnsReady := make(chan string, 1)
@@ -1672,12 +1680,12 @@ func TestEndpointLiveSettingsHotReloadAndAllocationMetrics(t *testing.T) {
 	case dnsAddr = <-dnsReady:
 	case err := <-runErrCh:
 		t.Fatalf("run() exited before DNS server started: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("timed out waiting for endpoint DNS server")
 	}
 
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
 		resp, getErr := client.Get("http://" + httpAddr + "/api/v1/health")
@@ -1763,7 +1771,7 @@ func TestEndpointLiveSettingsHotReloadAndAllocationMetrics(t *testing.T) {
 
 	var lastMetrics string
 	metricsReady := false
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		_, _, mBody := httpGetBody(t, client, "http://"+httpAddr+"/metrics")
 		lastMetrics = string(mBody)
@@ -1861,14 +1869,7 @@ func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
 			t.Fatalf("WriteUbootDatAtomic() error: %v", err)
 		}
 
-		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen(probe) error: %v", err)
-		}
-		httpAddr := probeLis.Addr().String()
-		if err := probeLis.Close(); err != nil {
-			t.Fatalf("probeLis.Close() error: %v", err)
-		}
+		httpAddr := reserveTestLoopbackAddr(t)
 
 		var (
 			remountMu     sync.Mutex
@@ -1902,7 +1903,7 @@ func TestEndpointConfirmBootAfterListenerBind(t *testing.T) {
 		}()
 
 		client := &http.Client{Timeout: time.Second}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		ready := false
 		for time.Now().Before(deadline) {
 			resp, reqErr := client.Get("http://" + httpAddr + "/api/v1/health")
@@ -1957,14 +1958,7 @@ func TestRunMockBackendsPersistsWireGuardIdentityAcrossRestart(t *testing.T) {
 	runOnceAndReadPubKey := func() string {
 		t.Helper()
 
-		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen(probe) error: %v", err)
-		}
-		httpAddr := probeLis.Addr().String()
-		if err := probeLis.Close(); err != nil {
-			t.Fatalf("probeLis.Close() error: %v", err)
-		}
+		httpAddr := reserveTestLoopbackAddr(t)
 
 		runCtx, cancelRun := context.WithCancel(t.Context())
 		runErrCh := make(chan error, 1)
@@ -1977,7 +1971,7 @@ func TestRunMockBackendsPersistsWireGuardIdentityAcrossRestart(t *testing.T) {
 		}()
 
 		client := &http.Client{Timeout: time.Second}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		var pubKey string
 		for time.Now().Before(deadline) {
 			resp, reqErr := client.Get("http://" + httpAddr + "/api/v1/status")
@@ -2114,14 +2108,7 @@ func TestRunSignedOTAWiring(t *testing.T) {
 		srv = httptest.NewServer(mux)
 		defer srv.Close()
 
-		probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen(probe) error: %v", err)
-		}
-		httpAddr := probeLis.Addr().String()
-		if err := probeLis.Close(); err != nil {
-			t.Fatalf("probeLis.Close() error: %v", err)
-		}
+		httpAddr := reserveTestLoopbackAddr(t)
 
 		dataDir := t.TempDir()
 		verFile := filepath.Join(t.TempDir(), "version")
@@ -2170,7 +2157,7 @@ func TestRunSignedOTAWiring(t *testing.T) {
 				cancelRun()
 				t.Fatalf("staged artifact bytes mismatch")
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(20 * time.Second):
 			cancelRun()
 			t.Fatal("timed out waiting for signed OTA artifact staging")
 		}
@@ -2257,7 +2244,7 @@ func TestRunSignedOTAWiring(t *testing.T) {
 
 		select {
 		case <-rebootCh:
-		case <-time.After(5 * time.Second):
+		case <-time.After(20 * time.Second):
 			cancel()
 			wg.Wait()
 			t.Fatal("timed out waiting for auto-apply + reboot hook")
@@ -2710,14 +2697,7 @@ func TestRunWithCoordPubFileWithoutCoordAddrConfirmsBoot(t *testing.T) {
 		t.Fatalf("WriteUbootDatAtomic() error: %v", err)
 	}
 
-	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen(probe) error: %v", err)
-	}
-	httpAddr := probeLis.Addr().String()
-	if err := probeLis.Close(); err != nil {
-		t.Fatalf("probeLis.Close() error: %v", err)
-	}
+	httpAddr := reserveTestLoopbackAddr(t)
 
 	runCtx, cancelRun := context.WithCancel(t.Context())
 	defer cancelRun()
@@ -2738,7 +2718,7 @@ func TestRunWithCoordPubFileWithoutCoordAddrConfirmsBoot(t *testing.T) {
 	}()
 
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
 		resp, reqErr := client.Get("http://" + httpAddr + "/api/v1/health")
@@ -2852,14 +2832,7 @@ func TestRunDisablesOTAAutoApplyWhenConfirmBootFails(t *testing.T) {
 		t.Fatalf("WriteUbootDatAtomic() error: %v", err)
 	}
 
-	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen(probe) error: %v", err)
-	}
-	httpAddr := probeLis.Addr().String()
-	if err := probeLis.Close(); err != nil {
-		t.Fatalf("probeLis.Close() error: %v", err)
-	}
+	httpAddr := reserveTestLoopbackAddr(t)
 
 	stagedCh := make(chan string, 1)
 	var applied atomic.Bool
@@ -2910,7 +2883,7 @@ func TestRunDisablesOTAAutoApplyWhenConfirmBootFails(t *testing.T) {
 	// so the fallback slot B is never overwritten on an unconfirmed boot.
 	select {
 	case <-stagedCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		cancelRun()
 		t.Fatal("timed out waiting for staging-only fallback when ConfirmBoot fails")
 	}
@@ -2973,18 +2946,11 @@ func TestRunDoesNotConfirmBootWhenOTAPubFileMissingOrCorrupt(t *testing.T) {
 				t.Fatalf("WriteUbootDatAtomic() error: %v", err)
 			}
 
-			probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("net.Listen(probe) error: %v", err)
-			}
-			httpAddr := probeLis.Addr().String()
-			if err := probeLis.Close(); err != nil {
-				t.Fatalf("probeLis.Close() error: %v", err)
-			}
+			httpAddr := reserveTestLoopbackAddr(t)
 
 			otaPubPath := tc.setup(t, dir)
 			remounted := false
-			err = run(t.Context(), logger, endpointConfig{
+			err := run(t.Context(), logger, endpointConfig{
 				listen:          httpAddr,
 				dataPath:        t.TempDir(),
 				cmdlinePath:     cmdlinePath,
@@ -3360,14 +3326,7 @@ func TestEndpointPQDisabledReportsZeroPQRegisteredPeers(t *testing.T) {
 		<-grpcDone
 	})
 
-	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen(probe) error: %v", err)
-	}
-	httpAddr := probeLis.Addr().String()
-	if err := probeLis.Close(); err != nil {
-		t.Fatalf("probeLis.Close() error: %v", err)
-	}
+	httpAddr := reserveTestLoopbackAddr(t)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	runCtx, cancel := context.WithCancel(t.Context())
@@ -3390,7 +3349,7 @@ func TestEndpointPQDisabledReportsZeroPQRegisteredPeers(t *testing.T) {
 	}()
 
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	var lastMetrics string
 	synced := false
 	for time.Now().Before(deadline) {

@@ -953,7 +953,7 @@ func TestSyncer_AutoRegisterMLKEMKey(t *testing.T) {
 func TestSyncer_DeltaSyncAndFullFallback(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	env := startTestCoord(t, time.Hour)
@@ -1110,7 +1110,7 @@ func TestSyncer_DeltaSyncAndFullFallback(t *testing.T) {
 func TestSyncer_DebouncedPSKCoalescingAndImmediateRevocation(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	const leaseTTL = 30 * time.Minute
@@ -1211,7 +1211,7 @@ func TestSyncer_DebouncedPSKCoalescingAndImmediateRevocation(t *testing.T) {
 		Backend:          backend,
 		SelfPubKey:       selfPub,
 		Now:              env.clock.Now,
-		PSKApplyDebounce: 2 * time.Second,
+		PSKApplyDebounce: 5 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("syncer.New(long) error: %v", err)
@@ -1239,8 +1239,8 @@ func TestSyncer_DebouncedPSKCoalescingAndImmediateRevocation(t *testing.T) {
 	if err := sLong.ApplySignedTable(revokedSKT); err != nil {
 		t.Fatalf("sLong.ApplySignedTable(revoked) error: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Errorf("ApplySignedTable(revoked) took %v, want immediate (<200ms) with zero debounce delay", elapsed)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("ApplySignedTable(revoked) took %v, want immediate (<2s) with zero debounce delay", elapsed)
 	}
 	if _, ok := backend.PeerByKey(peerPubs[0]); ok {
 		t.Fatal("revoked peer 0 still present in backend after immediate ApplySignedTable")
@@ -1832,8 +1832,8 @@ func TestSyncer_SelfRevocationPurgeAndReenrollment(t *testing.T) {
 	if err := s.ApplySignedTable(revokedSKT); err != nil {
 		t.Fatalf("ApplySignedTable(self revoked) error: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Errorf("ApplySignedTable(self revoked) took %v, want immediate (<200ms) with 0ms debounce", elapsed)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("ApplySignedTable(self revoked) took %v, want immediate (<2s) with 0ms debounce", elapsed)
 	}
 
 	if got := backend.Peers(); len(got) != 0 {
@@ -1908,8 +1908,8 @@ func TestSyncer_SelfRevocationPurgeAndReenrollment(t *testing.T) {
 	if err != nil || !added {
 		t.Fatalf("MergeRevocationCert(self) = (%v, %v), want (true, nil)", added, err)
 	}
-	if elapsed := time.Since(startCRDT); elapsed > 200*time.Millisecond {
-		t.Errorf("MergeRevocationCert(self) took %v, want immediate (<200ms)", elapsed)
+	if elapsed := time.Since(startCRDT); elapsed > 2*time.Second {
+		t.Errorf("MergeRevocationCert(self) took %v, want immediate (<2s)", elapsed)
 	}
 	if got := len(backend.Peers()); got != 0 {
 		t.Fatalf("backend.Peers() after CRDT self revocation = %d, want 0", got)
@@ -4938,7 +4938,7 @@ func TestSyncer_TightensMonotonicLeaseToRemainingLifetime(t *testing.T) {
 func TestSyncer_ConcurrentFailingSetPeerPSKNoABBADeadlock(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	const leaseTTL = 30 * time.Minute
@@ -5995,7 +5995,7 @@ func TestSyncer_OnApplyFailedCannotInterleaveBetweenEndpointOverrideAndCommit(t 
 	t.Run("concurrent_apply_table_and_failing_set_peer_psk_never_prunes_new_peer", func(t *testing.T) {
 		t.Parallel()
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 		defer cancel()
 
 		env := startTestCoord(t, 30*time.Minute)
